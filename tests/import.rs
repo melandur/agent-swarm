@@ -266,7 +266,16 @@ fn build_deck(env: &Env, journal: &str) -> Deck {
     ] {
         let p = home.join(cfg).join("projects/-some-project");
         std::fs::create_dir_all(&p).unwrap();
-        std::fs::write(p.join(format!("{conv}.jsonl")), "{}\n").unwrap();
+        let file = p.join(format!("{conv}.jsonl"));
+        std::fs::write(&file, "{}\n").unwrap();
+        // last written by agent-deck an hour ago (a transcript written
+        // moments ago is taken as open elsewhere and not resumed)
+        std::fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
     }
     Deck {
         dir,

@@ -17,8 +17,11 @@ static COUNTER: AtomicUsize = AtomicUsize::new(0);
 pub const BIN: &str = env!("CARGO_BIN_EXE_agent-swarm");
 
 /// A fake Claude Code: records argv/env, runs the hook commands from the
-/// `--settings` file like Claude would, echoes input lines.
-const FAKE_CLAUDE: &str = r#"#!/bin/sh
+/// `--settings` file like Claude would, echoes input lines. Its shebang is
+/// prepended by [`shared`]: the interpreter is a `claude-sh` symlink to
+/// `/bin/sh`, so tmux's `pane_current_command` (argv[0]) is not a shell name,
+/// like the real Claude Code's.
+const FAKE_CLAUDE: &str = r#"
 [ "$1" = "--probe" ] && exit 0
 log="$AGENT_SWARM_DATA_DIR/fake-args-$AGENT_SWARM_SESSION_ID"
 printf '%s\n' "$@" > "$log"
@@ -90,8 +93,13 @@ fn shared() -> &'static Shared {
             .join(format!("shared-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let interp = dir.join("claude-sh");
+        std::os::unix::fs::symlink("/bin/sh", &interp).unwrap();
         let fake_claude = dir.join("fake-claude");
-        write_exec(&fake_claude, FAKE_CLAUDE);
+        write_exec(
+            &fake_claude,
+            &format!("#!{}{FAKE_CLAUDE}", interp.display()),
+        );
         let silent_claude = dir.join("silent-claude");
         write_exec(&silent_claude, SILENT_CLAUDE);
         let guard_bin = dir.join("bin");
@@ -362,4 +370,60 @@ impl Drop for Env {
 
 pub fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
+}
+
+/// Poll `f` (every 50 ms) until it returns true; panic with `what` after
+/// `timeout`. Never use a fixed sleep as an assertion.
+pub fn wait_until(what: &str, timeout: Duration, mut f: impl FnMut() -> bool) {
+    let deadline = Instant::now() + timeout;
+    while !f() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+impl Env {
+    /// The env's directories as [`agent_swarm::core::Paths`].
+    pub fn paths(&self) -> agent_swarm::core::Paths {
+        agent_swarm::core::Paths {
+            config_dir: self.root.path().join("config"),
+            data_dir: self.data_dir(),
+            cache_dir: self.root.path().join("cache"),
+        }
+    }
+
+    /// An in-process library context on this env's store and PRIVATE socket.
+    /// The tmux client is set explicitly: `Context::from_parts` honours
+    /// `$AGENT_SWARM_SOCKET`, which must never redirect a test to a real
+    /// server.
+    pub fn ctx(&self) -> agent_swarm::core::Context {
+        let paths = self.paths();
+        let config = agent_swarm::core::Config::load(&paths.config_file()).unwrap();
+        let timeout = Duration::from_millis(config.tmux.command_timeout_ms);
+        let mut ctx = agent_swarm::core::Context::from_parts(paths, config).unwrap();
+        ctx.tmux = agent_swarm::core::Tmux::new("tmux", &self.socket, timeout);
+        ctx
+    }
+
+    /// Pane ids of a tmux session on the test socket.
+    pub fn pane_ids(&self, tmux_name: &str) -> Vec<String> {
+        let o = self.tmux(&[
+            "list-panes",
+            "-s",
+            "-t",
+            &format!("={tmux_name}"),
+            "-F",
+            "#{pane_id}",
+        ]);
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Text of one pane (by id) on the test socket.
+    pub fn capture_pane_id(&self, pane: &str) -> String {
+        let o = self.tmux(&["capture-pane", "-p", "-J", "-S", "-200", "-t", pane]);
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    }
 }

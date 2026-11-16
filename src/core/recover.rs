@@ -148,7 +148,9 @@ fn candidates_from(
     report: &PassReport,
     group: Option<&str>,
 ) -> Result<Vec<Candidate>> {
-    let Some(snap) = &report.snapshot else {
+    // An unreliable view (tmux failed, or a server this process cannot
+    // reach still runs sessions) must never lead to a second start.
+    let (Some(snap), None) = (&report.snapshot, &report.tmux_error) else {
         return Err(Error::Invalid(format!(
             "tmux is not usable: {}",
             report.tmux_error.as_deref().unwrap_or("unknown error")
@@ -210,7 +212,7 @@ pub fn candidates(ctx: &Context, group: Option<&str>, dry_run: bool) -> Result<V
 /// Banner data for a pass report (cheap: one small query, and only when
 /// something is down).
 pub fn summary(ctx: &Context, report: &PassReport, group: Option<&str>) -> Result<RecoverSummary> {
-    let Some(snap) = &report.snapshot else {
+    let (Some(snap), None) = (&report.snapshot, &report.tmux_error) else {
         return Ok(RecoverSummary::default());
     };
     if wanted_but_down(&report.sessions, snap, group).is_empty() {

@@ -885,6 +885,27 @@ fn age_labels_schedule_a_redraw_when_their_text_changes() {
     assert!(h.app.dirty);
 }
 
+/// Absurd stored times (an imported `last_activity_at` of i64::MAX) must
+/// neither overflow (a panic in debug builds) nor make the age timer fire
+/// immediately forever (a busy redraw loop in release builds).
+#[test]
+fn absurd_timestamps_neither_overflow_nor_busy_loop() {
+    let mut s = three();
+    s[0].last_activity_at = Some(i64::MAX);
+    s[1].status_updated_at = i64::MIN + 1;
+    s[2].created_at = i64::MAX;
+    let mut h = H::sized(s, vec![], (60, 20));
+    h.advance(1_000);
+    let deadline = h.app.next_deadline().unwrap();
+    assert!(
+        deadline > h.now.mono,
+        "the age timer must not be due already"
+    );
+    // and the list renders
+    let mut t = ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 20)).unwrap();
+    t.draw(|f| crate::tui::view::render(&h.app, f)).unwrap();
+}
+
 // ----- preview -----------------------------------------------------------------
 
 #[test]

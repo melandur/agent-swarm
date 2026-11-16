@@ -54,28 +54,38 @@ impl GcReport {
     }
 }
 
-/// Runtime directories without a session row.
-pub fn orphan_runtime_dirs(ctx: &Context, known: &HashSet<String>) -> Vec<PathBuf> {
+/// Entries of the runtime directory (name, path).
+fn runtime_entries(ctx: &Context) -> Vec<(String, PathBuf)> {
     let Ok(rd) = std::fs::read_dir(ctx.paths.runtime_root()) else {
         return Vec::new();
     };
     rd.filter_map(|e| e.ok())
-        .filter(|e| !known.contains(&*e.file_name().to_string_lossy()))
-        .map(|e| e.path())
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
         .collect()
 }
 
-/// tmux sessions with our prefix that no row owns (one tmux call).
+/// Runtime directories without a session row.
+pub fn orphan_runtime_dirs(ctx: &Context, known: &HashSet<String>) -> Vec<PathBuf> {
+    runtime_entries(ctx)
+        .into_iter()
+        .filter(|(name, _)| !known.contains(name))
+        .map(|(_, p)| p)
+        .collect()
+}
+
+/// tmux sessions with our prefix that no row owns (one tmux call). tmux is
+/// asked *before* the database is read: a session's row is written before
+/// its tmux session is created, so a session started meanwhile is never
+/// taken for an orphan.
 pub fn orphan_tmux_sessions(ctx: &Context) -> Result<Vec<String>> {
+    let names = ctx.tmux.list_session_names()?;
     let owned: HashSet<String> = ctx
         .db
         .list_sessions(true)?
         .into_iter()
         .map(|s| s.tmux_session)
         .collect();
-    Ok(ctx
-        .tmux
-        .list_session_names()?
+    Ok(names
         .into_iter()
         .filter(|n| n.starts_with(TMUX_SESSION_PREFIX) && !owned.contains(n))
         .collect())
@@ -87,11 +97,22 @@ pub fn run(ctx: &Context, opts: GcOptions) -> Result<GcReport> {
         dry_run: opts.dry_run,
         ..GcReport::default()
     };
+    // The directory is listed *before* the session ids are read: a session
+    // inserted meanwhile (its runtime files are written after its row) is
+    // then known, never taken for an orphan.
+    let entries = runtime_entries(ctx);
     let known: HashSet<String> = ctx.db.session_ids()?.into_iter().collect();
-    for dir in orphan_runtime_dirs(ctx, &known) {
+    let orphans: Vec<PathBuf> = entries
+        .into_iter()
+        .filter(|(name, _)| !known.contains(name))
+        .map(|(_, p)| p)
+        .collect();
+    for dir in orphans {
         report.runtime_dirs.push(dir.to_string_lossy().into_owned());
         if !opts.dry_run {
-            let r = if dir.is_dir() {
+            // `symlink_metadata`: a symlink is removed itself, never followed.
+            let is_dir = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir());
+            let r = if is_dir {
                 std::fs::remove_dir_all(&dir)
             } else {
                 std::fs::remove_file(&dir)

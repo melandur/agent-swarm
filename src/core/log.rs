@@ -62,9 +62,11 @@ impl FileLogger {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir)?;
         }
+        use std::os::unix::fs::OpenOptionsExt;
         let f = OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(&self.path)?;
         let size = f.metadata().map(|m| m.len()).unwrap_or(0);
         Ok((f, size))

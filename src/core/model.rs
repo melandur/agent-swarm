@@ -218,6 +218,14 @@ pub struct Session {
     pub launch_unit: Option<String>,
     /// systemd unit (cgroup leaf) the tmux server ran in.
     pub launch_server_unit: Option<String>,
+    /// The launch's own pane (`%N`): text is typed here, never into another
+    /// pane the user split off.
+    pub launch_pane_id: Option<String>,
+    /// pid of the launch's pane process.
+    pub launch_pane_pid: Option<i64>,
+    /// Start time of that process (clock ticks since boot; guards against
+    /// pid reuse).
+    pub launch_pane_start: Option<i64>,
 }
 
 impl Session {

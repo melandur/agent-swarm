@@ -69,6 +69,99 @@ pub fn conversations_in_cmdline<S: AsRef<str>>(args: &[S]) -> Vec<String> {
     out
 }
 
+/// Conversation ids a command line opens as separate arguments only
+/// (`--resume <uuid>` as two argv elements, or `--resume=<uuid>`), not
+/// mentioned inside a longer argument such as a `sh -c` script.
+pub fn conversations_as_args<S: AsRef<str>>(args: &[S]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        let a = a.as_ref();
+        let value = if let Some((flag, v)) = a.split_once('=') {
+            matches!(flag, "--resume" | "--session-id").then_some(v)
+        } else if matches!(a, "--resume" | "-r" | "--session-id") {
+            args.get(i + 1).map(AsRef::as_ref)
+        } else {
+            None
+        };
+        if let Some(id) = value.and_then(as_uuid) {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    out
+}
+
+/// Fields of `/proc/<pid>/stat` after the command name: index 0 is the state
+/// (field 3), 1 the parent pid (field 4), 19 the start time (field 22).
+fn stat_fields(pid: u32) -> Option<Vec<String>> {
+    let text = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &text[text.rfind(')')? + 1..];
+    Some(rest.split_whitespace().map(str::to_string).collect())
+}
+
+/// Start time of a process in clock ticks since boot (`/proc/<pid>/stat`
+/// field 22): together with the pid it identifies the process.
+pub fn process_start(pid: u32) -> Option<i64> {
+    stat_fields(pid)?.get(19)?.parse().ok()
+}
+
+/// A running (not zombie) process's parent pid.
+fn live_parent(pid: u32) -> Option<u32> {
+    let f = stat_fields(pid)?;
+    if f.first().is_some_and(|s| s == "Z" || s == "X") {
+        return None;
+    }
+    f.get(1)?.parse().ok()
+}
+
+fn comm(pid: u32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|c| c.trim_end().to_string())
+}
+
+/// A tmux server or client. A tmux server keeps the argv of the client
+/// that started it (`... new-session ... -- claude --resume <uuid>`) for its
+/// whole life, so its command line names a conversation it does not hold.
+fn is_tmux(pid: u32, argv0: &str) -> bool {
+    let base = argv0.rsplit('/').next().unwrap_or(argv0);
+    base.starts_with("tmux") || comm(pid).is_some_and(|c| c.starts_with("tmux"))
+}
+
+/// Whether `pid` has a child process that is still running.
+fn has_live_child(pid: u32) -> bool {
+    if let Ok(text) = std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) {
+        return text
+            .split_whitespace()
+            .filter_map(|c| c.parse::<u32>().ok())
+            .any(|c| live_parent(c) == Some(pid));
+    }
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    rd.flatten()
+        .filter_map(|e| e.file_name().to_str().and_then(|n| n.parse::<u32>().ok()))
+        .any(|c| live_parent(c) == Some(pid))
+}
+
+/// When `pid` is still the process that started at `start` (clock ticks;
+/// unchecked when unknown) and runs as a child of a tmux server, that
+/// server's pid. Used to tell a session whose tmux server cannot be reached
+/// from here (another `TMUX_TMPDIR`, permissions) from one that ended.
+pub fn alive_under_tmux(pid: u32, start: Option<i64>) -> Option<u32> {
+    if pid == 0 {
+        return None;
+    }
+    let parent = live_parent(pid)?;
+    if start.is_some_and(|s| process_start(pid) != Some(s)) {
+        return None;
+    }
+    comm(parent)
+        .is_some_and(|c| c.starts_with("tmux"))
+        .then_some(parent)
+}
+
 fn read_args(path: &Path) -> Option<Vec<String>> {
     let raw = std::fs::read(path).ok()?;
     if raw.is_empty() {
@@ -92,7 +185,11 @@ fn env_var(pid: u32, key: &str) -> Option<String> {
 }
 
 /// Every open conversation on this machine: uuid → processes. One pass over
-/// `/proc` (a few ms); never includes this process.
+/// `/proc` (a few ms); never includes this process. tmux servers and clients
+/// are never holders (their argv is a copy of the command they started); a
+/// conversation only mentioned inside a longer argument (a `sh -c "claude
+/// --resume <uuid>; ..."` wrapper) counts only while that process still runs
+/// a child.
 pub fn open_conversations() -> HashMap<String, Vec<Holder>> {
     let mut out: HashMap<String, Vec<Holder>> = HashMap::new();
     let Ok(rd) = std::fs::read_dir("/proc") else {
@@ -109,9 +206,16 @@ pub fn open_conversations() -> HashMap<String, Vec<Holder>> {
         let Some(args) = read_args(&e.path().join("cmdline")) else {
             continue;
         };
-        let ids = conversations_in_cmdline(&args);
-        if ids.is_empty() {
+        let mut ids = conversations_in_cmdline(&args);
+        if ids.is_empty() || is_tmux(pid, args.first().map_or("", String::as_str)) {
             continue;
+        }
+        let direct = conversations_as_args(&args);
+        if ids.iter().any(|id| !direct.contains(id)) && !has_live_child(pid) {
+            ids = direct;
+            if ids.is_empty() {
+                continue;
+            }
         }
         let holder = Holder {
             pid,

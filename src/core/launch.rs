@@ -256,10 +256,11 @@ pub fn passthrough_env() -> Vec<(String, String)> {
     ]
     .iter()
     .filter_map(|k| {
-        std::env::var(k)
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map(|v| ((*k).to_string(), v))
+        std::env::var(k).ok().filter(|v| !v.is_empty()).map(|v| {
+            // relative to this process's cwd, not the session's
+            let v = crate::core::paths::absolute(v.into());
+            ((*k).to_string(), v.to_string_lossy().into_owned())
+        })
     })
     .collect()
 }

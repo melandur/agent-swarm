@@ -57,6 +57,14 @@ Other robustness rules:
   5 s). On timeout the child is killed and a typed error is returned, so a
   wedged tmux server cannot hang agent-swarm. If tmux fails during a status
   pass, no statuses are changed.
+* "No server" means only that: tmux said `no server running`, or the
+  socket file does not exist. Any other connect error (permission denied,
+  resource limits, a server that is exiting) is a tmux error, and the pass
+  changes nothing. A session missing from the answer whose launch's pane
+  process is still alive under *another* tmux server (this process cannot
+  reach the real server: a different `TMUX_TMPDIR`, a private `/tmp`) is not
+  recorded as ended either; the pass reports the problem, and `start`,
+  `restart` and `recover` refuse instead of starting a second server.
 * SQLite runs in WAL mode with `busy_timeout=5s` and foreign keys on. Every
   write is a short `BEGIN IMMEDIATE` transaction, so the CLI, hooks and TUI
   can use the database at the same time.
@@ -116,6 +124,12 @@ Other environment variables:
   the same server.
 * `AGENT_SWARM_LOG`: log level (`error`, `warn`, `info`, `debug`, `trace`).
 * `AGENT_SWARM_SESSION_ID`, `AGENT_SWARM_BIN`: set inside every session.
+
+A relative `AGENT_SWARM_*_DIR` is taken relative to the current directory
+and made absolute (hooks and sessions run elsewhere). The data directory
+(when agent-swarm creates it), `runtime/` and the log directory are private
+(0700); the database, runtime files, `tmux.conf` and logs are 0600: they hold
+pane output, inbox bodies and session paths.
 
 ## Configuration
 
@@ -196,9 +210,10 @@ Notes:
 
 `--json` is a global flag. List-style and lookup commands print JSON with it.
 
-Sessions can be named by full id, a unique id prefix, their tmux session
-name, or their title (exact match first, then case-insensitive). Ambiguous
-input is an error that lists the candidates.
+Sessions can be named by full id, a unique id prefix (at least 4
+characters, so `rm -f 3` cannot hit whichever id starts with `3`), their
+tmux session name, or their title (exact match first, then
+case-insensitive). Ambiguous input is an error that lists the candidates.
 
 Titles are unique (exact match). The database enforces it with a unique
 index, so two concurrent `add`s can never end up with the same title: with
@@ -220,7 +235,7 @@ Running `agent-swarm` without a subcommand opens the [TUI](#the-tui);
 | `session stop <s>` | Kill the tmux session and mark it `stopped`. It is no longer meant to be running. |
 | `session restart <s>` | Stop if running, then start (claude: `--resume`). |
 | `session attach <s> [--no-start]` | Attach this terminal; starts the session first unless `--no-start`. Inside a client of the same server it switches instead of nesting. After detaching, a finished turn is acknowledged. |
-| `session send <s> "msg" [--message-file f\|-] [--no-enter] [--raw]` | Paste text (multi-line safe), then press Enter. Sent from inside another agent-swarm session to a non-shell session, the text is prefixed with `[agent-swarm from:<sender id>] ` (`--raw` turns that off). |
+| `session send <s> "msg" [--message-file f\|-] [--no-enter] [--raw]` | Paste text (multi-line safe), then press Enter, into the pane the session was launched in (never into another pane you split off; a session started by an older agent-swarm that has several panes is refused until restarted). Sent from inside another agent-swarm session to a non-shell session, the text is prefixed with `[agent-swarm from:<sender id>] ` (`--raw` turns that off). |
 | `session output <s> [-n 50] [--escapes]` | Last lines of the pane. When the session is not running: the last lines recorded when it ended (with a note on stderr). |
 | `session show <s>` | Details of one session, including whether it is meant to be running, the current launch (pane and server units) and how its last launches ended (newest first, with the last output of the newest). For a launch killed by SIGKILL, or whose tmux server vanished, it asks the user journal (`journalctl --user -u <unit>`, only here, never in a status pass) whether systemd-oomd or the kernel OOM killer did it. |
 | `session current` | The session this shell runs in (exit 1 outside one). |
@@ -319,15 +334,22 @@ with `AGENT_SWARM_SESSION_ID`, `AGENT_SWARM_SOCKET`, `AGENT_SWARM_BIN` (and
 * **The hook handler is small and safe.** It opens the DB, does one
   transaction (read the row, update only if something changed, merge perf
   counters), prints nothing and always exits 0, even on bad input, unknown
-  sessions or a missing database (it never creates one). Measured with a
+  sessions, a panic or a missing database. It never creates or migrates a
+  database (a store of another schema version is left alone until the next
+  agent-swarm command migrates it), and waits at most 1 s for a lock (that
+  update is then dropped; the status pass's fallbacks cover it), so a busy
+  database cannot stall Claude. Measured with a
   release build: about 0.3 ms of work and about 1.6 ms wall time per call,
   process start included. For comparison, a full status pass over 30 sessions
   took about 2.3 ms, one tmux call.
 * **Stale hooks are ignored.** Each launch increments `launch_gen` and writes
   a new settings file for that generation. A late hook from the previous
   process, such as a `SessionEnd` fired by SIGHUP during `restart`, carries the
-  old generation and is dropped. Once tmux or the user has declared a session
-  stopped, only a `SessionStart` can change it again.
+  old generation and is dropped, and so is a late hook of a launch whose end
+  is already recorded (a `SessionStart` of a process that just died would
+  otherwise make it look alive). Once tmux or the user has declared a
+  session stopped, only a `SessionStart` of its current launch can change
+  it again.
 * **Identity.** `identity.md` tells the agent its session id, title, group
   and parent, the commands for messaging other sessions, and the completion
   protocol: a delegated task ends with the line
@@ -345,10 +367,23 @@ been accepted yet. Until you accept it, the session shows as `starting`, then
 **One conversation, one process.** Before `claude --resume <uuid>`, agent-swarm
 looks for another process that has the same conversation open (a
 `--resume`/`--session-id <uuid>` argument in `/proc/*/cmdline`; Linux only).
-If one exists and it is not this session's own previous process, `session
-start` fails and names the pid: two processes appending to one transcript
-corrupt it. This matters most while agent-deck still runs the same
-conversation after an import.
+tmux servers and clients are ignored (a tmux server keeps, for its whole
+life, the command line of the client that started it), and a conversation
+only mentioned inside a shell wrapper's command string (`sh -c "claude
+--resume <uuid>; ..."`) counts only while that wrapper still runs a child.
+If a holder exists, `session start` fails and names the pid: two processes
+appending to one transcript corrupt it. This session's own previous process
+(a restart racing its exit) is waited for 5 s; if it is still there, the
+start fails too.
+
+This scan cannot see a process that ran `/clear`: it keeps its *old*
+conversation id in its command line while it writes the new one. So a
+second check refuses to resume a conversation whose transcript
+(`<claude config dir>/projects/*/<uuid>.jsonl`) was modified in the last
+2 minutes by someone other than this session's own last launch. Both checks
+are best effort: a conversation open elsewhere but idle for longer is not
+detected. This matters most while agent-deck still runs the same
+conversation after an import: stop it there before `session start`.
 
 ### Parent notifications
 
@@ -377,9 +412,14 @@ typing, so concurrent passes (TUI plus a CLI `list`) never deliver it twice; a
 failed send releases the claim for a later pass (a process killed between
 claim and send loses that one wake; the item stays in the inbox). Only Claude parents are
 woken, and only while they sit at their prompt (`idle`, or `waiting` after a
-finished turn) with a live pane. Never during a permission or input dialog,
-never into a shell (the line would run as a command), never into archived
-sessions. Several items for one parent are joined into one line. Waking does
+finished turn) *as reported by Claude's hooks or by you* (`session ack`):
+never on a status the status pass only guessed ("no output for a while", an
+adopted session). The line goes into the pane the parent was launched in
+(not into a pane you split off), and only while Claude, not a shell, is that
+pane's foreground program: a `[tools.claude] command` wrapper script must
+`exec` Claude. Never during a permission or input dialog, never into a
+shell session (the line would run as a command), never into archived
+sessions, never while the tmux view is unreliable (see above). Several items for one parent are joined into one line. Waking does
 not drain the inbox. Without the TUI, wakes happen only when something runs a
 status pass (`agent-swarm status` in a loop works).
 
@@ -468,16 +508,27 @@ at the same time.
 Consequences:
 
 * A shell (or Claude) that exits with status 0 is `stopped`, not `error`, and
-  is no longer meant to be running. Anything else keeps the session "meant
-  to be running" so `recover` can bring it back.
+  is no longer meant to be running. A **shell** session whose shell exits by
+  itself with any status (`exit` or Ctrl-D after a failed command) was closed
+  by you too: it is `error` with its exit status recorded, but no longer
+  meant to be running, and an attached client is detached as for status 0.
+  Anything else (a tool or Claude failing, a signal, a lost server, a
+  reboot) keeps the session "meant to be running" so `recover` can bring it
+  back.
 * `session stop` and `session restart` are not deaths: the launch is closed
-  without a record (and `stop` clears "meant to be running").
+  without a record (and `stop` clears "meant to be running"), in the
+  database *before* the tmux session is killed, so a status pass running at
+  the same time never records the kill as a death. Of two concurrent starts
+  of one session exactly one launches; the other fails ("being started by
+  another process").
 * A recorded death of a child is posted to its parent's inbox, also when a
   Claude hook (`SessionEnd`) had already marked the child `stopped`.
-* Storage: schema v3, migrated in place by the first command after the
-  upgrade (new columns on `sessions`, a new `session_deaths` table; no row
-  or value is changed, sessions that were live become "meant to be
-  running"). `doctor` reads a v2 database without migrating it. Sessions
+* Storage: schema v4, migrated in place by the first command after the
+  upgrade (v3: new columns on `sessions`, a new `session_deaths` table; no
+  row or value is changed, sessions that were live become "meant to be
+  running"; v4: the launch's pane id, pid and start time, unknown for
+  sessions launched before). `doctor` reads a v2 or v3 database without
+  migrating it. Sessions
   launched before the upgrade have no launch facts (start time, boot id,
   server start), so their end is classified with less detail (no reboot
   detection, no uptime).
@@ -690,6 +741,12 @@ exists in agent-deck (`[profiles.<name>.claude] config_dir`) but not in
 agent-swarm: add the suggested `[accounts.<name>]` section and run the import
 again.
 
+**Start imported sessions after their account is configured.** A Claude
+session imported while its account is missing is not resumable; started
+like that, it begins a new conversation, and a later import leaves a
+started session alone, so the agent-deck conversation id is no longer
+carried over. Add the `[accounts.*]` sections and re-run the import first.
+
 **A busy database.** If agent-deck holds a lock longer than
 `--busy-timeout-ms` (for example while migrating), the import stops with an
 error and nothing is imported; run it again.
@@ -715,6 +772,19 @@ refuses to resume a conversation another process holds (it names the pid).
 5. Optional: `[inbox] wake_parents = true` for agent-deck-style parent
    notifications; `session archive` replaces agent-deck's archive.
 
+## Known limitations
+
+* A permission or input dialog dismissed with Esc fires no hook: the
+  session stays `waiting` (`permission_prompt`) until Claude reports again.
+* After a suspend/resume, the "running with no output for 30 s → idle"
+  fallback can briefly show a working Claude as `idle` until its next hook.
+* A TUI from before schema v4 that stays open while a newer agent-swarm
+  migrates the database keeps writing with the old semantics; close the
+  TUI before upgrading. (From v4 on, a status pass notices a schema migrated
+  under it and stops with "restart this one".)
+* `import --dry-run` / `import` open agent-deck's `state.db` read-only, but
+  SQLite may still create its `-wal`/`-shm` files if they do not exist.
+
 ## Development
 
 ```sh
@@ -724,7 +794,11 @@ cargo fmt
 ```
 
 The integration tests (`tests/cli.rs`, `tests/import.rs`, `tests/parity.rs`,
-`tests/lifecycle.rs`, `tests/tui_e2e.rs`) drive the real binary.
+`tests/lifecycle.rs`, `tests/tui_e2e.rs`, `tests/review_findings.rs`) drive
+the real binary; `tests/review_findings.rs` holds the regression tests of an
+independent review (unreachable servers, split panes, conversation guards,
+restart/stop races, concurrent starts, tmux argument rewriting, reaping,
+hook bounds, file modes, broken pipes).
 `tests/lifecycle.rs` covers death records, `recover` (including a server
 killed under its sessions and the fast-death rule), a v2 database upgraded
 through the binary, `launch_as` scope/direct and `protect_panes`; the

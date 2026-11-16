@@ -971,6 +971,9 @@ fn plan(
             launch_server_start: None,
             launch_unit: None,
             launch_server_unit: None,
+            launch_pane_id: None,
+            launch_pane_pid: None,
+            launch_pane_start: None,
         };
         e.action = Action::Imported;
         e.title = Some(title);

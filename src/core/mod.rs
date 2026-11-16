@@ -147,7 +147,23 @@ impl Context {
 
     /// The status engine bound to this context.
     pub fn status_engine(&self) -> StatusEngine<'_> {
-        StatusEngine::new(&self.db, &self.tmux, status::ReconcileOptions::default())
+        StatusEngine::new(&self.db, &self.tmux, self.reconcile_options())
+    }
+
+    /// Reconcile options for this context. A start writes `starting` before
+    /// it creates the tmux session (one tmux call, plus a systemd-run
+    /// retry): the grace before a missing session counts as ended covers
+    /// two full tmux timeouts, so a slow `new-session` is not recorded as a
+    /// death while it is still running.
+    pub fn reconcile_options(&self) -> status::ReconcileOptions {
+        let d = status::ReconcileOptions::default();
+        let timeout = i64::try_from(self.tmux.timeout().as_millis()).unwrap_or(i64::MAX);
+        status::ReconcileOptions {
+            starting_grace_ms: d
+                .starting_grace_ms
+                .max(timeout.saturating_mul(2).saturating_add(1_000)),
+            ..d
+        }
     }
 
     /// Run one status pass: one `tmux list-panes -a`, one DB read, and writes

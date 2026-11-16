@@ -116,9 +116,16 @@ fn pending_death(row: &Session, end: &PaneEnd, pane_id: Option<&str>, now: i64) 
         boot_id: row.launch_boot_id.as_deref(),
         server_start_s: row.launch_server_start,
     };
+    let verdict = death::classify(end, &facts, crate::core::util::boot_id(), now);
+    // A shell's own exit was asked for by its user, whatever the status.
+    let verdict = if row.tool == Tool::Shell {
+        verdict.ended_by_user()
+    } else {
+        verdict
+    };
     PendingDeath {
         launch_gen: row.launch_gen,
-        verdict: death::classify(end, &facts, crate::core::util::boot_id(), now),
+        verdict,
         started_at: row.started_at,
         pane_id: pane_id.map(str::to_string),
         unit: row.launch_unit.clone(),
@@ -468,8 +475,14 @@ pub struct PassReport {
     pub changes: Vec<Change>,
     /// The tmux snapshot (None when tmux failed; then no changes are made).
     pub snapshot: Option<TmuxSnapshot>,
-    /// Set when the tmux call failed (timeout, missing binary, ...).
+    /// Set when the tmux call failed (timeout, missing binary, ...), or when
+    /// its answer cannot be trusted (sessions missing from it whose panes are
+    /// alive under a tmux server this process cannot reach). Front ends must
+    /// not start or recover anything then.
     pub tmux_error: Option<String>,
+    /// Dead panes this pass reaped (the server exits when that killed its
+    /// last session).
+    pub reaped: usize,
     pub elapsed: Duration,
     /// Groups, when asked for ([`PassExtras::groups`]).
     pub groups: Option<Vec<Group>>,
@@ -531,6 +544,17 @@ impl<'a> StatusEngine<'a> {
 
     fn run(&self, write: bool, extras: PassExtras) -> Result<PassReport> {
         let t = Instant::now();
+        // A long-running front end (the TUI) must not keep writing with the
+        // semantics of a schema another agent-swarm has since migrated away.
+        let v = self.db.schema_version()?;
+        if v != self.db.schema() {
+            return Err(crate::core::error::Error::Invalid(format!(
+                "the database {} is now at schema v{v}, but this agent-swarm opened it at v{}: \
+                 another (newer) agent-swarm migrated it; restart this one",
+                self.db.path().display(),
+                self.db.schema()
+            )));
+        }
         let mut rows = self.db.list_sessions(true)?;
         let read_extras = |r: &mut PassReport| -> Result<()> {
             if extras.groups {
@@ -566,6 +590,24 @@ impl<'a> StatusEngine<'a> {
         } else {
             reconcile(&rows, &snap, now, &self.opts)
         };
+        let hidden = hidden_sessions(&rows, &changes, &snap);
+        let unreliable = (!hidden.is_empty()).then(|| {
+            changes.retain(|c| !hidden.iter().any(|h| h.0 == c.session_id));
+            let list: Vec<String> = hidden
+                .iter()
+                .map(|(_, title, pid, server)| format!("{title} (pid {pid}, tmux pid {server})"))
+                .collect();
+            let msg = format!(
+                "{} session(s) missing from tmux socket '{}' have panes still alive under a \
+                 tmux server this process cannot reach ({}); is TMUX_TMPDIR different, or are \
+                 permissions wrong? Nothing was recorded",
+                hidden.len(),
+                self.tmux.socket_name(),
+                list.join(", ")
+            );
+            log::warn!("status pass: {msg}");
+            msg
+        });
         let units = if write {
             units_to_record(&rows, &snap, now)
         } else {
@@ -583,7 +625,6 @@ impl<'a> StatusEngine<'a> {
                 apply_changes_tx(tx, &changes, now)
             })?;
             perf::record("status.write", tw.elapsed());
-            self.reap_dead_panes(&a);
             for (id, launch_gen, unit) in &units {
                 if let Some(row) = rows
                     .iter_mut()
@@ -617,6 +658,14 @@ impl<'a> StatusEngine<'a> {
                 }
             }
         }
+        // Dead panes whose launch end is recorded (now, or by an earlier pass
+        // whose reap failed) are reaped: one guarded call (dead panes of the
+        // same session only).
+        let reaped = if write {
+            self.reap_dead_panes(&rows, &snap)
+        } else {
+            0
+        };
         let elapsed = t.elapsed();
         perf::record(
             if write {
@@ -630,7 +679,8 @@ impl<'a> StatusEngine<'a> {
             sessions: rows,
             changes: applied,
             snapshot: Some(snap),
-            tmux_error: None,
+            tmux_error: unreliable,
+            reaped,
             elapsed,
             ..PassReport::default()
         };
@@ -663,21 +713,62 @@ impl<'a> StatusEngine<'a> {
         }
     }
 
-    /// Kill the dead panes whose deaths were just recorded (by pane id, so
-    /// a session restarted meanwhile under the same name is never hit).
-    fn reap_dead_panes(&self, applied: &[Change]) {
-        let ids: Vec<&str> = applied
+    /// Kill the dead panes of sessions whose launch end is recorded (`rows`
+    /// as updated by this pass). By pane id, and only while that pane is
+    /// still dead and in the same session, so a session restarted meanwhile
+    /// (or a pane id reused by a new server) is never hit. Returns how many
+    /// panes it tried to reap.
+    fn reap_dead_panes(&self, rows: &[Session], snap: &TmuxSnapshot) -> usize {
+        let panes: Vec<(&str, Option<&str>)> = rows
             .iter()
-            .filter_map(|c| c.death.as_ref()?.pane_id.as_deref())
+            .filter(|r| r.archived_at.is_none() && !r.launch_open() && !r.status.is_live())
+            .filter_map(|r| {
+                let p = snap.get(&r.tmux_session).filter(|p| p.dead)?;
+                Some((p.pane_id.as_str(), Some(r.tmux_session.as_str())))
+            })
             .collect();
-        if ids.is_empty() {
-            return;
+        if panes.is_empty() {
+            return 0;
         }
-        if let Err(e) = self.tmux.kill_panes(&ids) {
+        if let Err(e) = self.tmux.kill_dead_panes(&panes) {
             log::warn!("reaping dead panes failed: {e}");
         }
+        panes.len()
     }
 }
+
+/// Sessions a pass would record as vanished although their launch's pane
+/// process is alive under a tmux server other than the one this pass sees
+/// (the server is there, this process just cannot reach it): (id, title,
+/// pane pid, server pid). Reads `/proc`, only for vanished sessions.
+fn hidden_sessions(
+    rows: &[Session],
+    changes: &[Change],
+    snap: &TmuxSnapshot,
+) -> Vec<(String, String, u32, u32)> {
+    let check = |row: &Session| -> Option<(String, String, u32, u32)> {
+        let pid = u32::try_from(row.launch_pane_pid?).ok()?;
+        let server = crate::core::procscan::alive_under_tmux(pid, row.launch_pane_start)?;
+        (snap.server_pid != Some(server)).then(|| (row.id.clone(), row.title.clone(), pid, server))
+    };
+    let candidates: Vec<&Session> = changes
+        .iter()
+        .filter(|c| c.death.as_ref().is_some_and(|d| d.pane_id.is_none()))
+        .filter_map(|c| rows.iter().find(|r| r.id == c.session_id))
+        .filter(|r| check(r).is_some())
+        .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    // Right after a server was killed its panes can outlive it for a few
+    // milliseconds: only panes still alive a moment later are hidden.
+    std::thread::sleep(HIDDEN_RECHECK);
+    candidates.into_iter().filter_map(check).collect()
+}
+
+/// Pause before a vanished session's live pane is believed (see
+/// [`hidden_sessions`]).
+const HIDDEN_RECHECK: Duration = Duration::from_millis(250);
 
 // ----- waking parents ([inbox] wake_parents) -------------------------------
 
@@ -696,17 +787,26 @@ const WAKE_LINE_MAX: usize = 1_000;
 pub struct WakePlan {
     pub parent_id: String,
     pub tmux_session: String,
+    /// The parent launch's pane (`%N`), where the line is typed.
+    pub pane_id: Option<String>,
     /// (inbox item id, `[agent-swarm from:<child>] <notice>`), oldest first.
     pub items: Vec<(i64, String)>,
 }
 
 /// Whether a parent may be typed into now: a live Claude pane sitting at its
-/// prompt (`idle`, or `waiting` because a finished turn was not looked at).
-/// Never while a permission or input dialog is open, never into a shell
-/// (the text would run as a command), never for archived sessions.
+/// prompt (`idle`, or `waiting` because a finished turn was not looked at),
+/// as reported by Claude's hooks or the user (never a status the status pass
+/// guessed: "no output for a while", an adopted session). Never while a
+/// permission or input dialog is open, never into a shell (the text would
+/// run as a command: neither a shell session nor a pane whose foreground
+/// program is a shell), never for archived sessions.
 pub fn wakeable(parent: &Session, snap: &TmuxSnapshot) -> bool {
     parent.tool == Tool::Claude
         && parent.archived_at.is_none()
+        && matches!(
+            parent.status_source,
+            StatusSource::Hook | StatusSource::User
+        )
         && match parent.status {
             Status::Idle => true,
             Status::Waiting => {
@@ -714,7 +814,9 @@ pub fn wakeable(parent: &Session, snap: &TmuxSnapshot) -> bool {
             }
             _ => false,
         }
-        && snap.get(&parent.tmux_session).is_some_and(|p| !p.dead)
+        && snap
+            .get(&parent.tmux_session)
+            .is_some_and(|p| !p.dead && !is_shell_command(&p.current_command))
 }
 
 /// One-line rendering of a pending item: control characters become spaces.
@@ -755,6 +857,7 @@ pub fn plan_wakes(
             None => plans.push(WakePlan {
                 parent_id: parent.id.clone(),
                 tmux_session: parent.tmux_session.clone(),
+                pane_id: parent.launch_pane_id.clone(),
                 items: vec![item],
             }),
         }
@@ -795,12 +898,35 @@ pub fn wake_parents(
     let Some(snap) = &report.snapshot else {
         return Ok(0);
     };
+    if report.tmux_error.is_some() {
+        return Ok(0);
+    }
     let pending = db.pending_wakes()?;
     if pending.is_empty() {
         return Ok(0);
     }
     let mut delivered = 0;
     for plan in plan_wakes(&pending, &report.sessions, snap) {
+        // Type into the parent launch's own pane, and only while Claude (not
+        // a shell) is its foreground program.
+        let target = match tmux.typing_target(&plan.tmux_session, plan.pane_id.as_deref()) {
+            Ok(crate::core::tmux::TypingTarget::Pane { id, command })
+                if !is_shell_command(&command) =>
+            {
+                id
+            }
+            Ok(t) => {
+                log::debug!(
+                    "not waking parent {}: its pane is not a Claude prompt ({t:?})",
+                    short_id(&plan.parent_id)
+                );
+                continue;
+            }
+            Err(e) => {
+                log::warn!("not waking parent {}: {e}", short_id(&plan.parent_id));
+                continue;
+            }
+        };
         let ids: Vec<i64> = plan.items.iter().map(|(id, _)| *id).collect();
         let won = db.claim_wakes(&ids, now_ms())?;
         if won.is_empty() {
@@ -813,7 +939,7 @@ pub fn wake_parents(
             .map(|(_, t)| t.as_str())
             .collect();
         let line = compose_wake_line(&texts);
-        match tmux.send_text(&plan.tmux_session, &line, true, enter_delay) {
+        match tmux.send_text_to(&target, &plan.tmux_session, &line, true, enter_delay) {
             Ok(()) => {
                 delivered += won.len();
                 log::info!(
@@ -1087,6 +1213,8 @@ mod tests {
     fn claude_parent(id: &str, status: Status, detail: Option<&str>) -> Session {
         let mut s = row(id, Tool::Claude, status, NOW);
         s.status_detail = detail.map(str::to_string);
+        // Claude reports its prompt through hooks.
+        s.status_source = StatusSource::Hook;
         s
     }
 
@@ -1143,6 +1271,87 @@ mod tests {
             plans[0].items[0].1,
             "[agent-swarm from:kid] done status=ok summary=x"
         );
+    }
+
+    /// Review finding 2: a prompt the status pass only guessed (no output
+    /// for 30 s, an adopted session) or a shell in the foreground is never
+    /// typed into.
+    #[test]
+    fn wakes_need_a_hook_or_user_reported_prompt_and_no_foreground_shell() {
+        let s = snap(vec![
+            pane("as-p", false, None, "claude", 0),
+            pane("as-sh", false, None, "bash", 0),
+        ]);
+        let mut p = claude_parent("p", Status::Idle, None);
+        assert!(wakeable(&p, &s));
+        p.status_source = StatusSource::User;
+        assert!(wakeable(&p, &s), "acknowledged by the user");
+        for src in [StatusSource::Tmux, StatusSource::System] {
+            p.status_source = src;
+            assert!(!wakeable(&p, &s), "{src}");
+        }
+        let mut sh = claude_parent("sh", Status::Idle, None);
+        sh.tmux_session = "as-sh".into();
+        assert!(!wakeable(&sh, &s), "a shell in the foreground");
+        // the heuristic fallbacks produce tmux-sourced statuses
+        let mut r = row("r", Tool::Claude, Status::Running, NOW - 120_000);
+        r.status_source = StatusSource::Hook;
+        let quiet = snap(vec![pane(
+            "as-r",
+            false,
+            None,
+            "claude",
+            (NOW - 120_000) / 1000,
+        )]);
+        let c = reconcile(&[r], &quiet, NOW, &opts());
+        assert_eq!(c[0].to, Some(Status::Idle));
+        let mut after = claude_parent("r", Status::Idle, c[0].detail.as_deref());
+        after.status_source = StatusSource::Tmux;
+        assert!(!wakeable(&after, &quiet));
+    }
+
+    #[test]
+    fn a_pass_refuses_a_schema_migrated_under_it() {
+        let db = Db::open_in_memory().unwrap();
+        let tmux = Tmux::new(
+            "tmux",
+            &format!("agent-swarm-unit-none-{}", std::process::id()),
+            Duration::from_secs(5),
+        );
+        let engine = StatusEngine::new(&db, &tmux, ReconcileOptions::default());
+        assert!(engine.dry_pass().is_ok());
+        db.conn()
+            .pragma_update(None, "user_version", db::SCHEMA_VERSION + 1)
+            .unwrap();
+        let e = engine.pass().unwrap_err().to_string();
+        assert!(e.contains("restart"), "{e}");
+    }
+
+    /// Shells closed by their user are not recovered; failing tools are.
+    #[test]
+    fn a_shell_exit_clears_desired_running_a_tool_exit_keeps_it() {
+        let mut sh = launched("sh", Tool::Shell, Status::Idle, NOW - 600_000);
+        sh.tmux_session = "as-sh".into();
+        let mut tool = launched(
+            "t",
+            Tool::Custom("x".into()),
+            Status::Running,
+            NOW - 600_000,
+        );
+        tool.tmux_session = "as-t".into();
+        let mut killed = launched("k", Tool::Shell, Status::Idle, NOW - 600_000);
+        killed.tmux_session = "as-k".into();
+        let s = snap(vec![
+            dead("as-sh", Some(130), None, NOW / 1000),
+            dead("as-t", Some(1), None, NOW / 1000),
+            dead("as-k", None, Some(9), NOW / 1000),
+        ]);
+        let c = reconcile(&[sh, tool, killed], &s, NOW, &opts());
+        let keep: Vec<bool> = c
+            .iter()
+            .map(|c| c.death.as_ref().unwrap().verdict.keeps_desired_running())
+            .collect();
+        assert_eq!(keep, vec![false, true, true]);
     }
 
     #[test]

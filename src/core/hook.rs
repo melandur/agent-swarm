@@ -245,12 +245,12 @@ fn apply_tx(
         Option<String>,
         bool,
         String,
-        i64,
+        (i64, i64),
     );
     let row: Option<Row> = tx
         .query_row(
             "SELECT status, status_source, status_detail, parent_id, tool_session_id, tool_resumable, title, \
-             launch_gen FROM sessions WHERE id = ?1",
+             launch_gen, ended_gen FROM sessions WHERE id = ?1",
             [session_id],
             |r| {
                 Ok((
@@ -261,16 +261,28 @@ fn apply_tx(
                     r.get(4)?,
                     r.get(5)?,
                     r.get(6)?,
-                    r.get(7)?,
+                    (r.get(7)?, r.get(8)?),
                 ))
             },
         )
         .optional()?;
-    let Some((status, source, detail, parent_id, tool_sid, resumable, title, launch_gen)) = row
+    let Some((
+        status,
+        source,
+        detail,
+        parent_id,
+        tool_sid,
+        resumable,
+        title,
+        (launch_gen, ended_gen),
+    )) = row
     else {
         return Ok(Applied::UnknownSession);
     };
-    if hook_gen.is_some_and(|g| g != launch_gen) {
+    // A hook of another launch, or of this launch after its end was
+    // recorded (a late SessionStart of a process that already died would
+    // otherwise make the session look alive and get its end recorded twice).
+    if hook_gen.is_some_and(|g| g != launch_gen || ended_gen >= launch_gen) {
         return Ok(Applied::Stale);
     }
     let status: Status = status.parse().unwrap_or(Status::Error);
@@ -378,17 +390,28 @@ pub struct HookArgs {
     pub data_dir: Option<PathBuf>,
 }
 
-/// Entry point for `agent-swarm hook <event>`. Never fails, never prints.
+/// Longest a hook waits for a database lock (Claude cancels hooks after
+/// [`crate::core::launch::HOOK_TIMEOUT_SECS`]; a status update that misses
+/// the lock is dropped, the status pass's fallbacks cover it).
+pub const HOOK_BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(1_000);
+
+/// Entry point for `agent-swarm hook <event>`. Never fails, never prints
+/// (a panic is caught and logged).
 pub fn run(args: &HookArgs) {
     let t = Instant::now();
-    if let Err(e) = run_inner(
-        &args.event,
-        args.session.clone(),
-        args.hook_gen,
-        args.data_dir.clone(),
-        t,
-    ) {
-        log::warn!("hook {} failed: {e}", args.event);
+    let res = std::panic::catch_unwind(|| {
+        run_inner(
+            &args.event,
+            args.session.clone(),
+            args.hook_gen,
+            args.data_dir.clone(),
+            t,
+        )
+    });
+    match res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => log::warn!("hook {} failed: {e}", args.event),
+        Err(_) => log::error!("hook {} panicked", args.event),
     }
 }
 
@@ -423,11 +446,6 @@ fn run_inner(
         None => crate::core::paths::Paths::from_env()?.data_dir,
     };
     let db_path = data_dir.join("agent-swarm.db");
-    if !db_path.exists() {
-        // Never create a store from inside a hook.
-        log::debug!("hook {}: no database at {}", ev.as_str(), db_path.display());
-        return Ok(());
-    }
     apply_from_path(&db_path, &session_id, hook_gen, ev, &payload, t)
 }
 
@@ -439,7 +457,15 @@ fn apply_from_path(
     payload: &HookPayload,
     t: Instant,
 ) -> Result<()> {
-    let db = Db::open(db_path)?;
+    // Never create, never migrate a store from inside a hook.
+    let Some(db) = Db::open_for_hook(db_path, HOOK_BUSY_TIMEOUT)? else {
+        log::debug!(
+            "hook {}: no usable database at {} (missing or another schema version)",
+            ev.as_str(),
+            db_path.display()
+        );
+        return Ok(());
+    };
     let outcome = map_event(ev, payload);
     let now = now_ms();
     let applied = db.write(|tx| {
@@ -760,8 +786,16 @@ mod tests {
     #[test]
     fn stale_generation_is_ignored() {
         let db = setup();
-        db.mark_starting("child", None, false, 2, Some("launching"), 1)
-            .unwrap();
+        // two launches (the first ended by a restart): the second is current
+        for g in [1, 2] {
+            assert!(
+                db.mark_starting("child", None, false, g, Some("launching"), 1)
+                    .unwrap()
+            );
+            if g == 1 {
+                db.close_launch("child", "restarting", 1).unwrap();
+            }
+        }
         // a late SessionEnd from the previous process (hook_gen 1)
         let end = map_event(HookEvent::SessionEnd, &HookPayload::default());
         assert_eq!(

@@ -30,9 +30,16 @@ pub struct Paths {
 }
 
 impl Paths {
-    /// Resolve all directories from the process environment.
+    /// Resolve all directories from the process environment. A relative
+    /// `AGENT_SWARM_*_DIR` is made absolute against the current directory:
+    /// the paths are handed to hooks and sessions running elsewhere.
     pub fn from_env() -> Result<Paths> {
-        Paths::resolve(|k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned()))
+        let p = Paths::resolve(|k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned()))?;
+        Ok(Paths {
+            config_dir: absolute(p.config_dir),
+            data_dir: absolute(p.data_dir),
+            cache_dir: absolute(p.cache_dir),
+        })
     }
 
     /// Resolve with an injectable env lookup (for tests).
@@ -108,13 +115,34 @@ impl Paths {
     }
 
     /// Create the data, runtime and log directories (config dir is only
-    /// created when a config file is written).
+    /// created when a config file is written). They hold pane output, inbox
+    /// bodies and logs: the runtime and log directories are made private
+    /// (0700), and so is the data directory when it is created here.
     pub fn ensure_dirs(&self) -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true).mode(0o700);
         for d in [self.data_dir.clone(), self.runtime_root(), self.log_dir()] {
-            std::fs::create_dir_all(&d).ctx(|| format!("creating {}", d.display()))?;
+            b.create(&d).ctx(|| format!("creating {}", d.display()))?;
+        }
+        for d in [self.runtime_root(), self.log_dir()] {
+            let private = std::fs::metadata(&d).is_ok_and(|m| m.permissions().mode() & 0o077 == 0);
+            if !private {
+                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o700))
+                    .ctx(|| format!("restricting {}", d.display()))?;
+            }
         }
         Ok(())
     }
+}
+
+/// `p` made absolute against the current directory (unchanged if that
+/// fails or it already is).
+pub fn absolute(p: PathBuf) -> PathBuf {
+    if p.is_absolute() {
+        return p;
+    }
+    std::path::absolute(&p).unwrap_or(p)
 }
 
 #[cfg(test)]

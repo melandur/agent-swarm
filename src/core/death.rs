@@ -156,13 +156,28 @@ pub struct Verdict {
     pub detail: String,
     /// One line for humans: detail plus how long it ran.
     pub summary: String,
+    /// The session stays meant to be running (`recover` brings it back).
+    /// False for a clean exit; the status pass also clears it for a shell
+    /// that exited on its own (see [`Verdict::ended_by_user`]).
+    pub keep_desired: bool,
 }
 
 impl Verdict {
-    /// A clean exit clears `desired_running`; every other end keeps it so
-    /// `recover` can bring the session back.
+    /// Whether `desired_running` survives this end: a clean exit (or an exit
+    /// the user asked for, [`Verdict::ended_by_user`]) clears it; every
+    /// other end keeps it so `recover` can bring the session back.
     pub fn keeps_desired_running(&self) -> bool {
-        !self.cause.is_clean()
+        self.keep_desired
+    }
+
+    /// A shell that exits by itself was closed by its user (`exit`, Ctrl-D),
+    /// whatever its status (the status of the last command): not meant to be
+    /// running any more. A signal is not that.
+    pub fn ended_by_user(mut self) -> Verdict {
+        if self.cause == Cause::ExitCode && self.exit_status.is_some() {
+            self.keep_desired = false;
+        }
+        self
     }
 }
 
@@ -320,6 +335,7 @@ pub fn classify(
         status,
         detail,
         summary,
+        keep_desired: !cause.is_clean(),
     }
 }
 

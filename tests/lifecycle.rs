@@ -92,7 +92,10 @@ fn clean_failing_signalled_and_fast_exits_are_recorded() {
     let s = env.show("fail");
     assert_eq!(s["status"], "error");
     assert_eq!(s["status_detail"], "process exited with status 7");
-    assert_eq!(s["desired_running"], true);
+    // A shell that exits by itself was closed by its user, whatever its
+    // status (review finding 9; was `true`): not meant to be running.
+    // Tools that fail stay meant to be running (tests/review_findings.rs).
+    assert_eq!(s["desired_running"], false);
 
     // killed by a signal
     let name = env.show("sig")["tmux_session"]
@@ -534,7 +537,7 @@ fn a_v2_database_is_read_by_doctor_and_upgraded_by_the_next_command() {
     );
     // any other command migrates, keeping every row
     let list = env.json(&["list"]);
-    assert_eq!(version(), 3);
+    assert_eq!(version(), agent_swarm::core::db::SCHEMA_VERSION); // v2 -> current (v4)
     assert_eq!(list.as_array().unwrap().len(), 2);
     let idle = env.show("was-idle");
     assert_eq!(idle["status"], "stopped");

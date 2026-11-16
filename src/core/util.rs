@@ -64,7 +64,7 @@ pub fn home_dir() -> Option<PathBuf> {
 
 /// Human friendly relative age ("5s", "3m", "2h", "4d").
 pub fn format_age(from_ms: i64, now_ms: i64) -> String {
-    let secs = (now_ms - from_ms).max(0) / 1000;
+    let secs = now_ms.saturating_sub(from_ms).max(0) / 1000;
     if secs < 60 {
         format!("{secs}s")
     } else if secs < 3600 {
@@ -77,25 +77,36 @@ pub fn format_age(from_ms: i64, now_ms: i64) -> String {
 }
 
 /// Write `contents` to `path` atomically: write a temp file in the same
-/// directory, fsync it, then rename over the destination.
+/// directory, fsync it, then rename over the destination. The file is
+/// private (0600); missing directories are created private (0700).
 pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(dir)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = dir.join(format!(
-        ".{file_name}.tmp-{}-{}",
+        ".{file_name}.tmp-{}-{}-{}",
         std::process::id(),
-        now_ms()
+        now_ms(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let result = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&tmp)?;
         f.write_all(contents)?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)

@@ -143,6 +143,17 @@ const MIGRATIONS: &[&str] = &[
     CREATE INDEX session_deaths_session ON session_deaths(session_id, id);
     CREATE INDEX session_deaths_detected ON session_deaths(detected_at);
     "#,
+    // v4: the launch's own pane. `launch_pane_id` (`%N` from `new-session
+    // -P`) is where text is typed (never another pane the user split off);
+    // `launch_pane_pid` and `launch_pane_start` (its start time in clock
+    // ticks since boot, against pid reuse) tell a session whose tmux server
+    // cannot be reached from here apart from one that really ended. Existing
+    // rows keep NULL (unknown) until their next launch.
+    r#"
+    ALTER TABLE sessions ADD COLUMN launch_pane_id TEXT;
+    ALTER TABLE sessions ADD COLUMN launch_pane_pid INTEGER;
+    ALTER TABLE sessions ADD COLUMN launch_pane_start INTEGER;
+    "#,
 ];
 
 /// Current schema version understood by this binary.
@@ -161,10 +172,19 @@ const SESSION_COLS_V3_COMPAT: &str = "(status IN ('starting','running','waiting'
      CASE WHEN status IN ('starting','running','waiting','idle') AND archived_at IS NULL \
      THEN launch_gen - 1 ELSE launch_gen END, NULL, NULL, NULL, NULL, NULL";
 
+/// The v3 columns.
+const SESSION_COLS_V3: &str = "desired_running, ended_gen, started_at, launch_boot_id, \
+     launch_server_start, launch_unit, launch_server_unit";
+
+/// What a read-only open of a database older than v4 selects instead of the
+/// v4 columns (launch_pane_id, launch_pane_pid, launch_pane_start).
+const SESSION_COLS_V4_COMPAT: &str = "NULL, NULL, NULL";
+
 const SESSION_COLS: &str = "id, title, path, group_name, tool, account, status, status_source, \
      status_detail, status_updated_at, status_rev, tmux_session, tool_session_id, tool_resumable, \
      parent_id, created_at, last_activity_at, archived_at, launch_gen, desired_running, ended_gen, \
-     started_at, launch_boot_id, launch_server_start, launch_unit, launch_server_unit";
+     started_at, launch_boot_id, launch_server_start, launch_unit, launch_server_unit, \
+     launch_pane_id, launch_pane_pid, launch_pane_start";
 
 const DEATH_COLS: &str = "id, session_id, launch_gen, cause, exit_status, exit_signal, started_at, \
      died_at, detected_at, uptime_ms, fast, summary, tail, unit, server_unit";
@@ -223,6 +243,22 @@ pub struct Db {
     schema: i64,
 }
 
+/// Make the database and its WAL files private (0600): they hold pane
+/// output and inbox bodies. Best effort.
+fn restrict_files(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(suffix);
+        let p = PathBuf::from(p);
+        if let Ok(m) = std::fs::metadata(&p) {
+            if m.permissions().mode() & 0o077 != 0 {
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+}
+
 /// True when `e` is a UNIQUE constraint failure on `column` (e.g.
 /// `sessions.title`).
 pub fn is_unique_violation(e: &Error, column: &str) -> bool {
@@ -258,8 +294,37 @@ impl Db {
                 | OpenFlags::SQLITE_OPEN_URI,
         )?;
         let db = Db::init(conn, path.to_path_buf())?;
+        restrict_files(path);
         perf::record("db.open", t.elapsed());
         Ok(db)
+    }
+
+    /// Open an existing database for a Claude hook: never created, never
+    /// migrated, and every wait for a lock bounded by `busy` (a hook must
+    /// not stall Claude). `Ok(None)` when the database does not exist or has
+    /// another schema version (the next agent-swarm command migrates it).
+    pub fn open_for_hook(path: &Path, busy: Duration) -> Result<Option<Db>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let t = Instant::now();
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(busy)?;
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v != SCHEMA_VERSION {
+            return Ok(None);
+        }
+        conn.execute_batch("PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;")?;
+        perf::record("db.open", t.elapsed());
+        Ok(Some(Db {
+            conn,
+            path: path.to_path_buf(),
+            cols: SESSION_COLS.to_string(),
+            schema: v,
+        }))
     }
 
     /// Open an existing database without the ability to write: no file is
@@ -290,7 +355,10 @@ impl Db {
         }
         db.schema = v;
         if v < 3 {
-            db.cols = format!("{SESSION_COLS_V1}, {SESSION_COLS_V3_COMPAT}");
+            db.cols =
+                format!("{SESSION_COLS_V1}, {SESSION_COLS_V3_COMPAT}, {SESSION_COLS_V4_COMPAT}");
+        } else if v < 4 {
+            db.cols = format!("{SESSION_COLS_V1}, {SESSION_COLS_V3}, {SESSION_COLS_V4_COMPAT}");
         }
         perf::record("db.open", t.elapsed());
         Ok(db)
@@ -574,18 +642,49 @@ impl Db {
         &self,
         id: &str,
         launch_gen: i64,
-        server_start: Option<i64>,
-        server_unit: Option<&str>,
-        unit: Option<&str>,
+        info: &LaunchInfo<'_>,
     ) -> Result<bool> {
         self.write(|tx| {
             Ok(tx.execute(
                 "UPDATE sessions SET launch_server_start = COALESCE(?3, launch_server_start), \
                  launch_server_unit = COALESCE(?4, launch_server_unit), \
-                 launch_unit = COALESCE(?5, launch_unit) \
+                 launch_unit = COALESCE(?5, launch_unit), \
+                 launch_pane_id = COALESCE(?6, launch_pane_id), \
+                 launch_pane_pid = COALESCE(?7, launch_pane_pid), \
+                 launch_pane_start = COALESCE(?8, launch_pane_start) \
                  WHERE id = ?1 AND launch_gen = ?2",
-                params![id, launch_gen, server_start, server_unit, unit],
+                params![
+                    id,
+                    launch_gen,
+                    info.server_start,
+                    info.server_unit,
+                    info.unit,
+                    info.pane_id.filter(|p| !p.is_empty()),
+                    info.pane_pid,
+                    info.pane_start
+                ],
             )? > 0)
+        })
+    }
+
+    /// Close the current launch without a death record (a restart): status
+    /// `stopped` (source user), `ended_gen = launch_gen`; `desired_running`
+    /// is kept. Written *before* the tmux session is killed, so a concurrent
+    /// status pass never mistakes the kill for a death.
+    pub fn close_launch(&self, id: &str, detail: &str, now: i64) -> Result<bool> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE sessions SET ended_gen = launch_gen WHERE id = ?1",
+                [id],
+            )?;
+            set_status_tx(
+                tx,
+                id,
+                Status::Stopped,
+                StatusSource::User,
+                Some(detail),
+                now,
+            )
         })
     }
 
@@ -745,6 +844,11 @@ impl Db {
     /// Mark a session as starting, record its conversation id and the new
     /// launch generation, in one write. The session is now meant to be
     /// running; the launch facts of the previous launch are reset.
+    ///
+    /// A compare-and-set: it only applies while the stored generation is
+    /// still `launch_gen - 1` and that launch has ended (or never began).
+    /// Returns false (and writes nothing) when another start won the race,
+    /// or the current launch is still open.
     pub fn mark_starting(
         &self,
         id: &str,
@@ -753,18 +857,22 @@ impl Db {
         launch_gen: i64,
         detail: Option<&str>,
         now: i64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let boot = crate::core::util::boot_id();
         self.write(|tx| {
-            tx.execute(
+            let n = tx.execute(
                 "UPDATE sessions SET tool_session_id = ?2, tool_resumable = ?3, last_activity_at = ?4, \
                  launch_gen = ?5, desired_running = 1, started_at = ?4, launch_boot_id = ?6, \
-                 launch_server_start = NULL, launch_unit = NULL, launch_server_unit = NULL \
-                 WHERE id = ?1",
+                 launch_server_start = NULL, launch_unit = NULL, launch_server_unit = NULL, \
+                 launch_pane_id = NULL, launch_pane_pid = NULL, launch_pane_start = NULL \
+                 WHERE id = ?1 AND launch_gen = ?5 - 1 AND ended_gen >= launch_gen",
                 params![id, tool_session_id, resumable, now, launch_gen, boot],
             )?;
+            if n == 0 {
+                return Ok(false);
+            }
             set_status_tx(tx, id, Status::Starting, StatusSource::User, detail, now)?;
-            Ok(())
+            Ok(true)
         })
     }
 
@@ -1035,6 +1143,22 @@ impl Db {
 
 // ----- transaction helpers (usable inside Db::write closures) -------------
 
+/// Facts about a launch learned once tmux created it
+/// ([`Db::set_launch_info`]). `None` fields are left as they are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LaunchInfo<'a> {
+    /// The server's `start_time`, unix seconds.
+    pub server_start: Option<i64>,
+    pub server_unit: Option<&'a str>,
+    /// The pane's systemd unit.
+    pub unit: Option<&'a str>,
+    /// The launch's pane (`%N`).
+    pub pane_id: Option<&'a str>,
+    pub pane_pid: Option<i64>,
+    /// The pane process's start time (clock ticks since boot).
+    pub pane_start: Option<i64>,
+}
+
 /// A launch's end to record (see [`record_death_tx`]).
 #[derive(Debug, Clone)]
 pub struct NewDeath<'a> {
@@ -1166,7 +1290,7 @@ pub(crate) fn insert_session_tx(tx: &Transaction<'_>, s: &Session) -> Result<()>
         &format!(
             "INSERT INTO sessions ({SESSION_COLS}) VALUES \
              (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,\
-             ?20,?21,?22,?23,?24,?25,?26)"
+             ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)"
         ),
         params![
             s.id,
@@ -1195,6 +1319,9 @@ pub(crate) fn insert_session_tx(tx: &Transaction<'_>, s: &Session) -> Result<()>
             s.launch_server_start,
             s.launch_unit,
             s.launch_server_unit,
+            s.launch_pane_id,
+            s.launch_pane_pid,
+            s.launch_pane_start,
         ],
     )?;
     insert_event_tx(tx, Some(&s.id), "created", Some(&s.title), s.created_at)?;
@@ -1358,6 +1485,9 @@ fn row_to_session(r: &Row<'_>) -> rusqlite::Result<Session> {
         launch_server_start: r.get(23)?,
         launch_unit: r.get(24)?,
         launch_server_unit: r.get(25)?,
+        launch_pane_id: r.get(26)?,
+        launch_pane_pid: r.get(27)?,
+        launch_pane_start: r.get(28)?,
     })
 }
 
@@ -1416,6 +1546,9 @@ pub(crate) mod tests {
             launch_server_start: None,
             launch_unit: None,
             launch_server_unit: None,
+            launch_pane_id: None,
+            launch_pane_pid: None,
+            launch_pane_start: None,
         }
     }
 
@@ -1500,7 +1633,7 @@ pub(crate) mod tests {
             assert!(ro.last_deaths().unwrap().is_empty());
         }
         let db = Db::open(&p).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 3);
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION); // v2 -> current (v4)
         assert!(db.has_deaths());
         let all = db.list_sessions(true).unwrap();
         let after: Vec<(String, String, String, i64, i64)> = {
@@ -1589,7 +1722,10 @@ pub(crate) mod tests {
         assert!(db.deaths_for("l1", 5).unwrap().is_empty());
         // migrating again is a no-op
         drop(db);
-        assert_eq!(Db::open(&p).unwrap().schema_version().unwrap(), 3);
+        assert_eq!(
+            Db::open(&p).unwrap().schema_version().unwrap(),
+            SCHEMA_VERSION
+        );
     }
 
     #[test]

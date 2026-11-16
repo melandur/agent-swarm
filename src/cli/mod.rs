@@ -22,8 +22,29 @@ use crate::core::{Context, ListFilter, NewSession, gc};
 
 use args::{AddArgs, Cli, Cmd, ConfigCmd, GroupCmd, ImportCmd, InboxCmd, SessionCmd};
 
+/// Rust ignores SIGPIPE, so writing to a closed pipe (`agent-swarm list |
+/// head`) makes `print!` panic. End like any other command-line tool
+/// instead: killed by SIGPIPE, silently.
+fn die_quietly_on_broken_pipe() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let msg = info
+            .payload()
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| info.payload().downcast_ref::<&str>().copied())
+            .unwrap_or("");
+        if msg.contains("Broken pipe") {
+            let _ = signal_hook::low_level::emulate_default_handler(signal_hook::consts::SIGPIPE);
+            std::process::exit(141);
+        }
+        previous(info);
+    }));
+}
+
 /// Process entry point used by `src/main.rs`.
 pub fn main() -> ExitCode {
+    die_quietly_on_broken_pipe();
     let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let is_hook = raw.get(1).is_some_and(|a| a == "hook");
     let cli = match Cli::try_parse_from(&raw) {
@@ -93,9 +114,17 @@ fn load_ctx() -> Result<Context> {
 
 fn print_json(v: &impl serde::Serialize) -> Result<()> {
     let mut out = std::io::stdout().lock();
-    serde_json::to_writer_pretty(&mut out, v)?;
-    writeln!(out)?;
-    Ok(())
+    let r = serde_json::to_writer_pretty(&mut out, v)
+        .map_err(std::io::Error::from)
+        .and_then(|()| writeln!(out));
+    match r {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {
+            // like print!: the reader is gone (see die_quietly_on_broken_pipe)
+            let _ = signal_hook::low_level::emulate_default_handler(signal_hook::consts::SIGPIPE);
+            std::process::exit(141);
+        }
+        r => Ok(r?),
+    }
 }
 
 fn run(cli: Cli) -> Result<ExitCode> {

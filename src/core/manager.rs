@@ -17,7 +17,9 @@ use crate::core::identity;
 use crate::core::launch::{self, LaunchInputs, LaunchMode};
 use crate::core::model::{Group, InboxItem, Session, Status, StatusSource, Tool};
 use crate::core::systemd;
-use crate::core::tmux::{NewSessionInfo, NewSessionSpec, ServerOptions, Tmux, TmuxError};
+use crate::core::tmux::{
+    NewSessionInfo, NewSessionSpec, ServerOptions, Tmux, TmuxError, TypingTarget,
+};
 use crate::core::util::{self, now_ms, short_id};
 
 /// How the dedicated tmux server would be started now
@@ -97,6 +99,21 @@ pub struct LaunchOutcome {
 
 const MAX_TITLE: usize = 200;
 
+/// Shortest id prefix [`resolve_in`] accepts.
+pub const MIN_ID_PREFIX: usize = 4;
+
+/// How long a leftover process of the same session may keep its
+/// conversation open before a start gives up.
+const OWN_HOLDER_WAIT: Duration = Duration::from_secs(5);
+
+/// A transcript written this recently by someone other than this session
+/// is taken as open elsewhere.
+const TRANSCRIPT_RECENT_MS: i64 = 120_000;
+
+/// How long after its launch ended this session's own process may still
+/// have written its transcript (flushing on exit).
+const OWN_FLUSH_MS: i64 = 30_000;
+
 fn validate_title(t: &str) -> Result<String> {
     let t = t.trim();
     if t.is_empty() {
@@ -153,14 +170,18 @@ pub fn resolve_in(sessions: &[Session], query: &str) -> Result<Session> {
     if let Some(r) = pick(sessions.iter().filter(|s| s.title == q).collect()) {
         return r;
     }
+    // An id prefix needs a few characters: `rm -f 3` must not hit whichever
+    // session's id happens to start with "3".
     let lower = q.to_ascii_lowercase();
-    if let Some(r) = pick(
-        sessions
-            .iter()
-            .filter(|s| s.id.starts_with(&lower))
-            .collect(),
-    ) {
-        return r;
+    if lower.chars().count() >= MIN_ID_PREFIX {
+        if let Some(r) = pick(
+            sessions
+                .iter()
+                .filter(|s| s.id.starts_with(&lower))
+                .collect(),
+        ) {
+            return r;
+        }
     }
     if let Some(r) = pick(
         sessions
@@ -193,9 +214,10 @@ pub fn prefixed_message(
 /// Refuse to resume a Claude conversation another process has open (for
 /// example the same session still running in agent-deck): two processes
 /// appending to one transcript corrupt it. A leftover process of this same
-/// session (a restart racing the old process's exit) is waited for briefly.
+/// session (a restart racing the old process's exit) is waited for briefly;
+/// if it does not exit, the start fails too (never "start anyway").
 fn ensure_conversation_free(s: &Session, conv: &str) -> Result<()> {
-    let deadline = Instant::now() + Duration::from_secs(3);
+    let deadline = Instant::now() + OWN_HOLDER_WAIT;
     loop {
         let holders = crate::core::procscan::conversation_holders(conv);
         if let Some(h) = holders
@@ -209,18 +231,57 @@ fn ensure_conversation_free(s: &Session, conv: &str) -> Result<()> {
                 s.title, h.pid, h.program
             )));
         }
-        if holders.is_empty() {
+        let Some(h) = holders.first() else {
             return Ok(());
-        }
+        };
         if Instant::now() >= deadline {
-            log::warn!(
-                "previous process of session {} still holds conversation {conv}; starting anyway",
-                s.short_id()
-            );
-            return Ok(());
+            return Err(Error::Invalid(format!(
+                "Claude conversation {conv} of session '{}' is still open in this session's \
+                 previous process (pid {}, {}), which did not exit within {} s; stop it first \
+                 (kill {}): the same conversation must not run twice",
+                s.title,
+                h.pid,
+                h.program,
+                OWN_HOLDER_WAIT.as_secs(),
+                h.pid
+            )));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// The newest transcript of conversation `conv` under a Claude config dir
+/// (`<dir>/projects/*/<conv>.jsonl`) and its modification time (ms).
+fn newest_transcript(config_dir: &Path, conv: &str) -> Option<(PathBuf, i64)> {
+    let file = format!("{conv}.jsonl");
+    std::fs::read_dir(config_dir.join("projects"))
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join(&file))
+        .filter_map(|p| {
+            let m = std::fs::metadata(&p).ok()?.modified().ok()?;
+            let ms = m
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| i64::try_from(d.as_millis()).ok())?;
+            Some((p, ms))
+        })
+        .max_by_key(|(_, ms)| *ms)
+}
+
+/// Session option marking a shell session: its pane-died hook detaches
+/// clients whatever the exit status (the user closed the shell).
+pub const SHELL_MARKER: &str = "@agent-swarm-shell";
+
+fn shell_marker(tmux_name: &str) -> Vec<String> {
+    vec![
+        "set-option".into(),
+        "-t".into(),
+        // set-option takes a pane target: `=name:` (exact), not `=name`
+        crate::core::tmux::pane_target(tmux_name),
+        SHELL_MARKER.into(),
+        "1".into(),
+    ]
 }
 
 /// tmux session name for a session id.
@@ -392,6 +453,9 @@ impl Context {
             launch_server_start: None,
             launch_unit: None,
             launch_server_unit: None,
+            launch_pane_id: None,
+            launch_pane_pid: None,
+            launch_pane_start: None,
         };
         let s = self.db.insert_session_titled(s, dedupe)?;
         log::info!(
@@ -431,14 +495,56 @@ impl Context {
     /// may have exited with its last session: `exit-empty`).
     fn refresh(&self) -> Result<(crate::core::TmuxSnapshot, bool)> {
         let report = self.status_engine().pass()?;
-        let reaped = report.deaths().any(|(_, d)| d.pane_id.is_some());
+        let reaped = report.reaped > 0;
         match (report.snapshot, report.tmux_error) {
-            (Some(s), _) => Ok((s, reaped)),
-            (None, e) => Err(Error::Invalid(format!(
+            (Some(s), None) => Ok((s, reaped)),
+            (_, e) => Err(Error::Invalid(format!(
                 "tmux is not usable: {}",
                 e.unwrap_or_else(|| "unknown error".into())
             ))),
         }
+    }
+
+    /// Refuse to resume a conversation whose transcript was written moments
+    /// ago by someone other than this session's own last launch. Catches
+    /// what the command-line scan cannot see: a process that ran `/clear`
+    /// keeps its *old* conversation id in its argv while writing the new one
+    /// (agent-deck after `/clear`). Best effort: a conversation open
+    /// elsewhere but idle for a while is not detected.
+    fn ensure_transcript_quiet(&self, s: &Session, conv: &str) -> Result<()> {
+        let home = util::home_dir();
+        let dir = s
+            .account
+            .as_deref()
+            .and_then(|a| self.config.account_claude_dir(a, home.as_deref()))
+            .or_else(|| {
+                std::env::var_os("CLAUDE_CONFIG_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .or_else(|| home.map(|h| h.join(".claude")));
+        let Some((path, mtime)) = dir.and_then(|d| newest_transcript(&d, conv)) else {
+            return Ok(());
+        };
+        let now = now_ms();
+        let ours_until = if s.launch_gen > 0 && !s.status.is_live() {
+            s.status_updated_at.saturating_add(OWN_FLUSH_MS)
+        } else {
+            i64::MIN
+        };
+        if mtime > ours_until && now - mtime < TRANSCRIPT_RECENT_MS {
+            return Err(Error::Invalid(format!(
+                "Claude conversation {conv} of session '{}' was modified {} ago by another \
+                 process ({}); it may be open elsewhere (agent-deck, also after /clear there). \
+                 Close it there, then start again after {} s without changes: the same \
+                 conversation must not run twice",
+                s.title,
+                util::format_duration_ms((now - mtime).max(0)),
+                path.display(),
+                TRANSCRIPT_RECENT_MS / 1000
+            )));
+        }
+        Ok(())
     }
 
     /// How a server started now would be launched (`[tmux] launch_as`).
@@ -493,6 +599,8 @@ impl Context {
         spec: &NewSessionSpec<'_>,
         server_running: bool,
     ) -> Result<NewSessionInfo> {
+        // A start directory or argument tmux would rewrite is passed safely by
+        // `Tmux::new_session` (`#` doubled, a final `;` escaped).
         if server_running {
             return Ok(self.tmux.new_session(spec)?);
         }
@@ -566,6 +674,8 @@ impl Context {
     /// server run in, and (with `[tmux] protect_panes`) ask systemd-oomd to
     /// avoid the pane's scope. Never fails the start.
     fn after_launch(&self, s: &Session, launch_gen: i64, info: &NewSessionInfo) {
+        let pane_pid = info.pane_pid;
+        let pane_start = pane_pid.and_then(crate::core::procscan::process_start);
         let server_unit = info.server_pid.and_then(systemd::unit_of_pid);
         // tmux moves the pane into its own scope asynchronously; take it if
         // it is there already, otherwise the status pass fills it in.
@@ -604,9 +714,14 @@ impl Context {
         if let Err(e) = self.db.set_launch_info(
             &s.id,
             launch_gen,
-            info.server_start,
-            server_unit.as_deref(),
-            unit.as_deref(),
+            &crate::core::db::LaunchInfo {
+                server_start: info.server_start,
+                server_unit: server_unit.as_deref(),
+                unit: unit.as_deref(),
+                pane_id: Some(info.pane_id.as_str()),
+                pane_pid: pane_pid.map(i64::from),
+                pane_start,
+            },
         ) {
             log::warn!("session {}: recording launch facts: {e}", s.short_id());
         }
@@ -660,6 +775,7 @@ impl Context {
         if mode == LaunchMode::Resume {
             if let Some(conv) = &s.tool_session_id {
                 ensure_conversation_free(&s, conv)?;
+                self.ensure_transcript_quiet(&s, conv)?;
             }
         }
         let parent = match &s.parent_id {
@@ -685,19 +801,15 @@ impl Context {
             identity: &identity_text,
             passthrough_env: &passthrough,
         })?;
-        self.clear_runtime_files(&s.id);
-        for (path, contents) in &spec.files {
-            util::write_atomic(path, contents.as_bytes())
-                .map_err(|e| Error::io(format!("writing {}", path.display()), e))?;
-        }
-        let conf = self.write_tmux_conf()?;
         let now = now_ms();
         let detail = match spec.mode {
             LaunchMode::Fresh => "launching",
             LaunchMode::Resume => "resuming",
         };
         // DB first: a hook from a fast-starting tool must land *after* this.
-        self.db.mark_starting(
+        // A compare-and-set on the generation: of two concurrent starts of
+        // this session exactly one gets past here.
+        if !self.db.mark_starting(
             &s.id,
             spec.tool_session_id
                 .as_deref()
@@ -706,24 +818,43 @@ impl Context {
             launch_gen,
             Some(detail),
             now,
-        )?;
+        )? {
+            return Err(Error::Invalid(format!(
+                "session '{}' is being started by another process (its current launch has not \
+                 ended)",
+                s.title
+            )));
+        }
         let before = self.server_options().runtime_commands();
-        let res = self.create_tmux_session(
-            &NewSessionSpec {
-                name: &s.tmux_session,
-                cwd: &spec.cwd,
-                env: &spec.env,
-                argv: &spec.argv,
-                width: self.config.tmux.width,
-                height: self.config.tmux.height,
-                server_conf: Some(&conf),
-                wrap: &[],
-                before: &before,
-            },
-            server_running,
-        );
+        let after = if s.tool == Tool::Shell {
+            vec![shell_marker(&s.tmux_session)]
+        } else {
+            Vec::new()
+        };
+        let res = self.write_launch_files(&s.id, &spec).and_then(|conf| {
+            self.create_tmux_session(
+                &NewSessionSpec {
+                    name: &s.tmux_session,
+                    cwd: &spec.cwd,
+                    env: &spec.env,
+                    argv: &spec.argv,
+                    width: self.config.tmux.width,
+                    height: self.config.tmux.height,
+                    server_conf: Some(&conf),
+                    wrap: &[],
+                    before: &before,
+                    after: &after,
+                },
+                server_running,
+            )
+        });
         let info = match res {
             Ok(info) => info,
+            Err(Error::Tmux(TmuxError::DuplicateSession(_))) => {
+                // Its tmux session exists after all (created by a start this
+                // process could not see): running, not a failed launch.
+                return Err(Error::AlreadyRunning(s.title.clone()));
+            }
             Err(e) => {
                 log::error!("session {} ({}): launch failed: {e}", s.short_id(), s.title);
                 let now = now_ms();
@@ -766,6 +897,17 @@ impl Context {
         self.get_session(id)
     }
 
+    /// Replace the runtime files of the previous launch with `spec`'s and
+    /// write the tmux config; returns the config's path.
+    fn write_launch_files(&self, id: &str, spec: &launch::LaunchSpec) -> Result<PathBuf> {
+        self.clear_runtime_files(id);
+        for (path, contents) in &spec.files {
+            util::write_atomic(path, contents.as_bytes())
+                .map_err(|e| Error::io(format!("writing {}", path.display()), e))?;
+        }
+        self.write_tmux_conf()
+    }
+
     /// Remove generated files of previous launches (best effort).
     fn clear_runtime_files(&self, id: &str) {
         let dir = self.paths.session_runtime_dir(id);
@@ -786,25 +928,39 @@ impl Context {
     pub fn stop_session(&self, id: &str) -> Result<Session> {
         self.get_session(id)?;
         // A launch that already ended keeps its own death record.
-        if let Err(e) = self.refresh() {
-            log::warn!("stop: status pass failed: {e}");
-        }
+        let snap = match self.refresh() {
+            Ok((snap, _)) => Some(snap),
+            Err(e) => {
+                log::warn!("stop: status pass failed: {e}");
+                None
+            }
+        };
         let s = self.get_session(id)?;
-        let killed = self.tmux.kill_session(&s.tmux_session)?;
-        if killed || s.status.is_live() || s.launch_open() || s.desired_running {
+        let in_tmux = snap
+            .as_ref()
+            .is_none_or(|sn| sn.get(&s.tmux_session).is_some());
+        // The database first: a status pass running between the kill and this
+        // write would otherwise record the kill as a death.
+        if in_tmux || s.status.is_live() || s.launch_open() || s.desired_running {
             self.db
                 .mark_stopped_by_user(&s.id, "stopped by user", now_ms())?;
             log::info!("stopped session {} ({})", s.short_id(), s.title);
         }
+        self.tmux.kill_session(&s.tmux_session)?;
         self.get_session(id)
     }
 
     /// Stop (if running) and start again; claude resumes its conversation.
+    /// Not a death: the launch is closed (and stays meant to be running)
+    /// before its tmux session is killed.
     pub fn restart_session(&self, id: &str) -> Result<Session> {
         self.get_session(id)?;
         // Record a launch that already ended before its pane is killed.
-        self.refresh()?;
+        let (snap, _) = self.refresh()?;
         let s = self.get_session(id)?;
+        if snap.get(&s.tmux_session).is_some() || s.status.is_live() || s.launch_open() {
+            self.db.close_launch(&s.id, "restarting", now_ms())?;
+        }
         self.tmux.kill_session(&s.tmux_session)?;
         self.db.add_event(Some(&s.id), "restart", None, now_ms())?;
         self.start_session(id)
@@ -910,13 +1066,28 @@ impl Context {
 
     // ----- interaction ----------------------------------------------------
 
-    /// Type `text` into the session (paste + Enter when `enter`).
+    /// Type `text` into the session (paste + Enter when `enter`): into the
+    /// pane the session was launched in, never into another pane the user
+    /// split off (which may be a shell).
     pub fn send_text(&self, id: &str, text: &str, enter: bool) -> Result<()> {
         let s = self.get_session(id)?;
-        if !self.is_running(&s)? {
-            return Err(Error::NotRunning(s.title));
-        }
-        self.tmux.send_text(
+        let target = match self
+            .tmux
+            .typing_target(&s.tmux_session, s.launch_pane_id.as_deref())?
+        {
+            TypingTarget::Pane { id, .. } => id,
+            TypingTarget::Gone => return Err(Error::NotRunning(s.title)),
+            TypingTarget::Ambiguous => {
+                return Err(Error::Invalid(format!(
+                    "session '{}' has several panes and the pane it was launched in is not \
+                     known (it was started by an older agent-swarm); restart it or close the \
+                     other panes",
+                    s.title
+                )));
+            }
+        };
+        self.tmux.send_text_to(
+            &target,
             &s.tmux_session,
             text,
             enter,
@@ -1155,7 +1326,11 @@ pub(crate) mod tests {
         config.tmux.socket_name = format!("agent-swarm-unit-{}", std::process::id());
         config.tmux.load_user_config = false;
         config.default_tool = "shell".into();
-        let ctx = Context::from_parts(paths, config).unwrap();
+        let socket = config.tmux.socket_name.clone();
+        let mut ctx = Context::from_parts(paths, config).unwrap();
+        // from_parts honours $AGENT_SWARM_SOCKET (set inside every session):
+        // a test must never talk to a real server.
+        ctx.tmux = Tmux::new("tmux", &socket, ctx.tmux.timeout());
         (dir, ctx)
     }
 
@@ -1197,6 +1372,22 @@ pub(crate) mod tests {
             resolve_in(&all, "  "),
             Err(Error::SessionNotFound(_))
         ));
+        // review finding 14: an id prefix needs 4 characters
+        assert!(matches!(
+            resolve_in(&all, "c"),
+            Err(Error::SessionNotFound(_))
+        ));
+        assert!(matches!(
+            resolve_in(&all, "ccc"),
+            Err(Error::SessionNotFound(_))
+        ));
+        let mut short = sample("3fff0000-0000-4000-8000-000000000000", "three");
+        short.tmux_session = "as-3fff".into();
+        let mut named = sample("4444aaaa-0000-4000-8000-000000000000", "3");
+        named.tmux_session = "as-4444".into();
+        let both = vec![short, named];
+        assert_eq!(resolve_in(&both, "3").unwrap().title, "3");
+        assert_eq!(resolve_in(&both, "3fff").unwrap().title, "three");
         // duplicate titles are ambiguous
         let d = sample("dddd0000-0000-4000-8000-000000000000", "beta");
         let all = vec![a, b, c, d];
@@ -1467,6 +1658,32 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("already exists"), "{err}");
         // renaming to its own title is a no-op, not an error
         assert_eq!(ctx.rename_session(&a.id, "a").unwrap().title, "a");
+    }
+
+    /// Review finding 15: a start whose `new-session` is slower than the
+    /// default 5 s grace (a loaded machine, a systemd-run retry) is not
+    /// recorded as a vanished session while tmux is still creating it.
+    #[test]
+    fn the_starting_grace_outlasts_a_slow_new_session() {
+        let (dir, mut ctx) = test_ctx();
+        ctx.tmux = Tmux::new(
+            "tmux",
+            ctx.tmux.socket_name(),
+            Duration::from_millis(10_000),
+        );
+        assert!(ctx.reconcile_options().starting_grace_ms >= 21_000);
+        let s = add(&ctx, dir.path(), Some("slow"));
+        ctx.db
+            .set_status(
+                &s.id,
+                Status::Starting,
+                StatusSource::User,
+                Some("launching"),
+                now_ms() - 8_000,
+            )
+            .unwrap();
+        let dry = ctx.status_pass_dry().unwrap();
+        assert!(dry.changes.is_empty(), "{:?}", dry.changes);
     }
 
     #[test]

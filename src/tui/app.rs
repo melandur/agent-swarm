@@ -616,8 +616,10 @@ impl App {
     /// When the next shown age label ("5s", "3m", ...) changes its text.
     fn next_age_change(&self) -> Option<i64> {
         let now = self.now.wall_ms;
+        // Saturating: stored times come from other programs too (an
+        // imported "last activity" far in the future must not overflow).
         let next = |t: i64| -> i64 {
-            let age = (now - t).max(0);
+            let age = now.saturating_sub(t).max(0);
             let unit = if age < 60_000 {
                 1_000
             } else if age < 3_600_000 {
@@ -627,7 +629,7 @@ impl App {
             } else {
                 86_400_000
             };
-            t + (age / unit + 1) * unit
+            t.saturating_add((age / unit + 1).saturating_mul(unit))
         };
         let selected = self.selected_session().map(|s| next(s.status_updated_at));
         self.sessions
