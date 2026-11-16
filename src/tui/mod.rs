@@ -1,21 +1,31 @@
-//! Interactive terminal UI (phase 2).
+//! Interactive terminal UI (ratatui + crossterm).
 //!
-//! Phase 2 builds this with ratatui + crossterm. Suggested shape:
+//! Architecture: pure state and IO are strictly separated.
 //!
-//! * own the [`Context`] passed in; spawn a background thread with its own
-//!   [`Context::open_db`] connection (or a second `Context::load()`) that runs
-//!   [`Context::status_pass`] every `config.status.interval_ms` and sends the
-//!   resulting [`crate::core::PassReport`] (sessions + snapshot) over a channel;
-//! * render from the latest report; preview one session on demand with
-//!   [`Context::capture_output`];
-//! * attach with [`Context::attach`] after leaving the alternate screen;
-//! * call [`Context::flush_perf`] periodically and on exit.
+//! * [`app`] — the [`app::App`] state and its reducer
+//!   `update(msg, now) -> Vec<Effect>`. No IO; time is injected.
+//! * [`view`] — `render(&App, &mut Frame)`, a pure function of the state.
+//! * [`rows`] — grouping, filtering and parent/child nesting of the list.
+//! * [`layout`] — the screen layout shared by reducer and view.
+//! * [`runtime`] — terminal setup/teardown, the event loop and the worker
+//!   threads (input, status passes, preview captures, mutating actions).
+//!   The UI thread never calls tmux or the database; it redraws only when
+//!   the state changed.
+//! * [`ansi`], [`input`], [`text`] — SGR parsing for previews, a line
+//!   editor, display-width helpers.
+
+pub mod ansi;
+pub mod app;
+pub mod input;
+pub mod layout;
+pub mod rows;
+pub mod runtime;
+pub mod text;
+pub mod view;
 
 use crate::core::Context;
 
-/// Run the TUI. Phase 1 stub.
+/// Run the TUI (blocks until the user quits). Needs a terminal.
 pub fn run(ctx: Context) -> anyhow::Result<()> {
-    let _ = ctx;
-    println!("agent-swarm: the TUI is not built yet (phase 2). Try `agent-swarm --help`.");
-    Ok(())
+    runtime::run(ctx)
 }

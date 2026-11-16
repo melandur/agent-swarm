@@ -1,0 +1,376 @@
+//! End-to-end tests of the TUI: the real binary runs inside a tmux session
+//! on a PRIVATE host socket (its "terminal"), with the managed sessions on
+//! the test's own private socket. Keys go in with `send-keys`, assertions
+//! read `capture-pane`. The user's default tmux server is never touched.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::path::PathBuf;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use common::{BIN, Env, secs};
+
+static HOSTS: AtomicUsize = AtomicUsize::new(0);
+
+/// Generous: the machine running the tests may be heavily loaded.
+const WAIT: Duration = Duration::from_secs(30);
+
+fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// A private tmux server whose single pane is the TUI's terminal.
+struct Host {
+    socket: String,
+    script: PathBuf,
+}
+
+impl Host {
+    /// Start the TUI (with `env`'s environment) in a `w`x`h` pane.
+    fn start(env: &Env, w: u16, h: u16) -> Host {
+        let n = HOSTS.fetch_add(1, Ordering::SeqCst);
+        let socket = format!("agent-swarm-tuihost-{}-{n}", std::process::id());
+        // The exact environment the CLI tests use (private dirs, socket,
+        // HOME, guard `claude` first on PATH), replayed in a shell script.
+        let mut script = String::from("#!/bin/sh\n");
+        for (k, v) in env.cmd().get_envs() {
+            let k = k.to_string_lossy();
+            match v {
+                Some(v) => {
+                    script.push_str(&format!("export {k}={}\n", sh_quote(&v.to_string_lossy())))
+                }
+                None => script.push_str(&format!("unset {k}\n")),
+            }
+        }
+        script.push_str("export TERM=xterm-256color\n");
+        script.push_str("before=$(stty -g)\n");
+        script.push_str(&format!("{}\n", sh_quote(BIN)));
+        script.push_str("rc=$?\n");
+        script.push_str("after=$(stty -g)\n");
+        script.push_str(
+            "if [ \"$before\" = \"$after\" ]; then echo TTY-RESTORED; else echo TTY-CHANGED; fi\n",
+        );
+        script.push_str("echo \"TUI-EXITED rc=$rc\"\nexec sleep 600\n");
+        let path = env.root.path().join(format!("tui-{n}.sh"));
+        // Run through /bin/sh (never exec'd directly: no ETXTBSY races).
+        std::fs::write(&path, script).unwrap();
+        let host = Host {
+            socket,
+            script: path,
+        };
+        let o = host.tmux(&[
+            "new-session",
+            "-d",
+            "-s",
+            "tui",
+            "-x",
+            &w.to_string(),
+            "-y",
+            &h.to_string(),
+            "/bin/sh",
+            &host.script.to_string_lossy(),
+        ]);
+        assert!(
+            o.status.success(),
+            "starting the host tmux failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        host
+    }
+
+    fn tmux(&self, args: &[&str]) -> Output {
+        Command::new("tmux")
+            .arg("-L")
+            .arg(&self.socket)
+            .arg("-f")
+            .arg("/dev/null")
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    }
+
+    fn capture(&self) -> String {
+        String::from_utf8_lossy(&self.tmux(&["capture-pane", "-p", "-t", "tui"]).stdout)
+            .into_owned()
+    }
+
+    fn keys(&self, keys: &[&str]) {
+        let mut args = vec!["send-keys", "-t", "tui"];
+        args.extend_from_slice(keys);
+        let o = self.tmux(&args);
+        assert!(o.status.success(), "send-keys {keys:?} failed");
+    }
+
+    /// Type literal text.
+    fn text(&self, s: &str) {
+        let o = self.tmux(&["send-keys", "-t", "tui", "-l", s]);
+        assert!(o.status.success());
+    }
+
+    fn wait<F: Fn(&str) -> bool>(&self, what: &str, pred: F) -> String {
+        let deadline = Instant::now() + WAIT;
+        let mut last = String::new();
+        while Instant::now() < deadline {
+            last = self.capture();
+            if pred(&last) {
+                return last;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        panic!("timed out waiting for {what}; screen:\n{last}");
+    }
+
+    fn wait_for(&self, needle: &str) -> String {
+        self.wait(needle, |s| s.contains(needle))
+    }
+
+    /// The selected list row (marked with `›`).
+    fn selected(screen: &str) -> String {
+        screen
+            .lines()
+            .find(|l| l.contains('›'))
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn wait_selected(&self, title: &str) -> String {
+        self.wait(&format!("{title} selected"), |s| {
+            Host::selected(s).contains(title)
+        })
+    }
+
+    fn display(&self, fmt: &str) -> String {
+        String::from_utf8_lossy(
+            &self
+                .tmux(&["display-message", "-p", "-t", "tui", fmt])
+                .stdout,
+        )
+        .trim()
+        .to_string()
+    }
+
+    /// Quit with `q` and check the terminal came back intact.
+    fn quit_and_check_restored(&self) {
+        self.keys(&["q"]);
+        let s = self.wait_for("TUI-EXITED");
+        assert!(s.contains("TUI-EXITED rc=0"), "{s}");
+        assert!(s.contains("TTY-RESTORED"), "stty settings changed:\n{s}");
+        assert_eq!(
+            self.display("#{alternate_on}"),
+            "0",
+            "still on the alternate screen"
+        );
+        assert_eq!(self.display("#{cursor_flag}"), "1", "cursor still hidden");
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        let _ = self.tmux(&["kill-server"]);
+        let uid = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata("/proc/self")
+                .map(|m| m.uid())
+                .unwrap_or(0)
+        };
+        let base = std::env::var_os("TMUX_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/tmp"));
+        let _ = std::fs::remove_file(base.join(format!("tmux-{uid}")).join(&self.socket));
+    }
+}
+
+fn dir(env: &Env, name: &str) -> String {
+    let d = env.work.join(name);
+    std::fs::create_dir_all(&d).unwrap();
+    d.to_string_lossy().into_owned()
+}
+
+#[test]
+fn tui_lists_previews_filters_navigates_and_quits_cleanly() {
+    let env = Env::new();
+    env.run(&["add", &dir(&env, "a"), "-t", "alpha", "-g", "g1"]);
+    env.run(&["add", &dir(&env, "b"), "-t", "beta", "-g", "g1"]);
+    env.run(&["add", &dir(&env, "c"), "-t", "gamma"]);
+    env.run(&["session", "start", "alpha"]);
+    env.run(&["session", "send", "alpha", "echo preview-marker-$((6*7))"]);
+    env.wait_output("alpha", "preview-marker-42", secs(10));
+
+    let host = Host::start(&env, 110, 30);
+    let s = host.wait("the list", |s| {
+        s.contains("alpha") && s.contains("beta") && s.contains("gamma") && s.contains("tmux ✓")
+    });
+    // groups: ungrouped first, then g1
+    assert!(s.contains("(ungrouped)"), "{s}");
+    assert!(s.contains("▾ g1 (2)"), "{s}");
+    assert!(Host::selected(&s).contains("gamma"), "{s}");
+    // gamma is stopped: the preview says so
+    assert!(s.contains("Enter start and attach"), "{s}");
+
+    // down twice: the g1 header, then alpha (running, previewed live)
+    host.keys(&["j"]);
+    host.wait_selected("g1");
+    host.keys(&["Down"]);
+    host.wait_selected("alpha");
+    let s = host.wait_for("preview-marker-42");
+    assert!(s.contains("○ idle") || s.contains("● running"), "{s}");
+
+    // collapse g1 from inside it, expand again
+    host.keys(&["h"]);
+    let s = host.wait_for("▸ g1 (2)");
+    assert!(!s.contains("beta"), "{s}");
+    host.keys(&["l"]);
+    host.wait_for("▾ g1 (2)");
+
+    // incremental filter
+    host.keys(&["/"]);
+    host.text("bet");
+    let s = host.wait("filtered list", |s| {
+        s.contains("/bet") && !s.contains("gamma")
+    });
+    assert!(s.contains("beta"), "{s}");
+    host.keys(&["Escape"]);
+    host.wait("filter cleared", |s| {
+        s.contains("gamma") && s.contains("alpha")
+    });
+
+    // help overlay opens and any key closes it
+    host.keys(&["?"]);
+    host.wait_for("Any key closes this help");
+    host.keys(&["Escape"]);
+    host.wait("help closed", |s| !s.contains("Any key closes this help"));
+
+    // live update: a session added from the CLI shows up without a key press
+    env.run(&["add", &dir(&env, "d"), "-t", "delta-from-cli"]);
+    host.wait_for("delta-from-cli");
+
+    host.quit_and_check_restored();
+}
+
+#[test]
+fn tui_actions_start_stop_attach_and_delete() {
+    let env = Env::new();
+    env.run(&["add", &dir(&env, "a"), "-t", "alpha"]);
+    env.run(&["add", &dir(&env, "b"), "-t", "beta"]);
+    let host = Host::start(&env, 110, 30);
+    host.wait("the list", |s| s.contains("alpha") && s.contains("beta"));
+    host.wait_selected("alpha");
+    // no server yet: a normal state, not an error
+    host.wait_for("tmux: no server");
+
+    // s starts it (off the UI thread), the list follows
+    host.keys(&["s"]);
+    host.wait_for("started alpha");
+    env.wait_status("alpha", "idle", secs(20));
+    host.wait("alpha idle", |s| Host::selected(s).contains("○ alpha"));
+
+    // Enter attaches (nested tmux client in the host pane); C-q detaches
+    host.keys(&["Enter"]);
+    std::thread::sleep(Duration::from_millis(300));
+    host.wait("attached", |s| {
+        !s.contains("agent-swarm") && s.contains('$')
+    });
+    host.text("echo attached-$((40+2))");
+    host.keys(&["Enter"]);
+    host.wait_for("attached-42");
+    host.keys(&["C-q"]);
+    let s = host.wait("back in the TUI", |s| {
+        s.contains("agent-swarm") && s.contains("beta")
+    });
+    assert!(Host::selected(&s).contains("alpha"), "{s}");
+    // the preview shows what was typed while attached
+    host.wait_for("attached-42");
+
+    // x stops it
+    host.keys(&["x"]);
+    host.wait_for("stopped alpha");
+    assert_eq!(env.show("alpha")["status"], "stopped");
+
+    // Enter on a stopped session offers to start it; n declines
+    host.keys(&["Enter"]);
+    host.wait_for("Start it and attach?");
+    host.keys(&["n"]);
+    host.wait("dialog closed", |s| !s.contains("Start it and attach?"));
+    assert_eq!(env.show("alpha")["status"], "stopped");
+
+    // d asks; Enter means no; y deletes
+    host.keys(&["j"]);
+    host.wait_selected("beta");
+    host.keys(&["d"]);
+    host.wait_for("Delete 'beta'?");
+    host.keys(&["Enter"]);
+    host.wait("dialog closed", |s| !s.contains("Delete 'beta'?"));
+    host.keys(&["d"]);
+    host.wait_for("Delete 'beta'?");
+    host.keys(&["y"]);
+    host.wait("beta gone", |s| {
+        s.contains("deleted beta") && !Host::selected(s).contains("beta")
+    });
+    let list = env.json(&["list"]);
+    let titles: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["title"].as_str().unwrap())
+        .collect();
+    assert_eq!(titles, vec!["alpha"]);
+
+    host.quit_and_check_restored();
+}
+
+#[test]
+fn tui_empty_state_new_session_dialog_and_rename() {
+    let env = Env::new();
+    let host = Host::start(&env, 100, 28);
+    host.wait_for("No sessions yet.");
+    host.wait_for("tmux: no server");
+
+    // n: the dialog defaults the path to the TUI's working directory
+    host.keys(&["n"]);
+    host.wait_for("New session");
+    host.keys(&["C-u"]);
+    host.text(&dir(&env, "proj"));
+    host.keys(&["Tab"]);
+    host.text("from-dialog");
+    host.keys(&["Enter"]);
+    let s = host.wait("created", |s| {
+        s.contains("created and started from-dialog") && Host::selected(s).contains("from-dialog")
+    });
+    assert!(!s.contains("New session"), "{s}");
+    env.wait_status("from-dialog", "idle", secs(20));
+
+    // a bad path keeps the dialog open with the error
+    host.keys(&["n"]);
+    host.wait_for("New session");
+    host.keys(&["C-u"]);
+    host.text("/definitely/not/here");
+    host.keys(&["Enter"]);
+    host.wait_for("No such file");
+    host.keys(&["Escape"]);
+    host.wait("dialog closed", |s| !s.contains("New session"));
+
+    // R renames
+    host.keys(&["R"]);
+    host.wait_for("Rename 'from-dialog'");
+    host.keys(&["C-u"]);
+    host.text("renamed-in-tui");
+    host.keys(&["Enter"]);
+    host.wait_for("renamed to renamed-in-tui");
+    assert_eq!(env.show("renamed-in-tui")["status"], "idle");
+
+    host.quit_and_check_restored();
+}
+
+#[test]
+fn tui_refuses_without_a_terminal() {
+    let env = Env::new();
+    let o = env.output(&[]);
+    assert!(!o.status.success());
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(err.contains("interactive terminal"), "{err}");
+}

@@ -1,0 +1,1078 @@
+//! Reducer tests: pure state transitions, no terminal, no tmux.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+use super::*;
+use crate::core::model::Session;
+use crate::core::tmux::{PaneInfo, TmuxSnapshot};
+use crate::tui::rows::tests::{group, sess};
+
+const WALL0: i64 = 1_800_000_000_000;
+
+fn settings() -> Settings {
+    Settings {
+        tools: vec!["claude".into(), "shell".into(), "aider".into()],
+        default_tool: "shell".into(),
+        accounts: vec!["work".into()],
+        default_account: None,
+        home: Some(PathBuf::from("/home/u")),
+        cwd: Some("/home/u/code".into()),
+        detach_key: "C-q".into(),
+    }
+}
+
+fn pane(name: &str, activity: i64) -> PaneInfo {
+    PaneInfo {
+        session_name: name.into(),
+        window_index: 0,
+        pane_index: 0,
+        pane_id: "%1".into(),
+        pid: Some(1),
+        dead: false,
+        dead_status: None,
+        current_command: "sh".into(),
+        current_path: "/".into(),
+        activity,
+        attached: 0,
+        width: 200,
+        height: 50,
+        pane_count: 1,
+    }
+}
+
+/// A snapshot with a live pane for every live session, all with `activity`.
+fn snapshot(sessions: &[Session], activity: i64) -> TmuxSnapshot {
+    TmuxSnapshot {
+        server_running: true,
+        taken_at_ms: 0,
+        sessions: sessions
+            .iter()
+            .filter(|s| s.status.is_live())
+            .map(|s| (s.tmux_session.clone(), pane(&s.tmux_session, activity)))
+            .collect::<HashMap<_, _>>(),
+    }
+}
+
+struct H {
+    app: App,
+    now: Now,
+}
+
+impl H {
+    fn new(sessions: Vec<Session>, groups: Vec<Group>) -> H {
+        H::sized(sessions, groups, (120, 40))
+    }
+
+    fn sized(sessions: Vec<Session>, groups: Vec<Group>, size: (u16, u16)) -> H {
+        let now = Now {
+            mono: Instant::now(),
+            wall_ms: WALL0,
+        };
+        let mut h = H {
+            app: App::new(settings(), size, now),
+            now,
+        };
+        h.status(sessions, groups);
+        h
+    }
+
+    fn status(&mut self, sessions: Vec<Session>, groups: Vec<Group>) -> Vec<Effect> {
+        let snap = snapshot(&sessions, (WALL0 - 60_000) / 1000);
+        self.status_with(sessions, groups, Some(snap))
+    }
+
+    fn status_with(
+        &mut self,
+        sessions: Vec<Session>,
+        groups: Vec<Group>,
+        snap: Option<TmuxSnapshot>,
+    ) -> Vec<Effect> {
+        let u = StatusUpdate {
+            sessions: Some(sessions),
+            groups: Some(groups),
+            snapshot: snap,
+            tmux_error: None,
+            error: None,
+            elapsed: Duration::from_millis(2),
+        };
+        self.app.update(Msg::Status(Box::new(u)), self.now)
+    }
+
+    fn send(&mut self, k: KeyEvent) -> Vec<Effect> {
+        self.app.update(Msg::Key(k), self.now)
+    }
+
+    fn code(&mut self, code: KeyCode) -> Vec<Effect> {
+        self.send(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn key(&mut self, c: char) -> Vec<Effect> {
+        self.code(KeyCode::Char(c))
+    }
+
+    fn ctrl(&mut self, c: char) -> Vec<Effect> {
+        self.send(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
+    }
+
+    fn typ(&mut self, s: &str) -> Vec<Effect> {
+        let mut fx = Vec::new();
+        for c in s.chars() {
+            fx.extend(self.key(c));
+        }
+        fx
+    }
+
+    fn advance(&mut self, ms: u64) -> Vec<Effect> {
+        self.now.mono += Duration::from_millis(ms);
+        self.now.wall_ms += i64::try_from(ms).unwrap();
+        self.app.update(Msg::Tick, self.now)
+    }
+
+    fn done(&mut self, req: u64, result: Result<ActionOk, String>) -> Vec<Effect> {
+        self.app
+            .update(Msg::ActionDone(ActionOutcome { req, result }), self.now)
+    }
+
+    fn selected(&self) -> String {
+        match self.app.selected_row() {
+            Some(Row::Session { index, .. }) => self.app.sessions[*index].title.clone(),
+            Some(Row::Group { name, .. }) => {
+                format!("[{}]", name.clone().unwrap_or_else(|| "~".into()))
+            }
+            None => "<none>".into(),
+        }
+    }
+
+    fn titles(&self) -> Vec<String> {
+        self.app
+            .rows
+            .iter()
+            .map(|r| match r {
+                Row::Session { index, depth } => {
+                    format!("{}{}", "-".repeat(*depth), self.app.sessions[*index].title)
+                }
+                Row::Group {
+                    name, collapsed, ..
+                } => format!(
+                    "{}{}",
+                    if *collapsed { "+" } else { "#" },
+                    name.clone().unwrap_or_else(|| "~".into())
+                ),
+            })
+            .collect()
+    }
+}
+
+fn runs(fx: &[Effect]) -> Vec<&Action> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::Run(r) => Some(&r.action),
+            _ => None,
+        })
+        .collect()
+}
+
+fn req_of(fx: &[Effect]) -> u64 {
+    fx.iter()
+        .find_map(|e| match e {
+            Effect::Run(r) => Some(r.req),
+            _ => None,
+        })
+        .expect("a Run effect")
+}
+
+fn captures(fx: &[Effect]) -> Vec<&CaptureRequest> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::Capture(c) => Some(c),
+            _ => None,
+        })
+        .collect()
+}
+
+fn three() -> Vec<Session> {
+    vec![
+        sess("a", "alpha", None, Status::Idle),
+        sess("b", "beta", None, Status::Running),
+        sess("c", "gamma", None, Status::Stopped),
+    ]
+}
+
+// ----- navigation --------------------------------------------------------------
+
+#[test]
+fn first_load_selects_first_session_and_navigation_is_bounded() {
+    let mut h = H::new(three(), vec![]);
+    assert!(h.app.loaded);
+    assert_eq!(h.selected(), "alpha");
+    h.key('k');
+    assert_eq!(h.selected(), "alpha");
+    h.key('j');
+    assert_eq!(h.selected(), "beta");
+    h.code(KeyCode::Down);
+    assert_eq!(h.selected(), "gamma");
+    h.key('j');
+    assert_eq!(h.selected(), "gamma");
+    h.key('g');
+    assert_eq!(h.selected(), "alpha");
+    h.key('G');
+    assert_eq!(h.selected(), "gamma");
+    h.code(KeyCode::Home);
+    h.code(KeyCode::PageDown);
+    assert_eq!(h.selected(), "gamma");
+    h.code(KeyCode::Up);
+    assert_eq!(h.selected(), "beta");
+    h.ctrl('u');
+    assert_eq!(h.selected(), "alpha");
+}
+
+#[test]
+fn quit_keys_and_release_events() {
+    let mut h = H::new(three(), vec![]);
+    assert_eq!(h.key('q'), vec![Effect::Quit]);
+    assert_eq!(h.ctrl('c'), vec![Effect::Quit]);
+    // Ctrl-C quits even from a dialog or the filter
+    h.key('/');
+    assert_eq!(h.ctrl('c'), vec![Effect::Quit]);
+    let mut release = KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE);
+    release.kind = KeyEventKind::Release;
+    h.code(KeyCode::Esc);
+    h.send(release);
+    assert_eq!(h.selected(), "alpha");
+}
+
+#[test]
+fn scrolling_keeps_selection_visible() {
+    let sessions: Vec<Session> = (0..100)
+        .map(|i| sess(&format!("s{i:03}"), &format!("t{i:03}"), None, Status::Idle))
+        .collect();
+    let mut h = H::sized(sessions, vec![], (80, 12));
+    let h_list = usize::from(h.app.areas().list_inner.height);
+    assert!(h_list > 0);
+    for _ in 0..50 {
+        h.key('j');
+        assert!(h.app.selected >= h.app.scroll);
+        assert!(h.app.selected < h.app.scroll + h_list);
+    }
+    h.key('G');
+    assert_eq!(h.app.selected, 99);
+    assert_eq!(h.app.scroll, 100 - h_list);
+    // shrinking the terminal keeps the selection visible
+    h.app.update(Msg::Resize(80, 6), h.now);
+    let h2 = usize::from(h.app.areas().list_inner.height).max(1);
+    assert!(h.app.selected < h.app.scroll + h2);
+}
+
+// ----- groups ------------------------------------------------------------------
+
+#[test]
+fn collapse_and_expand_groups_and_persist() {
+    let sessions = vec![
+        sess("a", "alpha", Some("work"), Status::Idle),
+        sess("b", "beta", Some("work"), Status::Idle),
+        sess("c", "gamma", Some("play"), Status::Idle),
+    ];
+    let mut h = H::new(sessions, vec![group("work"), group("play")]);
+    assert_eq!(h.titles(), vec!["#work", "alpha", "beta", "#play", "gamma"]);
+    assert_eq!(h.selected(), "alpha");
+    h.key('j'); // beta
+    let fx = h.key('h');
+    assert_eq!(h.titles(), vec!["+work", "#play", "gamma"]);
+    assert_eq!(h.selected(), "[work]");
+    assert_eq!(
+        runs(&fx),
+        vec![&Action::SetCollapsed {
+            group: "work".into(),
+            collapsed: true
+        }]
+    );
+    // the quiet action does not flash or refresh
+    let fx = h.done(req_of(&fx), Ok(ActionOk::default()));
+    assert!(fx.is_empty());
+    assert!(h.app.flash.is_none());
+    // h on a collapsed header does nothing
+    assert!(runs(&h.key('h')).is_empty());
+    let fx = h.key('l');
+    assert_eq!(h.titles(), vec!["#work", "alpha", "beta", "#play", "gamma"]);
+    assert_eq!(runs(&fx).len(), 1);
+    // Space and Enter toggle on headers
+    h.key(' ');
+    assert_eq!(h.titles()[0], "+work");
+    h.code(KeyCode::Enter);
+    assert_eq!(h.titles()[0], "#work");
+    // collapsed state survives status updates and is seeded from the db
+    h.key('h');
+    let mut g = group("play");
+    g.collapsed = true;
+    h.status(
+        vec![
+            sess("a", "alpha", Some("work"), Status::Idle),
+            sess("b", "beta", Some("work"), Status::Idle),
+            sess("c", "gamma", Some("play"), Status::Idle),
+        ],
+        vec![group("work"), g],
+    );
+    // "play" was already known (not collapsed): local state wins
+    assert_eq!(h.titles(), vec!["+work", "#play", "gamma"]);
+}
+
+#[test]
+fn groups_collapsed_in_db_start_collapsed() {
+    let mut g = group("work");
+    g.collapsed = true;
+    let h = H::new(
+        vec![sess("a", "alpha", Some("work"), Status::Idle)],
+        vec![g],
+    );
+    assert_eq!(h.titles(), vec!["+work"]);
+}
+
+#[test]
+fn ungrouped_only_list_cannot_collapse() {
+    let mut h = H::new(three(), vec![]);
+    let fx = h.key('h');
+    assert!(runs(&fx).is_empty());
+    assert_eq!(h.titles(), vec!["alpha", "beta", "gamma"]);
+}
+
+// ----- filter ------------------------------------------------------------------
+
+#[test]
+fn incremental_filter_enter_keeps_esc_clears() {
+    let mut h = H::new(three(), vec![]);
+    h.key('j'); // beta
+    h.key('/');
+    assert!(matches!(h.app.mode, Mode::Filter(_)));
+    h.typ("gam");
+    assert_eq!(h.titles(), vec!["gamma"]);
+    assert_eq!(h.selected(), "gamma");
+    h.code(KeyCode::Backspace);
+    h.code(KeyCode::Backspace);
+    assert_eq!(h.app.filter, "g");
+    h.key('a');
+    h.code(KeyCode::Enter);
+    assert_eq!(h.app.mode, Mode::Normal);
+    assert_eq!(h.app.filter, "ga");
+    assert_eq!(h.titles(), vec!["gamma"]);
+    // j/k now navigate (not typed into the filter)
+    h.key('k');
+    assert_eq!(h.app.filter, "ga");
+    // Esc in normal mode clears the filter
+    h.code(KeyCode::Esc);
+    assert_eq!(h.app.filter, "");
+    assert_eq!(h.titles().len(), 3);
+    assert_eq!(h.selected(), "gamma");
+    // Esc while editing clears and leaves
+    h.key('/');
+    h.typ("zzz");
+    assert!(h.app.rows.is_empty());
+    h.code(KeyCode::Esc);
+    assert_eq!(h.app.mode, Mode::Normal);
+    assert_eq!(h.titles().len(), 3);
+    // paste goes into the filter
+    h.key('/');
+    h.app.update(Msg::Paste("alp\nha".into()), h.now);
+    assert_eq!(h.app.filter, "alpha");
+    assert_eq!(h.titles(), vec!["alpha"]);
+}
+
+#[test]
+fn status_filter_cycles() {
+    let mut h = H::new(three(), vec![]);
+    h.code(KeyCode::Tab);
+    assert_eq!(h.app.status_filter, Some(Status::Waiting));
+    assert!(h.app.rows.is_empty());
+    h.code(KeyCode::Tab);
+    assert_eq!(h.app.status_filter, Some(Status::Running));
+    assert_eq!(h.titles(), vec!["beta"]);
+    h.code(KeyCode::BackTab);
+    h.code(KeyCode::BackTab);
+    assert_eq!(h.app.status_filter, None);
+    assert_eq!(h.titles().len(), 3);
+    h.code(KeyCode::BackTab);
+    assert_eq!(h.app.status_filter, Some(Status::Stopped));
+    h.code(KeyCode::Esc);
+    assert_eq!(h.app.status_filter, None);
+}
+
+// ----- selection stability -----------------------------------------------------
+
+#[test]
+fn selection_follows_the_session_when_the_list_changes() {
+    let mut h = H::new(three(), vec![]);
+    h.key('j');
+    assert_eq!(h.selected(), "beta");
+    // a session appears above the cursor
+    let mut s = vec![sess("0", "zero", None, Status::Idle)];
+    s.extend(three());
+    h.status(s, vec![]);
+    assert_eq!(h.titles(), vec!["zero", "alpha", "beta", "gamma"]);
+    assert_eq!(h.selected(), "beta");
+    assert_eq!(h.app.selected, 2);
+    // the selected session is deleted elsewhere: the next one takes its place
+    h.status(
+        vec![
+            sess("0", "zero", None, Status::Idle),
+            sess("a", "alpha", None, Status::Idle),
+            sess("c", "gamma", None, Status::Stopped),
+        ],
+        vec![],
+    );
+    assert_eq!(h.selected(), "gamma");
+    // ... and when the last row goes, the selection clamps
+    h.status(vec![sess("0", "zero", None, Status::Idle)], vec![]);
+    assert_eq!(h.selected(), "zero");
+    h.status(vec![], vec![]);
+    assert_eq!(h.selected(), "<none>");
+    assert!(h.app.selected_session().is_none());
+    // status changes do not move the cursor
+    let mut h = H::new(three(), vec![]);
+    h.key('j');
+    let mut s = three();
+    s[1].status = Status::Waiting;
+    s[0].status = Status::Stopped;
+    h.status(s, vec![]);
+    assert_eq!(h.selected(), "beta");
+}
+
+#[test]
+fn moving_a_session_to_another_group_keeps_it_selected() {
+    let mut h = H::new(
+        vec![
+            sess("a", "alpha", Some("g1"), Status::Idle),
+            sess("b", "beta", Some("g1"), Status::Idle),
+        ],
+        vec![group("g1"), group("g2")],
+    );
+    assert_eq!(h.selected(), "alpha");
+    h.status(
+        vec![
+            sess("a", "alpha", Some("g2"), Status::Idle),
+            sess("b", "beta", Some("g1"), Status::Idle),
+        ],
+        vec![group("g1"), group("g2")],
+    );
+    assert_eq!(h.titles(), vec!["#g1", "beta", "#g2", "alpha"]);
+    assert_eq!(h.selected(), "alpha");
+}
+
+#[test]
+fn children_are_listed_under_their_parent() {
+    let mut s = three();
+    s.push(sess("d", "delta", None, Status::Idle));
+    s[3].parent_id = Some("a".into());
+    let h = H::new(s, vec![]);
+    assert_eq!(h.titles(), vec!["alpha", "-delta", "beta", "gamma"]);
+}
+
+// ----- actions -----------------------------------------------------------------
+
+#[test]
+fn session_actions_run_off_thread_and_report() {
+    let mut h = H::new(three(), vec![]);
+    let fx = h.key('x');
+    assert_eq!(runs(&fx), vec![&Action::Stop("a".into())]);
+    assert_eq!(h.app.pending.get("a").map(String::as_str), Some("stopping"));
+    let fx = h.done(
+        req_of(&fx),
+        Ok(ActionOk {
+            message: Some("stopped alpha".into()),
+            ..ActionOk::default()
+        }),
+    );
+    assert!(fx.contains(&Effect::RefreshStatus));
+    assert!(h.app.pending.is_empty());
+    let fl = h.app.flash.clone().unwrap();
+    assert_eq!(fl.text, "stopped alpha");
+    assert_eq!(fl.level, Level::Ok);
+
+    for (k, action) in [
+        ('s', Action::Start("a".into())),
+        ('r', Action::Restart("a".into())),
+        ('a', Action::Ack("a".into())),
+    ] {
+        let fx = h.key(k);
+        assert_eq!(runs(&fx), vec![&action]);
+        h.done(req_of(&fx), Ok(ActionOk::default()));
+    }
+    // errors become a transient error line that expires
+    let fx = h.key('s');
+    h.done(
+        req_of(&fx),
+        Err("session 'alpha' is already running".into()),
+    );
+    let fl = h.app.flash.clone().unwrap();
+    assert_eq!(fl.level, Level::Error);
+    assert!(fl.text.contains("start alpha failed"), "{}", fl.text);
+    assert!(h.app.next_deadline().is_some());
+    h.advance(11_000);
+    assert!(h.app.flash.is_none());
+}
+
+#[test]
+fn actions_on_a_group_header_need_a_session() {
+    let mut h = H::new(
+        vec![sess("a", "alpha", Some("g"), Status::Idle)],
+        vec![group("g")],
+    );
+    h.key('k');
+    assert_eq!(h.selected(), "[g]");
+    for k in ['s', 'x', 'r', 'a', 'R', 'm'] {
+        assert!(runs(&h.key(k)).is_empty(), "{k}");
+        assert_eq!(h.app.mode, Mode::Normal, "{k}");
+    }
+    assert!(h.app.flash.is_some());
+}
+
+#[test]
+fn delete_asks_first_and_defaults_to_no() {
+    let mut h = H::new(three(), vec![]);
+    h.key('d');
+    let Mode::Dialog(Dialog::Confirm(c)) = &h.app.mode else {
+        panic!("expected a confirm dialog, got {:?}", h.app.mode);
+    };
+    assert!(!c.default_yes);
+    assert!(c.message.contains("alpha"));
+    assert!(c.message.contains("idle"), "{}", c.message);
+    // Enter = no
+    assert!(runs(&h.code(KeyCode::Enter)).is_empty());
+    assert_eq!(h.app.mode, Mode::Normal);
+    // other keys keep the dialog open
+    h.key('d');
+    assert!(runs(&h.key('z')).is_empty());
+    assert!(matches!(h.app.mode, Mode::Dialog(_)));
+    h.key('n');
+    assert_eq!(h.app.mode, Mode::Normal);
+    h.key('d');
+    let fx = h.key('y');
+    assert_eq!(runs(&fx), vec![&Action::Delete("a".into())]);
+    assert_eq!(h.app.pending.get("a").map(String::as_str), Some("deleting"));
+}
+
+#[test]
+fn delete_on_a_group_header_deletes_the_group() {
+    let mut h = H::new(
+        vec![sess("a", "alpha", Some("g"), Status::Idle)],
+        vec![group("g"), group("empty")],
+    );
+    h.key('G');
+    assert_eq!(h.selected(), "[empty]");
+    h.key('d');
+    let fx = h.key('y');
+    assert_eq!(runs(&fx), vec![&Action::DeleteGroup("empty".into())]);
+}
+
+#[test]
+fn enter_attaches_live_sessions_and_offers_to_start_stopped_ones() {
+    let mut h = H::new(three(), vec![]);
+    assert_eq!(h.code(KeyCode::Enter), vec![Effect::Attach("a".into())]);
+    h.key('G'); // gamma, stopped
+    assert!(h.code(KeyCode::Enter).is_empty());
+    let Mode::Dialog(Dialog::Confirm(c)) = &h.app.mode else {
+        panic!("expected confirm");
+    };
+    assert!(c.default_yes);
+    let fx = h.code(KeyCode::Enter);
+    assert_eq!(runs(&fx), vec![&Action::StartThenAttach("c".into())]);
+    let fx = h.done(
+        req_of(&fx),
+        Ok(ActionOk {
+            attach: Some("c".into()),
+            ..ActionOk::default()
+        }),
+    );
+    assert!(fx.contains(&Effect::Attach("c".into())));
+    // coming back: a refresh, and a failed attach is reported
+    let fx = h.app.update(
+        Msg::AttachDone {
+            id: "c".into(),
+            result: Err("session 'gamma' is not running".into()),
+        },
+        h.now,
+    );
+    assert!(fx.contains(&Effect::RefreshStatus));
+    assert!(h.app.flash.as_ref().unwrap().text.contains("not running"));
+}
+
+// ----- dialogs -----------------------------------------------------------------
+
+#[test]
+fn new_session_dialog_builds_the_request() {
+    let mut h = H::new(
+        vec![sess("a", "alpha", Some("work"), Status::Idle)],
+        vec![group("work")],
+    );
+    h.key('n');
+    let Mode::Dialog(Dialog::New(f)) = &h.app.mode else {
+        panic!("expected the new dialog");
+    };
+    // defaults: the selected session's path and group, the default tool
+    assert_eq!(f.path.value(), "/work/alpha");
+    assert_eq!(f.group.value(), "work");
+    assert_eq!(f.tool, 1);
+    assert!(f.start);
+    // empty path is rejected inside the dialog
+    h.ctrl('u');
+    assert!(runs(&h.code(KeyCode::Enter)).is_empty());
+    let Mode::Dialog(Dialog::New(f)) = &h.app.mode else {
+        panic!()
+    };
+    assert!(f.error.as_deref().unwrap().contains("path"));
+    h.typ("~/code/x");
+    h.code(KeyCode::Tab);
+    h.typ("my title");
+    h.code(KeyCode::Tab); // group
+    h.ctrl('u');
+    h.code(KeyCode::Tab); // tool
+    h.code(KeyCode::Left); // shell -> claude
+    h.code(KeyCode::Down); // account
+    h.code(KeyCode::Right); // default -> work
+    h.code(KeyCode::Tab); // start
+    h.key(' '); // no
+    let fx = h.code(KeyCode::Enter);
+    assert_eq!(
+        runs(&fx),
+        vec![&Action::Add(AddRequest {
+            path: "~/code/x".into(),
+            title: Some("my title".into()),
+            group: None,
+            tool: "claude".into(),
+            account: Some("work".into()),
+            start: false,
+        })]
+    );
+    let req = req_of(&fx);
+    // keys are ignored while busy
+    h.key('x');
+    let Mode::Dialog(Dialog::New(f)) = &h.app.mode else {
+        panic!()
+    };
+    assert_eq!(f.busy, Some(req));
+    // a failure keeps the dialog open with the error
+    h.done(req, Err("path /x: No such file".into()));
+    let Mode::Dialog(Dialog::New(f)) = &h.app.mode else {
+        panic!()
+    };
+    assert_eq!(f.error.as_deref(), Some("path /x: No such file"));
+    assert!(f.busy.is_none());
+    assert!(h.app.flash.is_none(), "error shown in the dialog only");
+    // success closes it and selects the new session when it appears
+    let fx = h.code(KeyCode::Enter);
+    h.done(
+        req_of(&fx),
+        Ok(ActionOk {
+            message: Some("created my title".into()),
+            select: Some("new".into()),
+            ..ActionOk::default()
+        }),
+    );
+    assert_eq!(h.app.mode, Mode::Normal);
+    h.status(
+        vec![
+            sess("a", "alpha", Some("work"), Status::Idle),
+            sess("new", "my title", None, Status::Stopped),
+        ],
+        vec![group("work")],
+    );
+    assert_eq!(h.selected(), "my title");
+}
+
+#[test]
+fn new_session_dialog_without_selection_uses_cwd_with_tilde() {
+    let mut h = H::new(vec![], vec![]);
+    h.key('n');
+    let Mode::Dialog(Dialog::New(f)) = &h.app.mode else {
+        panic!()
+    };
+    assert_eq!(f.path.value(), "~/code");
+    assert_eq!(f.group.value(), "");
+    h.code(KeyCode::Esc);
+    assert_eq!(h.app.mode, Mode::Normal);
+}
+
+#[test]
+fn rename_dialog() {
+    let mut h = H::new(three(), vec![]);
+    h.key('R');
+    let Mode::Dialog(Dialog::Rename(p)) = &h.app.mode else {
+        panic!()
+    };
+    assert_eq!(p.input.value(), "alpha");
+    // unchanged title just closes
+    assert!(runs(&h.code(KeyCode::Enter)).is_empty());
+    assert_eq!(h.app.mode, Mode::Normal);
+    h.key('R');
+    h.ctrl('u');
+    assert!(runs(&h.code(KeyCode::Enter)).is_empty());
+    assert!(matches!(&h.app.mode, Mode::Dialog(Dialog::Rename(p)) if p.error.is_some()));
+    h.typ("omega");
+    let fx = h.code(KeyCode::Enter);
+    assert_eq!(
+        runs(&fx),
+        vec![&Action::Rename {
+            id: "a".into(),
+            title: "omega".into()
+        }]
+    );
+    // Esc closes even while busy; the result then shows as a flash
+    h.code(KeyCode::Esc);
+    assert_eq!(h.app.mode, Mode::Normal);
+    h.done(
+        req_of(&fx),
+        Err("a session titled 'omega' already exists".into()),
+    );
+    assert!(
+        h.app
+            .flash
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("already exists")
+    );
+}
+
+#[test]
+fn move_dialog_completes_group_names_by_prefix() {
+    let mut h = H::new(
+        vec![sess("a", "alpha", None, Status::Idle)],
+        vec![group("work"), group("play"), group("personal")],
+    );
+    h.key('m');
+    h.typ("p");
+    h.code(KeyCode::Tab);
+    let value = |h: &H| match &h.app.mode {
+        Mode::Dialog(Dialog::Move(p)) => p.input.value().to_string(),
+        m => panic!("{m:?}"),
+    };
+    assert_eq!(value(&h), "personal");
+    h.code(KeyCode::Tab);
+    assert_eq!(value(&h), "play");
+    h.code(KeyCode::Tab);
+    assert_eq!(value(&h), "personal");
+    h.code(KeyCode::BackTab);
+    assert_eq!(value(&h), "play");
+    let fx = h.code(KeyCode::Enter);
+    assert_eq!(
+        runs(&fx),
+        vec![&Action::Move {
+            id: "a".into(),
+            group: Some("play".into())
+        }]
+    );
+    // an empty group ungroups
+    h.done(req_of(&fx), Ok(ActionOk::default()));
+    h.key('m');
+    h.ctrl('u');
+    let fx = h.code(KeyCode::Enter);
+    assert_eq!(
+        runs(&fx),
+        vec![&Action::Move {
+            id: "a".into(),
+            group: None
+        }]
+    );
+}
+
+#[test]
+fn help_overlay_swallows_the_next_key() {
+    let mut h = H::new(three(), vec![]);
+    h.key('?');
+    assert_eq!(h.app.mode, Mode::Help);
+    assert!(h.key('x').is_empty());
+    assert_eq!(h.app.mode, Mode::Normal);
+    assert!(h.app.pending.is_empty());
+}
+
+#[test]
+fn jump_to_waiting_expands_collapsed_groups() {
+    let mut s = vec![
+        sess("a", "alpha", Some("g1"), Status::Idle),
+        sess("b", "beta", Some("g2"), Status::Waiting),
+        sess("c", "gamma", Some("g2"), Status::Idle),
+    ];
+    s[2].status = Status::Idle;
+    let mut h = H::new(s, vec![group("g1"), group("g2")]);
+    h.key('w');
+    assert_eq!(h.selected(), "beta");
+    h.key('h'); // collapse g2
+    h.key('g');
+    assert_eq!(h.titles(), vec!["#g1", "alpha", "+g2"]);
+    let fx = h.key('w');
+    assert_eq!(h.selected(), "beta");
+    assert_eq!(h.titles(), vec!["#g1", "alpha", "#g2", "beta", "gamma"]);
+    assert_eq!(
+        runs(&fx),
+        vec![&Action::SetCollapsed {
+            group: "g2".into(),
+            collapsed: false
+        }]
+    );
+    let mut h = H::new(three(), vec![]);
+    h.key('w');
+    assert!(h.app.flash.as_ref().unwrap().text.contains("no session"));
+}
+
+#[test]
+fn worker_death_is_reported_permanently() {
+    let mut h = H::new(three(), vec![]);
+    h.app.update(Msg::WorkerDied("status".into()), h.now);
+    assert!(h.app.fatal.as_ref().unwrap().contains("status"));
+}
+
+// ----- redraw discipline -------------------------------------------------------
+
+#[test]
+fn unchanged_status_updates_do_not_redraw() {
+    let mut h = H::new(three(), vec![]);
+    h.app.dirty = false;
+    h.status(three(), vec![]);
+    assert!(!h.app.dirty, "an identical pass must not cause a redraw");
+    let mut s = three();
+    s[0].status = Status::Waiting;
+    h.status(s, vec![]);
+    assert!(h.app.dirty);
+    h.app.dirty = false;
+    // a tmux error appearing is visible
+    h.app.update(
+        Msg::Status(Box::new(StatusUpdate {
+            sessions: None,
+            groups: None,
+            snapshot: None,
+            tmux_error: Some("tmux list-panes timed out".into()),
+            error: None,
+            elapsed: Duration::from_millis(5000),
+        })),
+        h.now,
+    );
+    assert!(h.app.dirty);
+    assert!(h.app.tmux_error.is_some());
+    assert_eq!(h.app.sessions.len(), 3, "a failed pass keeps the list");
+}
+
+#[test]
+fn age_labels_schedule_a_redraw_when_their_text_changes() {
+    let mut s = three();
+    for x in &mut s {
+        x.status_updated_at = WALL0 - 10 * 60_000; // 10 minutes ago
+    }
+    // narrow: no preview, so the age labels are the only timer
+    let mut h = H::sized(s.clone(), vec![], (60, 20));
+    // snapshot activity is a minute old, so labels read "1m": next change at 2m
+    let deadline = h.app.next_deadline().unwrap();
+    let wait = deadline.duration_since(h.now.mono);
+    assert!(wait <= Duration::from_secs(60), "{wait:?}");
+    assert!(wait >= Duration::from_secs(59), "{wait:?}");
+    h.app.dirty = false;
+    h.advance(30_000);
+    assert!(!h.app.dirty);
+    h.advance(30_000);
+    assert!(h.app.dirty);
+}
+
+// ----- preview -----------------------------------------------------------------
+
+#[test]
+fn preview_is_debounced_and_captures_the_settled_selection() {
+    let mut h = H::new(three(), vec![]);
+    // first selection: capture after the debounce, not before
+    assert!(captures(&h.advance(50)).is_empty());
+    let fx = h.advance(60);
+    let c = captures(&fx);
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].id, "a");
+    assert_eq!(c[0].tmux_session, "as-a");
+    assert_eq!(c[0].lines, h.app.preview_lines().unwrap());
+    // fast scrolling: nothing until the selection settles
+    h.key('j');
+    assert!(captures(&h.advance(40)).is_empty());
+    h.key('k');
+    h.key('j');
+    assert!(captures(&h.advance(60)).is_empty(), "in flight / debounced");
+    // the old capture returns: the new target is captured next
+    let fx = h.app.update(
+        Msg::Preview(Box::new(PreviewUpdate {
+            id: "a".into(),
+            result: Ok(crate::tui::ansi::parse("hello")),
+            activity: c[0].activity,
+            captured_at_ms: h.now.wall_ms,
+            lines: c[0].lines,
+        })),
+        h.now,
+    );
+    assert!(captures(&fx).is_empty());
+    let fx = h.advance(100);
+    let c = captures(&fx);
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].id, "b");
+    assert!(h.app.preview.cache.contains_key("a"));
+}
+
+#[test]
+fn stopped_sessions_are_not_captured() {
+    let mut h = H::new(three(), vec![]);
+    h.key('G'); // gamma, stopped, no pane
+    let fx = h.advance(500);
+    assert!(captures(&fx).is_empty());
+    assert!(h.app.next_deadline().is_none_or(|d| d > h.now.mono));
+}
+
+fn deliver(h: &mut H, c: &CaptureRequest, text: &str) -> Vec<Effect> {
+    let u = PreviewUpdate {
+        id: c.id.clone(),
+        result: Ok(crate::tui::ansi::parse(text)),
+        activity: c.activity,
+        captured_at_ms: h.now.wall_ms,
+        lines: c.lines,
+    };
+    h.app.update(Msg::Preview(Box::new(u)), h.now)
+}
+
+#[test]
+fn preview_refresh_is_skipped_while_the_pane_is_quiet() {
+    // activity a minute ago: one capture, then nothing until activity changes
+    let mut h = H::new(three(), vec![]);
+    let c = captures(&h.advance(150))[0].clone();
+    deliver(&mut h, &c, "quiet");
+    assert!(h.app.preview.due.is_none(), "quiet pane: no polling");
+    for _ in 0..10 {
+        assert!(captures(&h.advance(500)).is_empty());
+    }
+    // an identical pass changes nothing
+    assert!(captures(&h.status(three(), vec![])).is_empty());
+    // a pass showing new activity triggers a capture right away
+    let snap = snapshot(&three(), h.now.wall_ms / 1000);
+    let fx = h.status_with(three(), vec![], Some(snap));
+    let c2 = captures(&fx);
+    assert_eq!(c2.len(), 1);
+    assert_eq!(c2[0].activity, h.now.wall_ms / 1000);
+}
+
+#[test]
+fn reselecting_a_fresh_preview_does_not_capture_again() {
+    let mut h = H::new(three(), vec![]);
+    let c = captures(&h.advance(150))[0].clone();
+    // captured well after the (minute old) activity second: fresh
+    deliver(&mut h, &c, "alpha screen");
+    h.key('j');
+    let c = captures(&h.advance(150))[0].clone();
+    assert_eq!(c.id, "b");
+    deliver(&mut h, &c, "beta screen");
+    h.key('k');
+    assert_eq!(h.selected(), "alpha");
+    assert!(captures(&h.advance(150)).is_empty());
+    assert!(h.app.preview.cache.contains_key("a"));
+}
+
+#[test]
+fn a_capture_taken_within_the_activity_second_is_repeated() {
+    let s = three();
+    let mut h = H::new(vec![], vec![]);
+    // activity "now" (same second as the capture)
+    h.status_with(s.clone(), vec![], Some(snapshot(&s, WALL0 / 1000)));
+    let c = captures(&h.advance(150))[0].clone();
+    deliver(&mut h, &c, "partial");
+    let fx = h.advance(500);
+    assert_eq!(
+        captures(&fx).len(),
+        1,
+        "output later in that second may be missing"
+    );
+}
+
+#[test]
+fn active_panes_refresh_every_500ms() {
+    let s = three();
+    let now_s = WALL0 / 1000;
+    let mut h = H::new(vec![], vec![]);
+    h.status_with(s.clone(), vec![], Some(snapshot(&s, now_s)));
+    let c = captures(&h.advance(150))[0].clone();
+    deliver(&mut h, &c, "busy");
+    assert!(h.app.preview.due.is_some(), "recent activity keeps polling");
+    assert!(captures(&h.advance(400)).is_empty());
+    let c = captures(&h.advance(150))[0].clone();
+    // even after the activity second ended (the stamp lags a pass behind)
+    deliver(&mut h, &c, "busy 2");
+    let c = captures(&h.advance(500))[0].clone();
+    deliver(&mut h, &c, "busy 3");
+    let c = captures(&h.advance(500))[0].clone();
+    deliver(&mut h, &c, "busy 4");
+    // quiet for 5 s: polling stops
+    for _ in 0..10 {
+        if let Some(c) = captures(&h.advance(500)).first().copied().cloned() {
+            deliver(&mut h, &c, "busy");
+        }
+    }
+    assert!(h.app.preview.due.is_none(), "quiet pane: polling stopped");
+    assert!(captures(&h.advance(2_000)).is_empty());
+}
+
+#[test]
+fn capture_errors_and_resize() {
+    let mut h = H::new(three(), vec![]);
+    let c = captures(&h.advance(150))[0].clone();
+    h.app.update(
+        Msg::Preview(Box::new(PreviewUpdate {
+            id: c.id.clone(),
+            result: Err(PreviewError::NotRunning),
+            activity: c.activity,
+            captured_at_ms: h.now.wall_ms,
+            lines: c.lines,
+        })),
+        h.now,
+    );
+    assert_eq!(
+        h.app.preview.cache["a"].error,
+        Some(PreviewError::NotRunning)
+    );
+    // a bigger preview area needs more lines: recapture after resize
+    h.app.update(Msg::Resize(160, 60), h.now);
+    let fx = h.advance(150);
+    let c = captures(&fx);
+    assert_eq!(c.len(), 1);
+    assert_eq!(c[0].lines, h.app.preview_lines().unwrap());
+    // no preview pane on a narrow terminal: no captures at all
+    let mut h = H::sized(three(), vec![], (60, 20));
+    assert!(captures(&h.advance(1_000)).is_empty());
+}
+
+#[test]
+fn a_lost_capture_is_retried() {
+    let mut h = H::new(three(), vec![]);
+    assert_eq!(captures(&h.advance(150)).len(), 1);
+    assert!(captures(&h.advance(5_000)).is_empty());
+    let fx = h.advance(16_000);
+    assert_eq!(captures(&fx).len(), 1);
+}
+
+#[test]
+fn no_busy_loop_while_a_capture_is_in_flight() {
+    let mut h = H::new(three(), vec![]);
+    assert_eq!(captures(&h.advance(150)).len(), 1);
+    // the selection moves and settles while the capture hangs
+    h.key('j');
+    h.advance(300);
+    assert!(h.app.preview.in_flight.is_some());
+    let d = h.app.next_deadline().expect("in-flight timeout");
+    assert!(
+        d > h.now.mono + Duration::from_secs(5),
+        "deadline must not be in the past: {:?}",
+        d.saturating_duration_since(h.now.mono)
+    );
+}
+
+#[test]
+fn a_second_action_on_a_busy_session_is_refused() {
+    let mut h = H::new(three(), vec![]);
+    let fx = h.key('s');
+    assert_eq!(runs(&fx).len(), 1);
+    assert!(runs(&h.key('s')).is_empty());
+    assert!(runs(&h.key('x')).is_empty());
+    assert!(h.app.flash.as_ref().unwrap().text.contains("busy"));
+    h.done(req_of(&fx), Ok(ActionOk::default()));
+    assert_eq!(runs(&h.key('x')).len(), 1);
+}
