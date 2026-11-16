@@ -1,0 +1,1311 @@
+//! SQLite store.
+//!
+//! * WAL journal, `synchronous=NORMAL`, `busy_timeout=5s`, foreign keys on.
+//! * Schema versioned with `PRAGMA user_version`; migrations run inside a
+//!   `BEGIN IMMEDIATE` transaction so concurrent openers never race.
+//! * Every write goes through [`Db::write`] (a short `BEGIN IMMEDIATE`
+//!   transaction), which avoids the `SQLITE_BUSY_SNAPSHOT` upgrade failures a
+//!   deferred read-then-write transaction can hit under WAL.
+//!
+//! Many processes (CLI, hooks, TUI) use the database at the same time; each
+//! opens its own connection.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rusqlite::{
+    Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
+};
+
+use crate::core::error::{Error, Result};
+use crate::core::model::{Group, InboxItem, Session, Status, StatusSource, Tool};
+use crate::core::perf;
+
+/// Ordered list of migrations; index + 1 is the schema version.
+const MIGRATIONS: &[&str] = &[
+    // v1: initial schema
+    r#"
+    CREATE TABLE groups (
+        name        TEXT PRIMARY KEY,
+        sort_order  INTEGER NOT NULL DEFAULT 0,
+        collapsed   INTEGER NOT NULL DEFAULT 0,
+        created_at  INTEGER NOT NULL
+    );
+    CREATE TABLE sessions (
+        id                TEXT PRIMARY KEY,
+        title             TEXT NOT NULL,
+        path              TEXT NOT NULL,
+        group_name        TEXT REFERENCES groups(name) ON UPDATE CASCADE ON DELETE SET NULL,
+        tool              TEXT NOT NULL,
+        account           TEXT,
+        status            TEXT NOT NULL,
+        status_source     TEXT NOT NULL,
+        status_detail     TEXT,
+        status_updated_at INTEGER NOT NULL,
+        status_rev        INTEGER NOT NULL DEFAULT 0,
+        tmux_session      TEXT NOT NULL UNIQUE,
+        tool_session_id   TEXT,
+        tool_resumable    INTEGER NOT NULL DEFAULT 0,
+        parent_id         TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+        created_at        INTEGER NOT NULL,
+        last_activity_at  INTEGER,
+        archived_at       INTEGER,
+        launch_gen        INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX sessions_parent ON sessions(parent_id);
+    CREATE INDEX sessions_group ON sessions(group_name);
+    CREATE TABLE inbox (
+        id              INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id      TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        from_session_id TEXT,
+        kind            TEXT NOT NULL,
+        body            TEXT NOT NULL,
+        created_at      INTEGER NOT NULL
+    );
+    CREATE INDEX inbox_session ON inbox(session_id, id);
+    CREATE TABLE events (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id  TEXT,
+        kind        TEXT NOT NULL,
+        detail      TEXT,
+        created_at  INTEGER NOT NULL
+    );
+    CREATE INDEX events_session ON events(session_id, id);
+    CREATE TABLE metrics (
+        name        TEXT PRIMARY KEY,
+        count       INTEGER NOT NULL,
+        total_us    INTEGER NOT NULL,
+        max_us      INTEGER NOT NULL,
+        last_us     INTEGER NOT NULL,
+        ewma_us     REAL NOT NULL,
+        updated_at  INTEGER NOT NULL
+    );
+    CREATE TABLE meta (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    "#,
+    // v2: titles are unique (enforced by the database, so concurrent adds
+    // cannot race). Rows duplicated by the old check-then-insert race get
+    // their id appended first. Import provenance (`imported_from`, e.g.
+    // `agent-deck:<id>`) makes imports idempotent. Inbox items get a one-line
+    // `notice` and a `woke_at` claim used by `[inbox] wake_parents`.
+    r#"
+    UPDATE sessions SET title = title || ' [' || id || ']'
+     WHERE rowid NOT IN (SELECT MIN(rowid) FROM sessions GROUP BY title);
+    CREATE UNIQUE INDEX sessions_title ON sessions(title);
+    ALTER TABLE sessions ADD COLUMN imported_from TEXT;
+    CREATE UNIQUE INDEX sessions_imported_from ON sessions(imported_from)
+        WHERE imported_from IS NOT NULL;
+    ALTER TABLE inbox ADD COLUMN notice TEXT;
+    ALTER TABLE inbox ADD COLUMN woke_at INTEGER;
+    "#,
+];
+
+/// Current schema version understood by this binary.
+pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
+
+const SESSION_COLS: &str = "id, title, path, group_name, tool, account, status, status_source, \
+     status_detail, status_updated_at, status_rev, tmux_session, tool_session_id, tool_resumable, \
+     parent_id, created_at, last_activity_at, archived_at, launch_gen";
+
+/// One persisted metric aggregate.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct MetricRow {
+    pub name: String,
+    pub count: i64,
+    pub total_us: i64,
+    pub max_us: i64,
+    pub last_us: i64,
+    pub ewma_us: f64,
+    pub updated_at: i64,
+}
+
+/// One row of the event log.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct EventRow {
+    pub id: i64,
+    pub session_id: Option<String>,
+    pub kind: String,
+    pub detail: Option<String>,
+    pub created_at: i64,
+}
+
+/// An inbox item that has not been typed into its recipient's pane yet
+/// (see [`crate::core::status::wake_parents`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingWake {
+    pub id: i64,
+    /// Recipient (parent) session.
+    pub session_id: String,
+    /// Sender (child) session.
+    pub from_session_id: String,
+    pub kind: String,
+    pub body: String,
+    /// One-line summary stored with the item (`done status=ok summary=...`).
+    pub notice: Option<String>,
+    pub created_at: i64,
+}
+
+/// An open database connection.
+#[derive(Debug)]
+pub struct Db {
+    conn: Connection,
+    path: PathBuf,
+}
+
+/// True when `e` is a UNIQUE constraint failure on `column` (e.g.
+/// `sessions.title`).
+pub fn is_unique_violation(e: &Error, column: &str) -> bool {
+    matches!(
+        e,
+        Error::Db(rusqlite::Error::SqliteFailure(f, Some(msg)))
+            if f.code == rusqlite::ErrorCode::ConstraintViolation && msg.contains(column)
+    )
+}
+
+/// Turn a unique-title violation into the user-facing "already exists" error.
+fn title_conflict(e: Error, title: &str) -> Error {
+    if is_unique_violation(&e, "sessions.title") {
+        Error::Invalid(format!("a session titled '{title}' already exists"))
+    } else {
+        e
+    }
+}
+
+impl Db {
+    /// Open (creating if needed) and migrate the database at `path`.
+    pub fn open(path: &Path) -> Result<Db> {
+        let t = Instant::now();
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| Error::io(format!("creating {}", dir.display()), e))?;
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+                | OpenFlags::SQLITE_OPEN_CREATE
+                | OpenFlags::SQLITE_OPEN_NO_MUTEX
+                | OpenFlags::SQLITE_OPEN_URI,
+        )?;
+        let db = Db::init(conn, path.to_path_buf())?;
+        perf::record("db.open", t.elapsed());
+        Ok(db)
+    }
+
+    /// Open an existing database without the ability to write: no file is
+    /// created, no migration runs and every write fails (`query_only`). An
+    /// older schema is accepted (reads of v1 columns work); a newer one is
+    /// rejected. Used by `doctor` and `import --dry-run`.
+    pub fn open_read_only(path: &Path) -> Result<Db> {
+        let t = Instant::now();
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_secs(5))?;
+        conn.execute_batch("PRAGMA query_only=ON;")?;
+        let db = Db {
+            conn,
+            path: path.to_path_buf(),
+        };
+        let v = db.schema_version()?;
+        if v > SCHEMA_VERSION {
+            return Err(Error::SchemaTooNew {
+                path: db.path.clone(),
+                found: v,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        perf::record("db.open", t.elapsed());
+        Ok(db)
+    }
+
+    /// Whether `table` has a column named `column` (used to read databases
+    /// that are older than this binary without migrating them).
+    pub fn has_column(&self, table: &str, column: &str) -> Result<bool> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2")?;
+        Ok(stmt.exists(params![table, column])?)
+    }
+
+    /// A private in-memory database (tests).
+    pub fn open_in_memory() -> Result<Db> {
+        let conn = Connection::open_in_memory()?;
+        Db::init(conn, PathBuf::from(":memory:"))
+    }
+
+    fn init(conn: Connection, path: PathBuf) -> Result<Db> {
+        conn.busy_timeout(Duration::from_secs(5))?;
+        // journal_mode returns a row; query it instead of execute.
+        let _mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+        conn.execute_batch(
+            "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;",
+        )?;
+        let db = Db { conn, path };
+        db.migrate()?;
+        Ok(db)
+    }
+
+    fn migrate(&self) -> Result<()> {
+        let v = self.schema_version()?;
+        if v == SCHEMA_VERSION {
+            return Ok(());
+        }
+        if v > SCHEMA_VERSION {
+            return Err(Error::SchemaTooNew {
+                path: self.path.clone(),
+                found: v,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        // Re-read under the write lock: another process may have migrated.
+        let v: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v > SCHEMA_VERSION {
+            return Err(Error::SchemaTooNew {
+                path: self.path.clone(),
+                found: v,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        let start = usize::try_from(v).unwrap_or(0);
+        for (i, sql) in MIGRATIONS.iter().enumerate().skip(start) {
+            tx.execute_batch(sql)?;
+            tx.pragma_update(None, "user_version", (i + 1) as i64)?;
+        }
+        tx.commit()?;
+        log::info!("database migrated from v{v} to v{SCHEMA_VERSION}");
+        Ok(())
+    }
+
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Raw connection access for advanced queries (read-only use preferred).
+    pub fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
+    /// Run `f` inside a short `BEGIN IMMEDIATE` transaction.
+    pub fn write<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
+        let t = Instant::now();
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        perf::record("db.write", t.elapsed());
+        Ok(out)
+    }
+
+    // ----- sessions -------------------------------------------------------
+
+    /// Insert a session row. A taken title is an [`Error::Invalid`] ("already
+    /// exists"); uniqueness is enforced by the database, so this is atomic.
+    pub fn insert_session(&self, s: &Session) -> Result<()> {
+        self.write(|tx| insert_session_tx(tx, s))
+            .map_err(|e| title_conflict(e, &s.title))
+    }
+
+    /// Insert a session, choosing its title atomically: the check and the
+    /// insert run in one `BEGIN IMMEDIATE` transaction. When the title is
+    /// taken, `dedupe` picks `<title>-2`, `<title>-3`, ...; otherwise it is an
+    /// "already exists" error. Returns the session as stored.
+    pub fn insert_session_titled(&self, mut s: Session, dedupe: bool) -> Result<Session> {
+        let requested = s.title.clone();
+        self.write(|tx| {
+            let mut n = 2;
+            while title_taken_tx(tx, &s.title)? {
+                if !dedupe {
+                    return Err(Error::Invalid(format!(
+                        "a session titled '{}' already exists",
+                        s.title
+                    )));
+                }
+                s.title = format!("{requested}-{n}");
+                n += 1;
+            }
+            insert_session_tx(tx, &s)
+        })
+        .map_err(|e| title_conflict(e, &requested))?;
+        Ok(s)
+    }
+
+    /// The `imported_from` provenance of a session (e.g. `agent-deck:<id>`).
+    /// Returns None on databases older than schema v2.
+    pub fn imported_from(&self, id: &str) -> Result<Option<String>> {
+        if !self.has_column("sessions", "imported_from")? {
+            return Ok(None);
+        }
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT imported_from FROM sessions WHERE id = ?1",
+                [id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn get_session(&self, id: &str) -> Result<Option<Session>> {
+        Ok(self
+            .conn
+            .query_row(
+                &format!("SELECT {SESSION_COLS} FROM sessions WHERE id = ?1"),
+                [id],
+                row_to_session,
+            )
+            .optional()?)
+    }
+
+    /// All sessions ordered by group, creation time.
+    pub fn list_sessions(&self, include_archived: bool) -> Result<Vec<Session>> {
+        let t = Instant::now();
+        let sql = if include_archived {
+            format!(
+                "SELECT {SESSION_COLS} FROM sessions ORDER BY group_name IS NOT NULL, group_name, created_at, id"
+            )
+        } else {
+            format!(
+                "SELECT {SESSION_COLS} FROM sessions WHERE archived_at IS NULL \
+                 ORDER BY group_name IS NOT NULL, group_name, created_at, id"
+            )
+        };
+        let mut stmt = self.conn.prepare_cached(&sql)?;
+        let rows = stmt
+            .query_map([], row_to_session)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        perf::record("db.list_sessions", t.elapsed());
+        Ok(rows)
+    }
+
+    pub fn children_of(&self, parent_id: &str) -> Result<Vec<Session>> {
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {SESSION_COLS} FROM sessions WHERE parent_id = ?1 ORDER BY created_at, id"
+        ))?;
+        let rows = stmt
+            .query_map([parent_id], row_to_session)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Delete a session row (inbox rows cascade, children are unlinked).
+    pub fn delete_session(&self, id: &str, now: i64) -> Result<bool> {
+        self.write(|tx| {
+            let n = tx.execute("DELETE FROM sessions WHERE id = ?1", [id])?;
+            if n > 0 {
+                insert_event_tx(tx, Some(id), "removed", None, now)?;
+            }
+            Ok(n > 0)
+        })
+    }
+
+    /// Rename; a title used by another session is an "already exists" error
+    /// (enforced by the unique index, so it cannot race).
+    pub fn rename_session(&self, id: &str, title: &str) -> Result<bool> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE sessions SET title = ?2 WHERE id = ?1",
+                params![id, title],
+            )? > 0)
+        })
+        .map_err(|e| title_conflict(e, title))
+    }
+
+    /// Move a session into `group` (created if missing) or out of any group.
+    pub fn set_session_group(&self, id: &str, group: Option<&str>, now: i64) -> Result<bool> {
+        self.write(|tx| {
+            if let Some(g) = group {
+                ensure_group_tx(tx, g, now)?;
+            }
+            Ok(tx.execute(
+                "UPDATE sessions SET group_name = ?2 WHERE id = ?1",
+                params![id, group],
+            )? > 0)
+        })
+    }
+
+    pub fn set_archived(&self, id: &str, archived_at: Option<i64>) -> Result<bool> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE sessions SET archived_at = ?2 WHERE id = ?1",
+                params![id, archived_at],
+            )? > 0)
+        })
+    }
+
+    /// Unconditionally set the status (bumps `status_rev`) and log an event.
+    pub fn set_status(
+        &self,
+        id: &str,
+        status: Status,
+        source: StatusSource,
+        detail: Option<&str>,
+        now: i64,
+    ) -> Result<bool> {
+        self.write(|tx| set_status_tx(tx, id, status, source, detail, now))
+    }
+
+    /// Set the status only if the row still has `expected_rev` (CAS).
+    pub fn set_status_if_rev(
+        &self,
+        id: &str,
+        expected_rev: i64,
+        status: Status,
+        source: StatusSource,
+        detail: Option<&str>,
+        now: i64,
+    ) -> Result<bool> {
+        self.write(|tx| {
+            let n = tx.execute(
+                "UPDATE sessions SET status = ?3, status_source = ?4, status_detail = ?5, \
+                 status_updated_at = ?6, status_rev = status_rev + 1 \
+                 WHERE id = ?1 AND status_rev = ?2",
+                params![
+                    id,
+                    expected_rev,
+                    status.as_str(),
+                    source.as_str(),
+                    detail,
+                    now
+                ],
+            )?;
+            if n > 0 {
+                insert_event_tx(tx, Some(id), &format!("status:{status}"), detail, now)?;
+            }
+            Ok(n > 0)
+        })
+    }
+
+    /// Record the claude conversation id and whether it can be resumed.
+    pub fn set_tool_session(
+        &self,
+        id: &str,
+        tool_session_id: Option<&str>,
+        resumable: bool,
+    ) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE sessions SET tool_session_id = ?2, tool_resumable = ?3 WHERE id = ?1",
+                params![id, tool_session_id, resumable],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Mark a session as starting, record its conversation id and the new
+    /// launch generation, in one write.
+    pub fn mark_starting(
+        &self,
+        id: &str,
+        tool_session_id: Option<&str>,
+        resumable: bool,
+        launch_gen: i64,
+        detail: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE sessions SET tool_session_id = ?2, tool_resumable = ?3, last_activity_at = ?4, \
+                 launch_gen = ?5 WHERE id = ?1",
+                params![id, tool_session_id, resumable, now, launch_gen],
+            )?;
+            set_status_tx(tx, id, Status::Starting, StatusSource::User, detail, now)?;
+            Ok(())
+        })
+    }
+
+    // ----- groups ---------------------------------------------------------
+
+    pub fn ensure_group(&self, name: &str, now: i64) -> Result<()> {
+        self.write(|tx| ensure_group_tx(tx, name, now))
+    }
+
+    pub fn group_exists(&self, name: &str) -> Result<bool> {
+        Ok(self
+            .conn
+            .query_row("SELECT 1 FROM groups WHERE name = ?1", [name], |_| Ok(()))
+            .optional()?
+            .is_some())
+    }
+
+    /// Groups with their session counts (sessions referencing a group name
+    /// always have a row thanks to the foreign key).
+    pub fn list_groups(&self) -> Result<Vec<Group>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT g.name, g.sort_order, g.collapsed, g.created_at, \
+             (SELECT COUNT(*) FROM sessions s WHERE s.group_name = g.name AND s.archived_at IS NULL) \
+             FROM groups g ORDER BY g.sort_order, g.name",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(Group {
+                    name: r.get(0)?,
+                    sort_order: r.get(1)?,
+                    collapsed: r.get(2)?,
+                    created_at: r.get(3)?,
+                    session_count: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Delete a group; its sessions become ungrouped. Returns false if the
+    /// group did not exist.
+    pub fn delete_group(&self, name: &str) -> Result<bool> {
+        self.write(|tx| Ok(tx.execute("DELETE FROM groups WHERE name = ?1", [name])? > 0))
+    }
+
+    pub fn set_group_collapsed(&self, name: &str, collapsed: bool) -> Result<bool> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE groups SET collapsed = ?2 WHERE name = ?1",
+                params![name, collapsed],
+            )? > 0)
+        })
+    }
+
+    // ----- inbox ----------------------------------------------------------
+
+    pub fn push_inbox(
+        &self,
+        to: &str,
+        from: Option<&str>,
+        kind: &str,
+        body: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.write(|tx| insert_inbox_tx(tx, to, from, kind, body, now))
+    }
+
+    /// Return and delete all inbox items for `session_id` (atomic).
+    pub fn drain_inbox(&self, session_id: &str) -> Result<Vec<InboxItem>> {
+        self.write(|tx| {
+            let items = select_inbox(tx, session_id)?;
+            if let Some(last) = items.last() {
+                tx.execute(
+                    "DELETE FROM inbox WHERE session_id = ?1 AND id <= ?2",
+                    params![session_id, last.id],
+                )?;
+            }
+            Ok(items)
+        })
+    }
+
+    /// Return inbox items without deleting them.
+    pub fn peek_inbox(&self, session_id: &str) -> Result<Vec<InboxItem>> {
+        select_inbox(&self.conn, session_id)
+    }
+
+    /// Inbox items from another session that have not been typed into the
+    /// recipient's pane yet (oldest first).
+    pub fn pending_wakes(&self) -> Result<Vec<PendingWake>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, session_id, from_session_id, kind, body, notice, created_at FROM inbox \
+             WHERE woke_at IS NULL AND from_session_id IS NOT NULL ORDER BY id",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(PendingWake {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    from_session_id: r.get(2)?,
+                    kind: r.get(3)?,
+                    body: r.get(4)?,
+                    notice: r.get(5)?,
+                    created_at: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// Claim inbox items for waking (compare-and-set on `woke_at IS NULL`).
+    /// Returns the ids this caller won; concurrent callers never win the
+    /// same item, which makes each wake happen at most once.
+    pub fn claim_wakes(&self, ids: &[i64], now: i64) -> Result<Vec<i64>> {
+        self.write(|tx| {
+            let mut won = Vec::with_capacity(ids.len());
+            for id in ids {
+                let n = tx
+                    .prepare_cached(
+                        "UPDATE inbox SET woke_at = ?2 WHERE id = ?1 AND woke_at IS NULL",
+                    )?
+                    .execute(params![id, now])?;
+                if n > 0 {
+                    won.push(*id);
+                }
+            }
+            Ok(won)
+        })
+    }
+
+    /// Release claims after a failed wake so a later pass retries.
+    pub fn unclaim_wakes(&self, ids: &[i64]) -> Result<()> {
+        self.write(|tx| {
+            for id in ids {
+                tx.prepare_cached("UPDATE inbox SET woke_at = NULL WHERE id = ?1")?
+                    .execute([id])?;
+            }
+            Ok(())
+        })
+    }
+
+    // ----- events ---------------------------------------------------------
+
+    pub fn add_event(
+        &self,
+        session_id: Option<&str>,
+        kind: &str,
+        detail: Option<&str>,
+        now: i64,
+    ) -> Result<()> {
+        self.write(|tx| insert_event_tx(tx, session_id, kind, detail, now))
+    }
+
+    /// Most recent events (newest last), optionally for one session.
+    pub fn list_events(&self, session_id: Option<&str>, limit: usize) -> Result<Vec<EventRow>> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, session_id, kind, detail, created_at FROM events \
+             WHERE ?1 IS NULL OR session_id = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let mut rows = stmt
+            .query_map(params![session_id, limit], |r| {
+                Ok(EventRow {
+                    id: r.get(0)?,
+                    session_id: r.get(1)?,
+                    kind: r.get(2)?,
+                    detail: r.get(3)?,
+                    created_at: r.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
+    }
+
+    pub fn count_events(&self, session_id: &str, kind: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE session_id = ?1 AND kind = ?2",
+            params![session_id, kind],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Keep only the newest `keep` events. Returns rows deleted.
+    pub fn prune_events(&self, keep: i64) -> Result<usize> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "DELETE FROM events WHERE id <= (SELECT COALESCE(MAX(id), 0) FROM events) - ?1",
+                [keep],
+            )?)
+        })
+    }
+
+    pub fn event_count(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))?)
+    }
+
+    // ----- meta -----------------------------------------------------------
+
+    pub fn get_meta(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+            .optional()?)
+    }
+
+    pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES (?1, ?2) \
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![key, value],
+            )?;
+            Ok(())
+        })
+    }
+
+    // ----- metrics --------------------------------------------------------
+
+    pub fn list_metrics(&self) -> Result<Vec<MetricRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT name, count, total_us, max_us, last_us, ewma_us, updated_at FROM metrics ORDER BY name",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(MetricRow {
+                    name: r.get(0)?,
+                    count: r.get(1)?,
+                    total_us: r.get(2)?,
+                    max_us: r.get(3)?,
+                    last_us: r.get(4)?,
+                    ewma_us: r.get(5)?,
+                    updated_at: r.get(6)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn reset_metrics(&self) -> Result<()> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM metrics", [])?;
+            Ok(())
+        })
+    }
+
+    // ----- maintenance ----------------------------------------------------
+
+    /// `PRAGMA quick_check`; returns "ok" when healthy.
+    pub fn quick_check(&self) -> Result<String> {
+        let mut stmt = self.conn.prepare("PRAGMA quick_check")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows.join("; "))
+    }
+
+    /// All session ids (cheap; used by gc).
+    pub fn session_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare_cached("SELECT id FROM sessions")?;
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+}
+
+// ----- transaction helpers (usable inside Db::write closures) -------------
+
+/// Whether a session already uses exactly this title.
+pub(crate) fn title_taken_tx(conn: &Connection, title: &str) -> Result<bool> {
+    Ok(conn
+        .prepare_cached("SELECT 1 FROM sessions WHERE title = ?1")?
+        .exists([title])?)
+}
+
+/// Insert a session row (creating its group) and log a `created` event.
+pub(crate) fn insert_session_tx(tx: &Transaction<'_>, s: &Session) -> Result<()> {
+    if let Some(g) = &s.group {
+        ensure_group_tx(tx, g, s.created_at)?;
+    }
+    tx.execute(
+        &format!(
+            "INSERT INTO sessions ({SESSION_COLS}) VALUES \
+             (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)"
+        ),
+        params![
+            s.id,
+            s.title,
+            s.path,
+            s.group,
+            s.tool.as_str(),
+            s.account,
+            s.status.as_str(),
+            s.status_source.as_str(),
+            s.status_detail,
+            s.status_updated_at,
+            s.status_rev,
+            s.tmux_session,
+            s.tool_session_id,
+            s.tool_resumable,
+            s.parent_id,
+            s.created_at,
+            s.last_activity_at,
+            s.archived_at,
+            s.launch_gen,
+        ],
+    )?;
+    insert_event_tx(tx, Some(&s.id), "created", Some(&s.title), s.created_at)?;
+    Ok(())
+}
+
+pub(crate) fn ensure_group_tx(tx: &Transaction<'_>, name: &str, now: i64) -> Result<()> {
+    tx.execute(
+        "INSERT INTO groups(name, sort_order, collapsed, created_at) \
+         VALUES (?1, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM groups), 0, ?2) \
+         ON CONFLICT(name) DO NOTHING",
+        params![name, now],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn set_status_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    status: Status,
+    source: StatusSource,
+    detail: Option<&str>,
+    now: i64,
+) -> Result<bool> {
+    let n = tx.execute(
+        "UPDATE sessions SET status = ?2, status_source = ?3, status_detail = ?4, \
+         status_updated_at = ?5, status_rev = status_rev + 1 WHERE id = ?1",
+        params![id, status.as_str(), source.as_str(), detail, now],
+    )?;
+    if n > 0 {
+        insert_event_tx(tx, Some(id), &format!("status:{status}"), detail, now)?;
+    }
+    Ok(n > 0)
+}
+
+pub(crate) fn insert_event_tx(
+    tx: &Transaction<'_>,
+    session_id: Option<&str>,
+    kind: &str,
+    detail: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    tx.prepare_cached(
+        "INSERT INTO events(session_id, kind, detail, created_at) VALUES (?1, ?2, ?3, ?4)",
+    )?
+    .execute(params![session_id, kind, detail, now])?;
+    Ok(())
+}
+
+pub(crate) fn insert_inbox_tx(
+    tx: &Transaction<'_>,
+    to: &str,
+    from: Option<&str>,
+    kind: &str,
+    body: &str,
+    now: i64,
+) -> Result<()> {
+    insert_inbox_notice_tx(tx, to, from, kind, body, None, now)
+}
+
+/// Insert an inbox item with its one-line `notice` (what a wake types into
+/// the recipient's pane after `[agent-swarm from:<sender>]`).
+pub(crate) fn insert_inbox_notice_tx(
+    tx: &Transaction<'_>,
+    to: &str,
+    from: Option<&str>,
+    kind: &str,
+    body: &str,
+    notice: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    tx.prepare_cached(
+        "INSERT INTO inbox(session_id, from_session_id, kind, body, notice, created_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?
+    .execute(params![to, from, kind, body, notice, now])?;
+    Ok(())
+}
+
+pub(crate) fn merge_metrics_tx(
+    tx: &Transaction<'_>,
+    rows: &[(String, perf::Agg)],
+    now: i64,
+) -> Result<()> {
+    for (name, a) in rows {
+        let existing: Option<f64> = tx
+            .query_row("SELECT ewma_us FROM metrics WHERE name = ?1", [name], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let ewma = perf::merge_ewma(existing, a);
+        tx.prepare_cached(
+            "INSERT INTO metrics(name, count, total_us, max_us, last_us, ewma_us, updated_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) \
+             ON CONFLICT(name) DO UPDATE SET count = count + excluded.count, \
+             total_us = total_us + excluded.total_us, max_us = MAX(max_us, excluded.max_us), \
+             last_us = excluded.last_us, ewma_us = excluded.ewma_us, updated_at = excluded.updated_at",
+        )?
+        .execute(params![
+            name,
+            i64::try_from(a.count).unwrap_or(i64::MAX),
+            i64::try_from(a.total_us).unwrap_or(i64::MAX),
+            i64::try_from(a.max_us).unwrap_or(i64::MAX),
+            i64::try_from(a.last_us).unwrap_or(i64::MAX),
+            ewma,
+            now
+        ])?;
+    }
+    Ok(())
+}
+
+fn select_inbox(conn: &Connection, session_id: &str) -> Result<Vec<InboxItem>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, session_id, from_session_id, kind, body, created_at FROM inbox \
+         WHERE session_id = ?1 ORDER BY id",
+    )?;
+    let rows = stmt
+        .query_map([session_id], |r| {
+            Ok(InboxItem {
+                id: r.get(0)?,
+                session_id: r.get(1)?,
+                from_session_id: r.get(2)?,
+                kind: r.get(3)?,
+                body: r.get(4)?,
+                created_at: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+fn row_to_session(r: &Row<'_>) -> rusqlite::Result<Session> {
+    let tool: String = r.get(4)?;
+    let status: String = r.get(6)?;
+    let source: String = r.get(7)?;
+    Ok(Session {
+        id: r.get(0)?,
+        title: r.get(1)?,
+        path: r.get(2)?,
+        group: r.get(3)?,
+        tool: Tool::from_stored(&tool),
+        account: r.get(5)?,
+        // Unknown values (from a newer binary) degrade instead of failing.
+        status: status.parse().unwrap_or(Status::Error),
+        status_source: source.parse().unwrap_or(StatusSource::System),
+        status_detail: r.get(8)?,
+        status_updated_at: r.get(9)?,
+        status_rev: r.get(10)?,
+        tmux_session: r.get(11)?,
+        tool_session_id: r.get(12)?,
+        tool_resumable: r.get(13)?,
+        parent_id: r.get(14)?,
+        created_at: r.get(15)?,
+        last_activity_at: r.get(16)?,
+        archived_at: r.get(17)?,
+        launch_gen: r.get(18)?,
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::core::util::now_ms;
+
+    pub(crate) fn sample(id: &str, title: &str) -> Session {
+        Session {
+            id: id.to_string(),
+            title: title.to_string(),
+            path: "/tmp".into(),
+            group: None,
+            tool: Tool::Shell,
+            account: None,
+            status: Status::Stopped,
+            status_source: StatusSource::System,
+            status_detail: None,
+            status_updated_at: 1,
+            status_rev: 0,
+            tmux_session: format!("as-{id}"),
+            tool_session_id: None,
+            tool_resumable: false,
+            parent_id: None,
+            created_at: 1,
+            last_activity_at: None,
+            archived_at: None,
+            launch_gen: 0,
+        }
+    }
+
+    #[test]
+    fn migrations_apply_and_are_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.db");
+        let db = Db::open(&p).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        drop(db);
+        let db = Db::open(&p).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        let mode: String = db
+            .conn()
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+        let fk: i64 = db
+            .conn()
+            .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk, 1);
+        assert_eq!(db.quick_check().unwrap(), "ok");
+    }
+
+    #[test]
+    fn newer_schema_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.db");
+        {
+            let db = Db::open(&p).unwrap();
+            db.conn()
+                .pragma_update(None, "user_version", SCHEMA_VERSION + 5)
+                .unwrap();
+        }
+        match Db::open(&p) {
+            Err(Error::SchemaTooNew { found, .. }) => assert_eq!(found, SCHEMA_VERSION + 5),
+            other => panic!("expected SchemaTooNew, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn session_crud_and_cas() {
+        let db = Db::open_in_memory().unwrap();
+        let mut s = sample("id-1", "one");
+        s.group = Some("g".into());
+        db.insert_session(&s).unwrap();
+        assert!(db.group_exists("g").unwrap());
+        let got = db.get_session("id-1").unwrap().unwrap();
+        assert_eq!(got, s);
+
+        assert!(
+            db.set_status_if_rev("id-1", 0, Status::Running, StatusSource::Tmux, None, 5)
+                .unwrap()
+        );
+        // stale rev -> no-op
+        assert!(
+            !db.set_status_if_rev("id-1", 0, Status::Idle, StatusSource::Tmux, None, 6)
+                .unwrap()
+        );
+        let got = db.get_session("id-1").unwrap().unwrap();
+        assert_eq!(got.status, Status::Running);
+        assert_eq!(got.status_rev, 1);
+        assert_eq!(db.count_events("id-1", "status:running").unwrap(), 1);
+
+        assert!(db.rename_session("id-1", "uno").unwrap());
+        assert!(db.set_session_group("id-1", None, 7).unwrap());
+        let got = db.get_session("id-1").unwrap().unwrap();
+        assert_eq!(got.title, "uno");
+        assert_eq!(got.group, None);
+        assert!(db.delete_session("id-1", 8).unwrap());
+        assert!(db.get_session("id-1").unwrap().is_none());
+        assert!(!db.delete_session("id-1", 9).unwrap());
+    }
+
+    #[test]
+    fn groups_and_fk_behaviour() {
+        let db = Db::open_in_memory().unwrap();
+        let mut s = sample("a", "a");
+        s.group = Some("work".into());
+        db.insert_session(&s).unwrap();
+        let mut child = sample("b", "b");
+        child.parent_id = Some("a".into());
+        db.insert_session(&child).unwrap();
+        db.push_inbox("a", Some("b"), "done", "ok", 1).unwrap();
+
+        let groups = db.list_groups().unwrap();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].session_count, 1);
+        assert!(db.delete_group("work").unwrap());
+        assert_eq!(db.get_session("a").unwrap().unwrap().group, None);
+
+        assert_eq!(db.children_of("a").unwrap().len(), 1);
+        db.delete_session("a", 2).unwrap();
+        // child unlinked, inbox cascaded
+        assert_eq!(db.get_session("b").unwrap().unwrap().parent_id, None);
+        let n: i64 = db
+            .conn()
+            .query_row("SELECT COUNT(*) FROM inbox", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 0);
+    }
+
+    #[test]
+    fn inbox_drain_is_destructive() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session(&sample("p", "p")).unwrap();
+        db.push_inbox("p", None, "done", "one", 1).unwrap();
+        db.push_inbox("p", None, "error", "two", 2).unwrap();
+        assert_eq!(db.peek_inbox("p").unwrap().len(), 2);
+        let items = db.drain_inbox("p").unwrap();
+        assert_eq!(
+            items.iter().map(|i| i.body.as_str()).collect::<Vec<_>>(),
+            vec!["one", "two"]
+        );
+        assert!(db.drain_inbox("p").unwrap().is_empty());
+    }
+
+    #[test]
+    fn events_prune_and_meta() {
+        let db = Db::open_in_memory().unwrap();
+        for i in 0..20 {
+            db.add_event(None, "x", None, i).unwrap();
+        }
+        assert_eq!(db.prune_events(5).unwrap(), 15);
+        assert_eq!(db.event_count().unwrap(), 5);
+        assert_eq!(db.list_events(None, 3).unwrap().len(), 3);
+        db.set_meta("k", "v").unwrap();
+        db.set_meta("k", "w").unwrap();
+        assert_eq!(db.get_meta("k").unwrap().as_deref(), Some("w"));
+    }
+
+    /// Many threads, each with its own connection, writing concurrently:
+    /// no SQLITE_BUSY errors may escape and no update may be lost.
+    #[test]
+    fn concurrent_writers_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.db");
+        {
+            let db = Db::open(&p).unwrap();
+            db.insert_session(&sample("s", "s")).unwrap();
+        }
+        let threads = 8;
+        let per = 50;
+        let handles: Vec<_> = (0..threads)
+            .map(|t| {
+                let p = p.clone();
+                std::thread::spawn(move || {
+                    let db = Db::open(&p).unwrap();
+                    for i in 0..per {
+                        let st = if (t + i) % 2 == 0 {
+                            Status::Running
+                        } else {
+                            Status::Idle
+                        };
+                        db.set_status("s", st, StatusSource::Hook, None, now_ms())
+                            .unwrap();
+                        db.push_inbox("s", None, "x", &format!("{t}-{i}"), now_ms())
+                            .unwrap();
+                        let _ = db.list_sessions(false).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let db = Db::open(&p).unwrap();
+        let s = db.get_session("s").unwrap().unwrap();
+        assert_eq!(s.status_rev, (threads * per) as i64);
+        assert_eq!(db.peek_inbox("s").unwrap().len(), threads * per);
+    }
+
+    #[test]
+    fn v1_database_with_duplicate_titles_migrates_to_unique_titles() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("v1.db");
+        {
+            // Build a v1 store by hand, with the duplicate titles the old
+            // check-then-insert race could leave behind.
+            let conn = Connection::open(&p).unwrap();
+            conn.execute_batch(MIGRATIONS[0]).unwrap();
+            conn.pragma_update(None, "user_version", 1).unwrap();
+            for (id, title) in [("a1", "dup"), ("a2", "dup"), ("a3", "other")] {
+                conn.execute(
+                    "INSERT INTO sessions (id, title, path, tool, status, status_source, \
+                     status_updated_at, tmux_session, created_at) \
+                     VALUES (?1, ?2, '/tmp', 'shell', 'stopped', 'system', 1, ?1, 1)",
+                    params![id, title],
+                )
+                .unwrap();
+            }
+        }
+        let db = Db::open(&p).unwrap();
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION);
+        let titles: Vec<String> = db
+            .list_sessions(true)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.title)
+            .collect();
+        assert!(titles.contains(&"dup".to_string()), "{titles:?}");
+        assert!(titles.contains(&"dup [a2]".to_string()), "{titles:?}");
+        assert!(titles.contains(&"other".to_string()), "{titles:?}");
+        assert!(db.has_column("sessions", "imported_from").unwrap());
+        assert!(db.has_column("inbox", "woke_at").unwrap());
+        // the index now rejects duplicates with a friendly error
+        let err = db.insert_session(&sample("a4", "dup")).unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        let err = db.rename_session("a3", "dup").unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+    }
+
+    #[test]
+    fn insert_titled_dedupes_or_rejects() {
+        let db = Db::open_in_memory().unwrap();
+        let a = db.insert_session_titled(sample("x1", "t"), true).unwrap();
+        let b = db.insert_session_titled(sample("x2", "t"), true).unwrap();
+        let c = db.insert_session_titled(sample("x3", "t"), true).unwrap();
+        assert_eq!(
+            (a.title.as_str(), b.title.as_str(), c.title.as_str()),
+            ("t", "t-2", "t-3")
+        );
+        let err = db
+            .insert_session_titled(sample("x4", "t"), false)
+            .unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert!(db.get_session("x4").unwrap().is_none());
+    }
+
+    #[test]
+    fn read_only_open_never_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("ro.db");
+        assert!(
+            Db::open_read_only(&p).is_err(),
+            "missing file must not be created"
+        );
+        assert!(!p.exists());
+        {
+            let db = Db::open(&p).unwrap();
+            db.insert_session(&sample("r1", "one")).unwrap();
+        }
+        let ro = Db::open_read_only(&p).unwrap();
+        assert_eq!(ro.list_sessions(true).unwrap().len(), 1);
+        assert!(ro.set_meta("k", "v").is_err());
+        assert!(
+            ro.set_status("r1", Status::Running, StatusSource::User, None, 2)
+                .is_err()
+        );
+        drop(ro);
+        let db = Db::open(&p).unwrap();
+        assert_eq!(
+            db.get_session("r1").unwrap().unwrap().status,
+            Status::Stopped
+        );
+        assert_eq!(db.imported_from("r1").unwrap(), None);
+    }
+
+    #[test]
+    fn wake_claims_are_exclusive() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session(&sample("p", "p")).unwrap();
+        db.insert_session(&sample("c", "c")).unwrap();
+        db.write(|tx| {
+            insert_inbox_notice_tx(tx, "p", Some("c"), "done", "b", Some("done status=ok"), 1)?;
+            insert_inbox_tx(tx, "p", None, "x", "no sender", 2)
+        })
+        .unwrap();
+        let pending = db.pending_wakes().unwrap();
+        assert_eq!(pending.len(), 1, "items without a sender never wake");
+        assert_eq!(pending[0].notice.as_deref(), Some("done status=ok"));
+        let ids = [pending[0].id];
+        assert_eq!(db.claim_wakes(&ids, 5).unwrap(), ids.to_vec());
+        assert!(db.claim_wakes(&ids, 6).unwrap().is_empty());
+        assert!(db.pending_wakes().unwrap().is_empty());
+        db.unclaim_wakes(&ids).unwrap();
+        assert_eq!(db.pending_wakes().unwrap().len(), 1);
+    }
+
+    /// Concurrent first-open of a fresh database from many threads must
+    /// migrate exactly once.
+    #[test]
+    fn concurrent_migration() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("m.db");
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let p = p.clone();
+                std::thread::spawn(move || Db::open(&p).map(|db| db.schema_version().unwrap()))
+            })
+            .collect();
+        for h in handles {
+            assert_eq!(h.join().unwrap().unwrap(), SCHEMA_VERSION);
+        }
+    }
+}

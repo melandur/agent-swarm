@@ -1,0 +1,678 @@
+//! Command line front end.
+
+pub mod args;
+pub mod doctor;
+pub mod output;
+
+use std::io::{IsTerminal, Read, Write};
+use std::path::Path;
+use std::process::ExitCode;
+use std::time::Duration;
+
+use anyhow::{Context as _, Result, anyhow, bail};
+use clap::{CommandFactory, Parser};
+use serde_json::json;
+
+use crate::core::agent_deck::{self, ImportOptions};
+use crate::core::config::{Config, TEMPLATE};
+use crate::core::model::{Session, Status};
+use crate::core::paths::Paths;
+use crate::core::util::{now_ms, short_id, write_atomic};
+use crate::core::{Context, ListFilter, NewSession, gc};
+
+use args::{AddArgs, Cli, Cmd, ConfigCmd, GroupCmd, ImportCmd, InboxCmd, SessionCmd};
+
+/// Process entry point used by `src/main.rs`.
+pub fn main() -> ExitCode {
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let is_hook = raw.get(1).is_some_and(|a| a == "hook");
+    let cli = match Cli::try_parse_from(&raw) {
+        Ok(c) => c,
+        Err(e) => {
+            if is_hook {
+                // Hooks must never fail Claude, even when invoked oddly.
+                return ExitCode::SUCCESS;
+            }
+            e.exit();
+        }
+    };
+    if let Some(Cmd::Hook {
+        event,
+        session,
+        hook_gen,
+        data_dir,
+    }) = &cli.command
+    {
+        init_logging_minimal();
+        crate::core::hook::run(&crate::core::hook::HookArgs {
+            event: event.clone(),
+            session: session.clone(),
+            hook_gen: *hook_gen,
+            data_dir: data_dir.clone(),
+        });
+        log::logger().flush();
+        return ExitCode::SUCCESS;
+    }
+    match run(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            log::error!("{e:#}");
+            log::logger().flush();
+            eprintln!("agent-swarm: {e:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Logging for hooks: no config parsing (speed); env level or info.
+fn init_logging_minimal() {
+    if let Ok(paths) = Paths::from_env() {
+        let level = std::env::var(crate::core::log::ENV_LOG)
+            .ok()
+            .and_then(|l| crate::core::log::parse_level(&l))
+            .unwrap_or(log::LevelFilter::Info);
+        crate::core::log::init(paths.log_file(), level, 10, 1);
+    }
+}
+
+fn init_logging(paths: &Paths, config: &Config) {
+    crate::core::log::init(
+        paths.log_file(),
+        config.effective_log_level(),
+        config.log.max_size_mb,
+        config.log.max_files,
+    );
+}
+
+fn load_ctx() -> Result<Context> {
+    let paths = Paths::from_env()?;
+    let config = Config::load(&paths.config_file())?;
+    init_logging(&paths, &config);
+    Ok(Context::from_parts(paths, config)?)
+}
+
+fn print_json(v: &impl serde::Serialize) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    serde_json::to_writer_pretty(&mut out, v)?;
+    writeln!(out)?;
+    Ok(())
+}
+
+fn run(cli: Cli) -> Result<ExitCode> {
+    let json = cli.json;
+    let Some(cmd) = cli.command else {
+        let ctx = load_ctx()?;
+        startup_gc(&ctx);
+        return crate::tui::run(ctx).map(|_| ExitCode::SUCCESS);
+    };
+    match cmd {
+        Cmd::Version => {
+            if json {
+                print_json(
+                    &json!({ "name": "agent-swarm", "version": env!("CARGO_PKG_VERSION") }),
+                )?;
+            } else {
+                println!("agent-swarm {}", env!("CARGO_PKG_VERSION"));
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Completion { shell } => {
+            let mut c = Cli::command();
+            clap_complete::generate(shell, &mut c, "agent-swarm", &mut std::io::stdout());
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Config(c) => cmd_config(c, json),
+        Cmd::Doctor { reset_perf } => doctor::run(json, reset_perf),
+        Cmd::Import(ic) => cmd_import(ic, json),
+        Cmd::Hook { .. } => Ok(ExitCode::SUCCESS),
+        other => {
+            let ctx = load_ctx()?;
+            let r = dispatch(&ctx, other, json);
+            ctx.flush_perf();
+            r
+        }
+    }
+}
+
+fn startup_gc(ctx: &Context) {
+    if let Err(e) = gc::cheap(ctx) {
+        log::warn!("startup gc failed: {e}");
+    }
+}
+
+fn new_session_req(a: &AddArgs) -> NewSession {
+    NewSession {
+        path: a.path.clone(),
+        title: a.title.clone(),
+        group: a.group.clone(),
+        tool: a.tool.clone(),
+        account: a.account.clone(),
+        parent: a.parent.clone(),
+        no_parent: a.no_parent,
+    }
+}
+
+fn read_message(message: Option<String>, file: Option<&Path>) -> Result<Option<String>> {
+    match (message, file) {
+        (Some(m), _) => Ok(Some(m)),
+        (None, Some(f)) if f == Path::new("-") => {
+            let mut s = String::new();
+            std::io::stdin()
+                .read_to_string(&mut s)
+                .context("reading message from stdin")?;
+            Ok(Some(s))
+        }
+        (None, Some(f)) => Ok(Some(
+            std::fs::read_to_string(f).with_context(|| format!("reading {}", f.display()))?,
+        )),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Target or the current session.
+fn target_or_current(ctx: &Context, target: Option<&str>) -> Result<Session> {
+    match target {
+        Some(t) => Ok(ctx.resolve(t)?),
+        None => ctx.current_session()?.ok_or_else(|| {
+            anyhow!("not inside an agent-swarm session; pass a session id or title")
+        }),
+    }
+}
+
+fn print_session(s: &Session, json: bool, verb: &str) -> Result<()> {
+    if json {
+        print_json(s)
+    } else {
+        println!("{verb} {} ({})", s.title, short_id(&s.id));
+        Ok(())
+    }
+}
+
+fn dispatch(ctx: &Context, cmd: Cmd, json: bool) -> Result<ExitCode> {
+    match cmd {
+        Cmd::Add(a) => {
+            let s = ctx.add_session(new_session_req(&a))?;
+            print_session(&s, json, "added")?;
+        }
+        Cmd::Launch(l) => {
+            let msg = read_message(l.message.clone(), l.message_file.as_deref())?;
+            let out = ctx.launch_session(
+                new_session_req(&l.add),
+                msg.as_deref(),
+                Duration::from_secs(l.wait_secs),
+            )?;
+            if json {
+                print_json(&json!({
+                    "session": out.session,
+                    "message_sent": out.message_sent,
+                    "note": out.note,
+                }))?;
+            } else {
+                println!(
+                    "launched {} ({})",
+                    out.session.title,
+                    short_id(&out.session.id)
+                );
+                if out.message_sent {
+                    println!("message sent");
+                }
+            }
+            if let Some(n) = &out.note {
+                eprintln!("agent-swarm: {n}");
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        Cmd::List(l) => {
+            startup_gc(ctx);
+            let sessions: Vec<Session> = if l.no_refresh {
+                ctx.list_sessions(&ListFilter {
+                    include_archived: l.all || l.archived,
+                    group: l.group.clone(),
+                    status: None,
+                })?
+            } else {
+                let report = ctx.status_pass()?;
+                if let Some(e) = &report.tmux_error {
+                    eprintln!("agent-swarm: warning: tmux unavailable, statuses may be stale: {e}");
+                }
+                report
+                    .sessions
+                    .into_iter()
+                    .filter(|s| l.all || l.archived || s.archived_at.is_none())
+                    .filter(|s| l.group.as_ref().is_none_or(|g| s.group.as_ref() == Some(g)))
+                    .collect()
+            };
+            let sessions: Vec<Session> = sessions
+                .into_iter()
+                .filter(|s| !l.archived || s.archived_at.is_some())
+                .collect();
+            if json {
+                print_json(&sessions)?;
+            } else if sessions.is_empty() {
+                if l.archived {
+                    println!("no archived sessions");
+                } else {
+                    println!("no sessions (add one with `agent-swarm add <path>`)");
+                }
+            } else {
+                print!("{}", output::sessions_table(&sessions, now_ms()));
+            }
+        }
+        Cmd::Status(a) => {
+            startup_gc(ctx);
+            let sessions = if a.no_refresh {
+                ctx.list_sessions(&ListFilter::default())?
+            } else {
+                let r = ctx.status_pass()?;
+                if let Some(e) = &r.tmux_error {
+                    eprintln!("agent-swarm: warning: tmux unavailable, statuses may be stale: {e}");
+                }
+                r.sessions
+                    .into_iter()
+                    .filter(|s| s.archived_at.is_none())
+                    .collect()
+            };
+            let count = |st: Status| sessions.iter().filter(|s| s.status == st).count();
+            if json {
+                let mut m = serde_json::Map::new();
+                m.insert("total".into(), json!(sessions.len()));
+                for st in Status::ALL {
+                    m.insert(st.as_str().into(), json!(count(st)));
+                }
+                print_json(&m)?;
+            } else {
+                let parts: Vec<String> = Status::ALL
+                    .iter()
+                    .map(|st| format!("{} {}", count(*st), st.as_str()))
+                    .collect();
+                println!("{} sessions: {}", sessions.len(), parts.join(", "));
+            }
+        }
+        Cmd::Rm { target, force } => {
+            let s = ctx.resolve(&target)?;
+            ctx.remove_session(&s.id, force)?;
+            if json {
+                print_json(&json!({ "removed": s.id }))?;
+            } else {
+                println!("removed {} ({})", s.title, short_id(&s.id));
+            }
+        }
+        Cmd::Rename { target, title } => {
+            let s = ctx.resolve(&target)?;
+            let s = ctx.rename_session(&s.id, &title)?;
+            print_session(&s, json, "renamed to")?;
+        }
+        Cmd::Session(sc) => return cmd_session(ctx, sc, json),
+        Cmd::Group(g) => cmd_group(ctx, g, json)?,
+        Cmd::Inbox(i) => cmd_inbox(ctx, i, json)?,
+        Cmd::Gc { dry_run } => {
+            let r = gc::run(
+                ctx,
+                gc::GcOptions {
+                    dry_run,
+                    tmux: true,
+                },
+            )?;
+            if json {
+                print_json(&r)?;
+            } else {
+                let verb = if dry_run { "would remove" } else { "removed" };
+                println!(
+                    "{verb}: {} runtime dirs, {} orphan tmux sessions, {} paste buffers, {} old events",
+                    r.runtime_dirs.len(),
+                    r.tmux_sessions.len(),
+                    r.tmux_buffers.len(),
+                    r.events_pruned
+                );
+                for d in &r.runtime_dirs {
+                    println!("  dir     {d}");
+                }
+                for t in &r.tmux_sessions {
+                    println!("  tmux    {t}");
+                }
+                for e in &r.errors {
+                    eprintln!("  error   {e}");
+                }
+            }
+        }
+        Cmd::Version
+        | Cmd::Completion { .. }
+        | Cmd::Config(_)
+        | Cmd::Doctor { .. }
+        | Cmd::Import(_)
+        | Cmd::Hook { .. } => {
+            bail!("internal error: command dispatched twice")
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_session(ctx: &Context, sc: SessionCmd, json: bool) -> Result<ExitCode> {
+    match sc {
+        SessionCmd::Start { target } => {
+            let s = ctx.resolve(&target)?;
+            let s = ctx.start_session(&s.id)?;
+            print_session(&s, json, "started")?;
+        }
+        SessionCmd::Stop { target } => {
+            let s = ctx.resolve(&target)?;
+            let s = ctx.stop_session(&s.id)?;
+            print_session(&s, json, "stopped")?;
+        }
+        SessionCmd::Restart { target } => {
+            let s = ctx.resolve(&target)?;
+            let s = ctx.restart_session(&s.id)?;
+            print_session(&s, json, "restarted")?;
+        }
+        SessionCmd::Attach { target, no_start } => {
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                bail!("attach needs an interactive terminal");
+            }
+            let s = ctx.resolve(&target)?;
+            if !ctx.is_running(&s)? {
+                if no_start {
+                    bail!("session '{}' is not running", s.title);
+                }
+                ctx.start_session(&s.id)?;
+            }
+            ctx.attach(&s.id)?;
+        }
+        SessionCmd::Send {
+            target,
+            message,
+            message_file,
+            no_enter,
+            raw,
+        } => {
+            let s = ctx.resolve(&target)?;
+            let Some(msg) = read_message(message, message_file.as_deref())? else {
+                bail!("nothing to send: give a message or --message-file");
+            };
+            let from = if raw {
+                ctx.send_text(&s.id, &msg, !no_enter)?;
+                None
+            } else {
+                ctx.send_message(&s.id, &msg, !no_enter)?
+            };
+            if json {
+                print_json(&json!({ "sent": true, "session": s.id, "from": from }))?;
+            }
+        }
+        SessionCmd::Output {
+            target,
+            lines,
+            escapes,
+        } => {
+            let s = ctx.resolve(&target)?;
+            let text = ctx.capture_output(&s.id, lines, escapes)?;
+            if json {
+                print_json(&json!({
+                    "id": s.id,
+                    "title": s.title,
+                    "lines": text.lines().collect::<Vec<_>>(),
+                }))?;
+            } else {
+                println!("{text}");
+            }
+        }
+        SessionCmd::Show { target } => {
+            let s = ctx.resolve(&target)?;
+            let imported = ctx.db.imported_from(&s.id)?;
+            if json {
+                let mut v = serde_json::to_value(&s)?;
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("imported_from".into(), json!(imported));
+                }
+                print_json(&v)?;
+            } else {
+                print!("{}", output::session_details(&s, now_ms()));
+                if let Some(a) = s.archived_at {
+                    println!(
+                        "{:<14} {} ago",
+                        "archived",
+                        crate::core::util::format_age(a, now_ms())
+                    );
+                }
+                if let Some(src) = imported {
+                    println!("{:<14} {src}", "imported from");
+                }
+            }
+        }
+        SessionCmd::Current => match ctx.current_session()? {
+            Some(s) => {
+                if json {
+                    print_json(&s)?;
+                } else {
+                    println!("{} {}", s.id, s.title);
+                }
+            }
+            None => {
+                if json {
+                    print_json(&serde_json::Value::Null)?;
+                } else {
+                    eprintln!("agent-swarm: not inside an agent-swarm session");
+                }
+                return Ok(ExitCode::FAILURE);
+            }
+        },
+        SessionCmd::Children { target } => {
+            let p = target_or_current(ctx, target.as_deref())?;
+            let kids = ctx.children(&p.id)?;
+            if json {
+                print_json(&kids)?;
+            } else if kids.is_empty() {
+                println!("{} has no children", p.title);
+            } else {
+                print!("{}", output::sessions_table(&kids, now_ms()));
+            }
+        }
+        SessionCmd::Archive { target, stop } => {
+            let s = ctx.resolve(&target)?;
+            let s = ctx.archive_session(&s.id, stop)?;
+            print_session(&s, json, "archived")?;
+        }
+        SessionCmd::Unarchive { target } => {
+            let s = ctx.resolve(&target)?;
+            let s = ctx.unarchive_session(&s.id)?;
+            print_session(&s, json, "unarchived")?;
+        }
+        SessionCmd::Ack { target } => {
+            let s = ctx.resolve(&target)?;
+            let changed = ctx.acknowledge(&s.id)?;
+            if json {
+                print_json(&json!({ "acknowledged": changed }))?;
+            } else if changed {
+                println!("acknowledged {}", s.title);
+            } else {
+                println!("{} had nothing to acknowledge", s.title);
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_group(ctx: &Context, g: GroupCmd, json: bool) -> Result<()> {
+    match g {
+        GroupCmd::List => {
+            let groups = ctx.list_groups()?;
+            if json {
+                print_json(&groups)?;
+            } else if groups.is_empty() {
+                println!("no groups");
+            } else {
+                let rows: Vec<Vec<(String, String)>> = groups
+                    .iter()
+                    .map(|g| {
+                        vec![
+                            (g.name.clone(), g.name.clone()),
+                            (g.session_count.to_string(), g.session_count.to_string()),
+                        ]
+                    })
+                    .collect();
+                print!("{}", output::table(&["GROUP", "SESSIONS"], &rows));
+            }
+        }
+        GroupCmd::Add { name } => {
+            ctx.add_group(&name)?;
+            if json {
+                print_json(&json!({ "group": name }))?;
+            } else {
+                println!("group {name} ready");
+            }
+        }
+        GroupCmd::Rm { name } => {
+            ctx.remove_group(&name)?;
+            if json {
+                print_json(&json!({ "removed": name }))?;
+            } else {
+                println!("removed group {name}");
+            }
+        }
+        GroupCmd::Move { target, group } => {
+            let s = ctx.resolve(&target)?;
+            let group = group.filter(|g| !g.is_empty());
+            let s = ctx.move_session(&s.id, group.as_deref())?;
+            if json {
+                print_json(&s)?;
+            } else {
+                match &s.group {
+                    Some(g) => println!("moved {} to {g}", s.title),
+                    None => println!("{} is now ungrouped", s.title),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_inbox(ctx: &Context, i: InboxCmd, json: bool) -> Result<()> {
+    let (target, drain) = match i {
+        InboxCmd::Drain { target } => (target, true),
+        InboxCmd::Peek { target } => (target, false),
+    };
+    let s = target_or_current(ctx, target.as_deref())?;
+    let items = if drain {
+        ctx.drain_inbox(&s.id)?
+    } else {
+        ctx.peek_inbox(&s.id)?
+    };
+    if json {
+        print_json(&items)?;
+    } else {
+        for it in &items {
+            println!("[{}] {}", it.kind, it.body);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_import(ic: ImportCmd, json: bool) -> Result<ExitCode> {
+    let ImportCmd::AgentDeck(a) = ic;
+    let paths = Paths::from_env()?;
+    let config = Config::load(&paths.config_file())?;
+    init_logging(&paths, &config);
+    let env = |k: &str| std::env::var(k).ok();
+    let from = match a.from {
+        Some(f) => f,
+        None => agent_deck::default_data_dir(env)
+            .ok_or_else(|| anyhow!("cannot locate agent-deck's data directory; pass --from"))?,
+    };
+    let db_path = agent_deck::resolve_db_path(&from, &a.profile);
+    let deck_config = a
+        .deck_config
+        .or_else(|| agent_deck::default_config_file(env));
+    if a.accounts_only {
+        let Some(file) = deck_config.filter(|p| p.is_file()) else {
+            bail!("agent-deck's config.toml not found; pass --deck-config <file>");
+        };
+        let text = std::fs::read_to_string(&file)
+            .with_context(|| format!("reading {}", file.display()))?;
+        let profiles =
+            agent_deck::parse_profiles(&text).map_err(|m| anyhow!("{}: {m}", file.display()))?;
+        let toml = agent_deck::accounts_toml(&profiles, &config);
+        if json {
+            print_json(&json!({ "accounts_toml": toml }))?;
+        } else {
+            match toml {
+                Some(t) => print!("# Add to {}:\n{t}", paths.config_file().display()),
+                None => println!("# every agent-deck account profile is already configured"),
+            }
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if !db_path.is_file() {
+        bail!(
+            "agent-deck database not found at {} (use --from <agent-deck data dir or state.db> / --profile)",
+            db_path.display()
+        );
+    }
+    // A dry run only reads agent-swarm's store (and creates nothing).
+    let ctx = if a.dry_run {
+        Context::open_read_only(paths, config)?
+    } else {
+        Context::from_parts(paths, config)?
+    };
+    let report = agent_deck::import(
+        &ctx,
+        &ImportOptions {
+            db_path,
+            config_path: deck_config,
+            dry_run: a.dry_run,
+            include_archived: a.include_archived,
+            busy_timeout: Duration::from_millis(a.busy_timeout_ms),
+        },
+    )?;
+    if !a.dry_run {
+        ctx.flush_perf();
+    }
+    if json {
+        print_json(&report)?;
+    } else {
+        print!(
+            "{}",
+            output::import_report(&report, &ctx.paths.config_file())
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_config(c: ConfigCmd, json: bool) -> Result<ExitCode> {
+    let paths = Paths::from_env()?;
+    let file = paths.config_file();
+    match c {
+        ConfigCmd::Path => {
+            if json {
+                print_json(&json!({ "path": file, "exists": file.exists() }))?;
+            } else {
+                println!("{}", file.display());
+            }
+        }
+        ConfigCmd::Show => {
+            let cfg = Config::load(&file)?;
+            if json {
+                print_json(&cfg)?;
+            } else {
+                print!(
+                    "{}",
+                    toml::to_string_pretty(&cfg).context("serializing config")?
+                );
+            }
+        }
+        ConfigCmd::Init { force } => {
+            if file.exists() && !force {
+                bail!(
+                    "{} already exists (use --force to overwrite)",
+                    file.display()
+                );
+            }
+            write_atomic(&file, TEMPLATE.as_bytes())
+                .with_context(|| format!("writing {}", file.display()))?;
+            if json {
+                print_json(&json!({ "path": file }))?;
+            } else {
+                println!("wrote {}", file.display());
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
