@@ -17,8 +17,23 @@ use crate::core::perf;
 /// Field separator for `-F` formats (ASCII unit separator).
 pub const SEP: char = '\u{1f}';
 
-/// Format for the one-call status snapshot.
-pub const PANE_FORMAT: &str = "#{session_name}\u{1f}#{window_index}\u{1f}#{pane_index}\u{1f}#{pane_id}\u{1f}#{pane_pid}\u{1f}#{pane_dead}\u{1f}#{pane_dead_status}\u{1f}#{pane_current_command}\u{1f}#{window_activity}\u{1f}#{session_attached}\u{1f}#{pane_width}\u{1f}#{pane_height}\u{1f}#{pane_current_path}";
+/// Format for the one-call status snapshot. The fields after
+/// `pane_current_path` (dead signal, dead time, server start time, server
+/// pid) are counted from the end, so a path containing the separator still
+/// parses.
+pub const PANE_FORMAT: &str = "#{session_name}\u{1f}#{window_index}\u{1f}#{pane_index}\u{1f}#{pane_id}\u{1f}#{pane_pid}\u{1f}#{pane_dead}\u{1f}#{pane_dead_status}\u{1f}#{pane_current_command}\u{1f}#{window_activity}\u{1f}#{session_attached}\u{1f}#{pane_width}\u{1f}#{pane_height}\u{1f}#{pane_current_path}\u{1f}#{pane_dead_signal}\u{1f}#{pane_dead_time}\u{1f}#{start_time}\u{1f}#{pid}";
+
+/// Fields of [`PANE_FORMAT`] before `pane_current_path`.
+const LEADING_FIELDS: usize = 12;
+/// Fields of [`PANE_FORMAT`] after `pane_current_path`.
+const TRAILING_FIELDS: usize = 4;
+
+/// First words of the text tmux draws into a dead pane (our
+/// `remain-on-exit-format`); stripped from captured death tails.
+pub const DEAD_BANNER: &str = "[agent-swarm] pane exited";
+
+/// Format printed by `new-session -P`.
+const NEW_SESSION_FORMAT: &str = "#{pane_pid}\u{1f}#{pane_id}\u{1f}#{start_time}\u{1f}#{pid}";
 
 #[derive(Debug, thiserror::Error)]
 pub enum TmuxError {
@@ -68,6 +83,10 @@ pub struct PaneInfo {
     pub pid: Option<u32>,
     pub dead: bool,
     pub dead_status: Option<i32>,
+    /// Signal that killed the pane's program (dead panes).
+    pub dead_signal: Option<i32>,
+    /// When the pane's program exited, unix seconds (dead panes).
+    pub dead_time: Option<i64>,
     pub current_command: String,
     pub current_path: String,
     /// Unix seconds of the last window activity.
@@ -88,6 +107,10 @@ pub struct TmuxSnapshot {
     /// Primary pane per session name: the first live pane by
     /// (window, pane) index, or the first pane if all are dead.
     pub sessions: HashMap<String, PaneInfo>,
+    /// The server's `start_time` (unix seconds), when it has sessions.
+    pub server_start: Option<i64>,
+    /// The server's pid, when it has sessions.
+    pub server_pid: Option<u32>,
 }
 
 impl TmuxSnapshot {
@@ -98,10 +121,26 @@ impl TmuxSnapshot {
     /// Parse `list-panes -a -F PANE_FORMAT` output.
     pub fn parse(text: &str, taken_at_ms: i64) -> TmuxSnapshot {
         let mut sessions: HashMap<String, PaneInfo> = HashMap::new();
+        let mut server_start = None;
+        let mut server_pid = None;
         for line in text.lines() {
             let f: Vec<&str> = line.split(SEP).collect();
-            if f.len() < 13 {
+            if f.len() < LEADING_FIELDS + 1 {
                 continue;
+            }
+            // Lines without the trailing fields (older format) still parse.
+            let (path_end, tail): (usize, &[&str]) = if f.len() > LEADING_FIELDS + TRAILING_FIELDS {
+                let end = f.len() - TRAILING_FIELDS;
+                (end, &f[end..])
+            } else {
+                (f.len(), &[])
+            };
+            let field = |i: usize| tail.get(i).copied().unwrap_or("");
+            if let Ok(s) = field(2).parse::<i64>() {
+                server_start = Some(s);
+            }
+            if let Ok(p) = field(3).parse::<u32>() {
+                server_pid = Some(p);
             }
             let pane = PaneInfo {
                 session_name: f[0].to_string(),
@@ -111,12 +150,14 @@ impl TmuxSnapshot {
                 pid: f[4].parse().ok(),
                 dead: f[5] == "1",
                 dead_status: f[6].parse().ok(),
+                dead_signal: field(0).parse().ok(),
+                dead_time: field(1).parse().ok(),
                 current_command: f[7].to_string(),
                 activity: f[8].parse().unwrap_or(0),
                 attached: f[9].parse().unwrap_or(0),
                 width: f[10].parse().unwrap_or(0),
                 height: f[11].parse().unwrap_or(0),
-                current_path: f[12..].join("\u{1f}"),
+                current_path: f[LEADING_FIELDS..path_end].join("\u{1f}"),
                 pane_count: 1,
             };
             match sessions.get_mut(&pane.session_name) {
@@ -147,6 +188,32 @@ impl TmuxSnapshot {
             server_running: true,
             taken_at_ms,
             sessions,
+            server_start,
+            server_pid,
+        }
+    }
+}
+
+/// What `new-session -P` reports about the session it created.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewSessionInfo {
+    pub pane_pid: Option<u32>,
+    pub pane_id: String,
+    /// The server's `start_time`, unix seconds.
+    pub server_start: Option<i64>,
+    pub server_pid: Option<u32>,
+}
+
+impl NewSessionInfo {
+    fn parse(text: &str) -> NewSessionInfo {
+        let line = text.lines().find(|l| l.contains(SEP)).unwrap_or("");
+        let f: Vec<&str> = line.split(SEP).collect();
+        let get = |i: usize| f.get(i).copied().unwrap_or("").trim();
+        NewSessionInfo {
+            pane_pid: get(0).parse().ok(),
+            pane_id: get(1).to_string(),
+            server_start: get(2).parse().ok(),
+            server_pid: get(3).parse().ok(),
         }
     }
 }
@@ -163,6 +230,12 @@ pub struct NewSessionSpec<'a> {
     pub height: u16,
     /// Config file loaded only if this call starts the server.
     pub server_conf: Option<&'a Path>,
+    /// Command prefix tmux runs under (`systemd-run ... --`); empty: direct.
+    pub wrap: &'a [String],
+    /// tmux commands run before `new-session` in the same invocation (the
+    /// server-wide options of [`ServerOptions::runtime_commands`], so a
+    /// server started by an older binary gets them too).
+    pub before: &'a [Vec<String>],
 }
 
 /// Options applied to the dedicated server when it starts.
@@ -194,15 +267,54 @@ impl ServerOptions {
         ));
         s.push_str("set-option -s escape-time 10\n");
         s.push_str("set-option -s extended-keys on\n");
-        // Keep panes whose program failed so the status engine can report
-        // the exit code and `session output` can show what happened.
-        s.push_str("set-option -gw remain-on-exit failed\n");
+        // Keep every pane whose program exited, clean or not, so the status
+        // pass can record the exit status/signal and the last lines before
+        // it reaps the pane (see `runtime_commands`).
+        for cmd in self.runtime_commands() {
+            let words: Vec<String> = cmd.iter().map(|w| tmux_quote(w)).collect();
+            s.push_str(&words.join(" "));
+            s.push('\n');
+        }
         s.push_str("set-option -g exit-empty on\n");
         s.push_str(&format!(
             "bind-key -n {} detach-client\n",
             tmux_quote(&self.detach_key)
         ));
         s
+    }
+
+    /// Server-wide settings death records depend on. They are in the
+    /// generated tmux.conf and are also sent with every `new-session`, so a
+    /// server started by an older agent-swarm (or one whose config was
+    /// changed) gets them too:
+    ///
+    /// * `remain-on-exit on`: a pane whose program exits stays (dead) until
+    ///   the status pass has recorded why and reaped it;
+    /// * `remain-on-exit-format`: the line shown in a dead pane;
+    /// * a `pane-died` hook (at index 99, so the user's own `pane-died`
+    ///   hooks keep working) that detaches clients from a session whose
+    ///   program exited cleanly, as if the session had closed. A failed
+    ///   pane stays on screen so the user sees what happened.
+    pub fn runtime_commands(&self) -> Vec<Vec<String>> {
+        let w = |v: &[&str]| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        vec![
+            w(&["set-option", "-gw", "remain-on-exit", "on"]),
+            vec![
+                "set-option".into(),
+                "-gw".into(),
+                "remain-on-exit-format".into(),
+                format!(
+                    "{DEAD_BANNER} (#{{?pane_dead_signal,signal #{{pane_dead_signal}},status #{{pane_dead_status}}}}) - press {} to leave",
+                    self.detach_key
+                ),
+            ],
+            w(&[
+                "set-hook",
+                "-g",
+                "pane-died[99]",
+                "if-shell -F '#{==:#{pane_dead_status},0}' { run-shell -C 'detach-client -s =#{session_name}' }",
+            ]),
+        ]
     }
 }
 
@@ -213,6 +325,10 @@ fn tmux_quote(s: &str) -> String {
             .all(|c| c.is_ascii_alphanumeric() || "-_./~+@%:".contains(c))
     {
         return s.to_string();
+    }
+    if s.contains('\'') && !s.contains(['"', '$', '\\', '~']) {
+        // Double quotes keep embedded single quotes readable for tmux.
+        return format!("\"{s}\"");
     }
     format!("'{}'", s.replace('\'', "'\\''"))
 }
@@ -252,6 +368,11 @@ impl Tmux {
             .join(&self.socket)
     }
 
+    /// The tmux binary this client runs.
+    pub fn binary(&self) -> &str {
+        &self.binary
+    }
+
     /// Run tmux with `args` (after `-L <socket>`), with the timeout applied.
     pub fn run(
         &self,
@@ -259,8 +380,28 @@ impl Tmux {
         args: &[&str],
         stdin: Option<&[u8]>,
     ) -> Result<Output, TmuxError> {
+        self.run_wrapped(op, &[], args, stdin)
+    }
+
+    /// [`Tmux::run`] under a command prefix (`wrap[0] wrap[1..] tmux -L ...`),
+    /// e.g. `systemd-run --user --scope ... --`. The timeout covers the
+    /// wrapper too.
+    pub fn run_wrapped(
+        &self,
+        op: &'static str,
+        wrap: &[String],
+        args: &[&str],
+        stdin: Option<&[u8]>,
+    ) -> Result<Output, TmuxError> {
         let start = Instant::now();
-        let mut cmd = Command::new(&self.binary);
+        let mut cmd = match wrap.split_first() {
+            Some((prog, rest)) => {
+                let mut c = Command::new(prog);
+                c.args(rest).arg(&self.binary);
+                c
+            }
+            None => Command::new(&self.binary),
+        };
         cmd.arg("-L").arg(&self.socket).args(args);
         cmd.stdin(if stdin.is_some() {
             Stdio::piped()
@@ -271,7 +412,7 @@ impl Tmux {
         .stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                TmuxError::NotFound(self.binary.clone())
+                TmuxError::NotFound(wrap.first().unwrap_or(&self.binary).clone())
             } else {
                 TmuxError::Spawn(e)
             }
@@ -417,7 +558,7 @@ impl Tmux {
             TmuxSnapshot {
                 server_running: false,
                 taken_at_ms: now,
-                sessions: HashMap::new(),
+                ..TmuxSnapshot::default()
             }
         } else {
             return Err(self.classify("list-panes", &out, None));
@@ -475,17 +616,25 @@ impl Tmux {
         }
     }
 
-    /// Create a detached session running `argv` in `cwd`.
-    pub fn new_session(&self, spec: &NewSessionSpec<'_>) -> Result<(), TmuxError> {
+    /// Create a detached session running `argv` in `cwd`; reports the new
+    /// pane and the server (one tmux call, `new-session -P`).
+    pub fn new_session(&self, spec: &NewSessionSpec<'_>) -> Result<NewSessionInfo, TmuxError> {
         let t = Instant::now();
         let mut args: Vec<String> = Vec::new();
         if let Some(conf) = spec.server_conf {
             args.push("-f".into());
             args.push(conf.to_string_lossy().into_owned());
         }
+        for cmd in spec.before {
+            args.extend(cmd.iter().cloned());
+            args.push(";".into());
+        }
         args.extend([
             "new-session".into(),
             "-d".into(),
+            "-P".into(),
+            "-F".into(),
+            NEW_SESSION_FORMAT.into(),
             "-s".into(),
             spec.name.to_string(),
             "-x".into(),
@@ -514,8 +663,118 @@ impl Tmux {
             }
         }
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        self.run_ok("new-session", &refs, None, Some(spec.name))?;
+        let out = self.run_wrapped("new-session", spec.wrap, &refs, None)?;
+        if !out.success() {
+            return Err(self.classify("new-session", &out, Some(spec.name)));
+        }
         perf::record("tmux.new_session", t.elapsed());
+        Ok(NewSessionInfo::parse(&out.stdout))
+    }
+
+    /// The running server's pid and start time (`None` when no server).
+    pub fn server_info(&self) -> Result<Option<(u32, i64)>, TmuxError> {
+        let out = self.run(
+            "display-message",
+            &["display-message", "-p", "#{pid}\u{1f}#{start_time}"],
+            None,
+        )?;
+        if out.success() {
+            let mut f = out.stdout.trim().split(SEP);
+            let pid = f.next().and_then(|p| p.parse().ok());
+            let start = f.next().and_then(|p| p.parse().ok());
+            return Ok(pid.zip(start));
+        }
+        if is_no_server(&out.stderr) {
+            return Ok(None);
+        }
+        Err(self.classify("display-message", &out, None))
+    }
+
+    /// Capture the last `lines` lines of several panes (by pane id, `%N`)
+    /// in one tmux call. Panes that are gone are missing from the result.
+    /// Used to keep the last output of dead panes before they are reaped.
+    pub fn capture_panes(
+        &self,
+        pane_ids: &[&str],
+        lines: usize,
+    ) -> Result<HashMap<String, String>, TmuxError> {
+        let mut out = HashMap::new();
+        if pane_ids.is_empty() {
+            return Ok(out);
+        }
+        let t = Instant::now();
+        let start = format!("-{}", lines.max(1));
+        let marks: Vec<String> = pane_ids
+            .iter()
+            .map(|p| format!("{SEP}agent-swarm-capture {p}{SEP}"))
+            .collect();
+        let mut args: Vec<&str> = Vec::new();
+        for (p, m) in pane_ids.iter().zip(&marks) {
+            if !args.is_empty() {
+                args.push(";");
+            }
+            args.extend(["display-message", "-p", m.as_str(), ";"]);
+            args.extend(["capture-pane", "-p", "-J", "-t", p, "-S", start.as_str()]);
+        }
+        let res = self.run("capture-pane", &args, None)?;
+        if res.success() {
+            let mut current: Option<&str> = None;
+            let mut buf = String::new();
+            for line in res.stdout.lines() {
+                if let Some(id) = line
+                    .strip_prefix(SEP)
+                    .and_then(|l| l.strip_suffix(SEP))
+                    .and_then(|l| l.strip_prefix("agent-swarm-capture "))
+                {
+                    if let Some(c) = current.take() {
+                        out.insert(c.to_string(), std::mem::take(&mut buf));
+                    }
+                    current = pane_ids.iter().copied().find(|p| *p == id);
+                    continue;
+                }
+                buf.push_str(line);
+                buf.push('\n');
+            }
+            if let Some(c) = current {
+                out.insert(c.to_string(), buf);
+            }
+        } else {
+            // One missing pane aborts the whole sequence: fall back to one
+            // call per pane.
+            for p in pane_ids {
+                let r = self.run(
+                    "capture-pane",
+                    &["capture-pane", "-p", "-J", "-t", p, "-S", start.as_str()],
+                    None,
+                )?;
+                if r.success() {
+                    out.insert((*p).to_string(), r.stdout);
+                }
+            }
+        }
+        perf::record("tmux.capture_dead", t.elapsed());
+        Ok(out)
+    }
+
+    /// Kill panes by id (one call; panes that are already gone are fine).
+    /// Killing the only pane of a session closes the session.
+    pub fn kill_panes(&self, pane_ids: &[&str]) -> Result<(), TmuxError> {
+        if pane_ids.is_empty() {
+            return Ok(());
+        }
+        let mut args: Vec<&str> = Vec::new();
+        for p in pane_ids {
+            if !args.is_empty() {
+                args.push(";");
+            }
+            args.extend(["kill-pane", "-t", p]);
+        }
+        let out = self.run("kill-pane", &args, None)?;
+        if !out.success() && pane_ids.len() > 1 {
+            for p in pane_ids {
+                let _ = self.run("kill-pane", &["kill-pane", "-t", p], None)?;
+            }
+        }
         Ok(())
     }
 
@@ -843,6 +1102,82 @@ mod tests {
     }
 
     #[test]
+    fn parse_snapshot_with_dead_pane_facts_and_server_info() {
+        let text = [
+            line(&[
+                "as-d",
+                "0",
+                "0",
+                "%7",
+                "",
+                "1",
+                "",
+                "claude",
+                "1700000000",
+                "0",
+                "200",
+                "50",
+                "/a\u{1f}b",
+                "9",
+                "1700000042",
+                "1690000000",
+                "4242",
+            ]),
+            line(&[
+                "as-e",
+                "0",
+                "0",
+                "%8",
+                "",
+                "1",
+                "0",
+                "sh",
+                "1700000000",
+                "0",
+                "200",
+                "50",
+                "/e",
+                "",
+                "1700000043",
+                "1690000000",
+                "4242",
+            ]),
+        ]
+        .join("\n");
+        let s = TmuxSnapshot::parse(&text, 1);
+        assert_eq!(s.server_start, Some(1690000000));
+        assert_eq!(s.server_pid, Some(4242));
+        let d = s.get("as-d").unwrap();
+        assert!(d.dead);
+        assert_eq!(d.pid, None);
+        assert_eq!(d.dead_status, None);
+        assert_eq!(d.dead_signal, Some(9));
+        assert_eq!(d.dead_time, Some(1700000042));
+        assert_eq!(d.current_path, "/a\u{1f}b");
+        let e = s.get("as-e").unwrap();
+        assert_eq!(e.dead_status, Some(0));
+        assert_eq!(e.dead_signal, None);
+        assert_eq!(e.current_path, "/e");
+    }
+
+    #[test]
+    fn new_session_info_parses() {
+        let i = NewSessionInfo::parse("123\u{1f}%4\u{1f}1690000000\u{1f}99\n");
+        assert_eq!(i.pane_pid, Some(123));
+        assert_eq!(i.pane_id, "%4");
+        assert_eq!(i.server_start, Some(1690000000));
+        assert_eq!(i.server_pid, Some(99));
+        assert_eq!(NewSessionInfo::parse(""), NewSessionInfo::default());
+    }
+
+    #[test]
+    fn conf_quoting_keeps_single_quotes_readable() {
+        assert_eq!(tmux_quote("a'b"), "\"a'b\"");
+        assert_eq!(tmux_quote("a b"), "'a b'");
+        assert_eq!(tmux_quote("a'b$c"), "'a'\\''b$c'");
+    }
+
+    #[test]
     fn shells() {
         assert!(is_shell_command("bash"));
         assert!(is_shell_command("-zsh"));
@@ -862,7 +1197,10 @@ mod tests {
         let r = o.render();
         assert!(r.contains("history-limit 1234"));
         assert!(r.contains("bind-key -n C-q detach-client"));
-        assert!(r.contains("remain-on-exit failed"));
+        // Every exited pane is kept until the status pass has recorded why
+        // it ended (this used to be `remain-on-exit failed`).
+        assert!(r.contains("remain-on-exit on"), "{r}");
+        assert!(r.contains("set-hook -g 'pane-died[99]'"), "{r}");
         assert!(!r.contains("source-file"));
         let o = ServerOptions {
             load_user_config: true,

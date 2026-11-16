@@ -9,7 +9,10 @@
 //!   `[status] interval_ms` (or on request), sending the result.
 //! * **preview** captures the selected pane on request (one at a time).
 //! * **action** owns its own [`Context`] and runs mutating operations
-//!   (start, stop, delete, ...) sequentially.
+//!   (start, stop, delete, recover, ...) sequentially.
+//! * **signals** turns SIGTERM, SIGHUP and SIGINT into a quit message, so
+//!   the terminal is restored like on `q` (a second signal restores it and
+//!   exits at once).
 //!
 //! The UI thread only blocks on its channel. It never calls tmux or the
 //! database, except to attach, which suspends the UI by design.
@@ -31,9 +34,9 @@ use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
-use crate::core::tmux::{Tmux, TmuxError};
 use crate::core::util::now_ms;
-use crate::core::{Context, NewSession, perf};
+use crate::core::{Context, Error, NewSession, PassExtras, perf, recover};
+use crate::tui::TuiOptions;
 use crate::tui::ansi;
 use crate::tui::app::{
     Action, ActionOk, ActionOutcome, ActionRequest, App, CaptureRequest, Effect, Msg, Now,
@@ -300,20 +303,26 @@ enum StatusCtl {
     Quit,
 }
 
-fn status_pass(ctx: &Context) -> StatusUpdate {
-    match ctx.status_pass() {
+fn status_pass(ctx: &Context, scope: Option<&str>) -> StatusUpdate {
+    let extras = PassExtras {
+        groups: true,
+        last_deaths: true,
+    };
+    match ctx.status_pass_with(extras) {
         Ok(r) => {
-            let (groups, error) = match ctx.list_groups() {
-                Ok(g) => (Some(g), None),
+            let (recover, error) = match recover::summary(ctx, &r, scope) {
+                Ok(s) => (Some(s), None),
                 Err(e) => (None, Some(e.to_string())),
             };
             StatusUpdate {
                 sessions: Some(r.sessions),
-                groups,
+                groups: r.groups,
                 snapshot: r.snapshot,
                 tmux_error: r.tmux_error,
                 error,
                 elapsed: r.elapsed,
+                deaths: r.last_deaths,
+                recover,
             }
         }
         Err(e) => {
@@ -326,7 +335,13 @@ fn status_pass(ctx: &Context) -> StatusUpdate {
     }
 }
 
-fn status_loop(ctx: &Context, interval: Duration, rx: &Receiver<StatusCtl>, tx: &Sender<Envelope>) {
+fn status_loop(
+    ctx: &Context,
+    interval: Duration,
+    scope: Option<&str>,
+    rx: &Receiver<StatusCtl>,
+    tx: &Sender<Envelope>,
+) {
     let mut paused = false;
     let mut next = Instant::now();
     let mut last_flush = Instant::now();
@@ -373,7 +388,7 @@ fn status_loop(ctx: &Context, interval: Duration, rx: &Receiver<StatusCtl>, tx: 
         if paused || !run_now {
             continue;
         }
-        let update = status_pass(ctx);
+        let update = status_pass(ctx, scope);
         if tx
             .send(Envelope::new(Msg::Status(Box::new(update))))
             .is_err()
@@ -391,15 +406,22 @@ fn status_loop(ctx: &Context, interval: Duration, rx: &Receiver<StatusCtl>, tx: 
 
 // ----- preview worker --------------------------------------------------------
 
-fn preview_loop(tmux: &Tmux, rx: &Receiver<CaptureRequest>, tx: &Sender<Envelope>) {
+fn preview_loop(ctx: &Context, rx: &Receiver<CaptureRequest>, tx: &Sender<Envelope>) {
     while let Ok(req) = rx.recv() {
         let captured_at_ms = now_ms();
         let t = Instant::now();
-        let result = match tmux.capture_pane(&req.tmux_session, req.lines, true) {
+        let mut recorded = false;
+        let result = match ctx.capture_tmux(&req.tmux_session, req.lines, true) {
             Ok(text) => Ok(ansi::parse(&text)),
-            Err(TmuxError::SessionNotFound(_) | TmuxError::NoServer(_)) => {
-                Err(PreviewError::NotRunning)
-            }
+            // Not running: the lines recorded when it ended, if any.
+            Err(Error::NotRunning(_)) => match ctx.last_tail(&req.id) {
+                Ok(Some(tail)) => {
+                    recorded = true;
+                    Ok(ansi::parse(&tail))
+                }
+                Ok(None) => Err(PreviewError::NotRunning),
+                Err(e) => Err(PreviewError::Failed(e.to_string())),
+            },
             Err(e) => Err(PreviewError::Failed(e.to_string())),
         };
         perf::record("tui.preview", t.elapsed());
@@ -409,6 +431,7 @@ fn preview_loop(tmux: &Tmux, rx: &Receiver<CaptureRequest>, tx: &Sender<Envelope
             activity: req.activity,
             captured_at_ms,
             lines: req.lines,
+            recorded,
         };
         if tx
             .send(Envelope::new(Msg::Preview(Box::new(update))))
@@ -428,8 +451,20 @@ fn message(m: String) -> ActionOk {
     }
 }
 
-/// Run one mutating action against the core API.
+/// Run one mutating action against the core API (tests; the action
+/// worker uses [`perform_with`] to report progress).
+#[cfg(test)]
 fn perform(ctx: &Context, action: Action) -> crate::core::Result<ActionOk> {
+    perform_with(ctx, action, &mut |_| {})
+}
+
+/// Run one mutating action against the core API. `progress` receives
+/// intermediate messages of long actions (recover).
+fn perform_with(
+    ctx: &Context,
+    action: Action,
+    progress: &mut dyn FnMut(String),
+) -> crate::core::Result<ActionOk> {
     Ok(match action {
         Action::Start(id) => message(format!("started {}", ctx.start_session(&id)?.title)),
         Action::Stop(id) => message(format!("stopped {}", ctx.stop_session(&id)?.title)),
@@ -459,14 +494,15 @@ fn perform(ctx: &Context, action: Action) -> crate::core::Result<ActionOk> {
             })
         }
         Action::Add(r) => {
+            let no_parent = r.parent.is_none();
             let s = ctx.add_session(NewSession {
                 path: PathBuf::from(&r.path),
                 title: r.title,
                 group: r.group,
                 tool: Some(r.tool),
                 account: r.account,
-                parent: None,
-                no_parent: true,
+                parent: r.parent,
+                no_parent,
             })?;
             if !r.start {
                 ActionOk {
@@ -495,12 +531,36 @@ fn perform(ctx: &Context, action: Action) -> crate::core::Result<ActionOk> {
             ..ActionOk::default()
         },
         Action::SetCollapsed { group, collapsed } => {
-            ctx.db.set_group_collapsed(&group, collapsed)?;
+            ctx.set_group_collapsed(&group, collapsed)?;
             ActionOk::default()
         }
         Action::DeleteGroup(name) => {
             ctx.remove_group(&name)?;
             message(format!("deleted group {name}"))
+        }
+        Action::Recover { group } => {
+            let opts = recover::RecoverOptions {
+                group,
+                ..recover::RecoverOptions::default()
+            };
+            let mut n = 0usize;
+            let report = recover::recover(ctx, &opts, &mut |it| {
+                n += 1;
+                progress(format!(
+                    "recover: {} {:?}: {}",
+                    it.title, it.outcome, it.detail
+                ));
+            })?;
+            let bad = report.count(recover::Outcome::Failed) + report.count(recover::Outcome::Died);
+            ActionOk {
+                message: Some(if report.items.is_empty() {
+                    "nothing to recover".into()
+                } else {
+                    format!("recover: {}", recover::report_line(&report))
+                }),
+                warning: bad > 0,
+                ..ActionOk::default()
+            }
         }
     })
 }
@@ -508,7 +568,10 @@ fn perform(ctx: &Context, action: Action) -> crate::core::Result<ActionOk> {
 fn action_loop(ctx: &Context, rx: &Receiver<ActionRequest>, tx: &Sender<Envelope>) {
     while let Ok(req) = rx.recv() {
         let t = Instant::now();
-        let result = perform(ctx, req.action).map_err(|e| e.to_string());
+        let mut progress = |m: String| {
+            let _ = tx.send(Envelope::new(Msg::Progress(m)));
+        };
+        let result = perform_with(ctx, req.action, &mut progress).map_err(|e| e.to_string());
         perf::record("tui.action", t.elapsed());
         if let Err(e) = &result {
             log::warn!("tui action failed: {e}");
@@ -545,11 +608,55 @@ fn spawn_worker(
 
 /// A second connection to the same store, bound to the same tmux socket.
 fn worker_context(ctx: &Context) -> Result<Context> {
-    let mut c = Context::from_parts(ctx.paths.clone(), ctx.config.clone())
-        .context("opening a worker database connection")?;
-    c.tmux = ctx.tmux.clone();
-    c.exe = ctx.exe.clone();
-    Ok(c)
+    ctx.sibling()
+        .context("opening a worker database connection")
+}
+
+/// Forward SIGTERM/SIGHUP/SIGINT to the event loop as [`Msg::Signal`]. A
+/// second signal before the TUI is gone restores the terminal and exits
+/// right away (the event loop may be blocked in an attached session).
+struct SignalWatch {
+    handle: signal_hook::iterator::Handle,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl SignalWatch {
+    fn start(tx: Sender<Envelope>) -> Result<SignalWatch> {
+        use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM};
+        let mut signals = signal_hook::iterator::Signals::new([SIGTERM, SIGHUP, SIGINT])
+            .context("installing signal handlers")?;
+        let handle = signals.handle();
+        let thread = thread::Builder::new()
+            .name(format!("{THREAD_PREFIX}signals"))
+            .spawn(move || {
+                let mut seen = 0;
+                for sig in signals.forever() {
+                    seen += 1;
+                    log::info!("tui: received signal {sig}");
+                    if seen > 1 {
+                        restore_terminal();
+                        std::process::exit(128 + sig);
+                    }
+                    if tx.send(Envelope::new(Msg::Signal(sig))).is_err() {
+                        break;
+                    }
+                }
+            })
+            .context("spawning the signals thread")?;
+        Ok(SignalWatch {
+            handle,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for SignalWatch {
+    fn drop(&mut self) {
+        self.handle.close();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
 }
 
 struct Workers {
@@ -561,10 +668,10 @@ struct Workers {
 }
 
 impl Workers {
-    fn start(ctx: &Context, tx: &Sender<Envelope>) -> Result<Workers> {
+    fn start(ctx: &Context, tx: &Sender<Envelope>, scope: Option<String>) -> Result<Workers> {
         let status_ctx = worker_context(ctx)?;
         let action_ctx = worker_context(ctx)?;
-        let tmux = ctx.tmux.clone();
+        let preview_ctx = worker_context(ctx)?;
         let interval = Duration::from_millis(ctx.config.status.interval_ms.max(100));
         let (status, status_rx) = mpsc::channel();
         let (preview, preview_rx) = mpsc::channel();
@@ -584,13 +691,13 @@ impl Workers {
         handles.push((
             "status",
             spawn_worker("status", tx.clone(), move |tx| {
-                status_loop(&status_ctx, interval, &status_rx, tx);
+                status_loop(&status_ctx, interval, scope.as_deref(), &status_rx, tx);
             })?,
         ));
         handles.push((
             "preview",
             spawn_worker("preview", tx.clone(), move |tx| {
-                preview_loop(&tmux, &preview_rx, tx);
+                preview_loop(&preview_ctx, &preview_rx, tx);
             })?,
         ));
         handles.push((
@@ -737,19 +844,23 @@ fn event_loop(
     }
 }
 
-/// Run the TUI until the user quits.
-pub fn run(ctx: Context) -> Result<()> {
+/// Run the TUI until the user quits. Returns the signal that ended it, if
+/// one did (the terminal is restored either way).
+pub fn run(ctx: Context, opts: TuiOptions) -> Result<Option<i32>> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!(
             "the TUI needs an interactive terminal (stdin and stdout must be a tty); \
              see `agent-swarm --help` for the command line interface"
         );
     }
-    let settings = Settings::from_config(&ctx.config);
+    let mut settings = Settings::from_config(&ctx.config);
+    settings.scope_group = opts.group.clone();
     let (tx, rx) = mpsc::channel::<Envelope>();
     let hook = PanicHook::install();
+    // Before the terminal changes: a signal from here on restores it.
+    let signals = SignalWatch::start(tx.clone())?;
     let mut term = Term::enter()?;
-    let workers = match Workers::start(&ctx, &tx) {
+    let workers = match Workers::start(&ctx, &tx, opts.group) {
         Ok(w) => w,
         Err(e) => {
             drop(term);
@@ -768,13 +879,19 @@ pub fn run(ctx: Context) -> Result<()> {
     // Give the user their terminal back first, then wind down.
     drop(term);
     workers.shutdown();
+    drop(signals);
     drop(hook);
     ctx.flush_perf();
     match &result {
         Err(e) => log::error!("tui: {e:#}"),
-        Ok(()) => log::info!("tui exited"),
+        Ok(()) => log::info!(
+            "tui exited{}",
+            app.exit_signal
+                .map(|s| format!(" on signal {s}"))
+                .unwrap_or_default()
+        ),
     }
-    result
+    result.map(|()| app.exit_signal)
 }
 
 #[cfg(test)]
@@ -833,6 +950,7 @@ mod tests {
                     tool: "shell".into(),
                     account: None,
                     start: false,
+                    parent: None,
                 }),
             )
         };
@@ -916,7 +1034,8 @@ mod tests {
         let ctx = Context::from_parts(paths, config).unwrap();
         let (ctl, ctl_rx) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
-        let h = thread::spawn(move || status_loop(&ctx, Duration::from_secs(3600), &ctl_rx, &tx));
+        let h =
+            thread::spawn(move || status_loop(&ctx, Duration::from_secs(3600), None, &ctl_rx, &tx));
         let wait = |rx: &Receiver<Envelope>| rx.recv_timeout(Duration::from_secs(20));
         // first pass right away (no tmux server on this socket: not an error)
         let first = wait(&rx).unwrap();

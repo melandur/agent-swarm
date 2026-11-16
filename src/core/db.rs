@@ -10,6 +10,7 @@
 //! Many processes (CLI, hooks, TUI) use the database at the same time; each
 //! opens its own connection.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,7 @@ use rusqlite::{
     Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior, params,
 };
 
+use crate::core::death::{Cause, DeathRecord, Verdict};
 use crate::core::error::{Error, Result};
 use crate::core::model::{Group, InboxItem, Session, Status, StatusSource, Tool};
 use crate::core::perf;
@@ -100,14 +102,76 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE inbox ADD COLUMN notice TEXT;
     ALTER TABLE inbox ADD COLUMN woke_at INTEGER;
     "#,
+    // v3: death records and recovery. `desired_running` says whether a
+    // session is meant to be running (for `recover`); `ended_gen` is the
+    // launch generation whose end has been recorded (a launch is open while
+    // launch_gen > ended_gen); `started_at` and the `launch_*` facts are
+    // what a death is classified against. Existing rows: a live status
+    // means the launch is open and the session was meant to be running;
+    // every other row's launch is closed. Nothing is dropped or rewritten.
+    r#"
+    ALTER TABLE sessions ADD COLUMN desired_running INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE sessions ADD COLUMN ended_gen INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE sessions ADD COLUMN started_at INTEGER;
+    ALTER TABLE sessions ADD COLUMN launch_boot_id TEXT;
+    ALTER TABLE sessions ADD COLUMN launch_server_start INTEGER;
+    ALTER TABLE sessions ADD COLUMN launch_unit TEXT;
+    ALTER TABLE sessions ADD COLUMN launch_server_unit TEXT;
+    UPDATE sessions
+       SET desired_running = 1, ended_gen = launch_gen - 1
+     WHERE status IN ('starting', 'running', 'waiting', 'idle') AND archived_at IS NULL;
+    UPDATE sessions
+       SET ended_gen = launch_gen
+     WHERE NOT (status IN ('starting', 'running', 'waiting', 'idle') AND archived_at IS NULL);
+    CREATE TABLE session_deaths (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        session_id   TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+        launch_gen   INTEGER NOT NULL,
+        cause        TEXT NOT NULL,
+        exit_status  INTEGER,
+        exit_signal  INTEGER,
+        started_at   INTEGER,
+        died_at      INTEGER,
+        detected_at  INTEGER NOT NULL,
+        uptime_ms    INTEGER,
+        fast         INTEGER NOT NULL DEFAULT 0,
+        summary      TEXT NOT NULL,
+        tail         TEXT,
+        unit         TEXT,
+        server_unit  TEXT
+    );
+    CREATE INDEX session_deaths_session ON session_deaths(session_id, id);
+    CREATE INDEX session_deaths_detected ON session_deaths(detected_at);
+    "#,
 ];
 
 /// Current schema version understood by this binary.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
-const SESSION_COLS: &str = "id, title, path, group_name, tool, account, status, status_source, \
+/// Session columns of every schema version.
+const SESSION_COLS_V1: &str = "id, title, path, group_name, tool, account, status, status_source, \
      status_detail, status_updated_at, status_rev, tmux_session, tool_session_id, tool_resumable, \
      parent_id, created_at, last_activity_at, archived_at, launch_gen";
+
+/// What a read-only open of an older database selects instead of the v3
+/// columns (desired_running, ended_gen, started_at, launch_boot_id,
+/// launch_server_start, launch_unit, launch_server_unit): the same values
+/// the v3 migration would compute.
+const SESSION_COLS_V3_COMPAT: &str = "(status IN ('starting','running','waiting','idle') AND archived_at IS NULL), \
+     CASE WHEN status IN ('starting','running','waiting','idle') AND archived_at IS NULL \
+     THEN launch_gen - 1 ELSE launch_gen END, NULL, NULL, NULL, NULL, NULL";
+
+const SESSION_COLS: &str = "id, title, path, group_name, tool, account, status, status_source, \
+     status_detail, status_updated_at, status_rev, tmux_session, tool_session_id, tool_resumable, \
+     parent_id, created_at, last_activity_at, archived_at, launch_gen, desired_running, ended_gen, \
+     started_at, launch_boot_id, launch_server_start, launch_unit, launch_server_unit";
+
+const DEATH_COLS: &str = "id, session_id, launch_gen, cause, exit_status, exit_signal, started_at, \
+     died_at, detected_at, uptime_ms, fast, summary, tail, unit, server_unit";
+
+/// Death columns without the (large) tail.
+const DEATH_COLS_NO_TAIL: &str = "id, session_id, launch_gen, cause, exit_status, exit_signal, \
+     started_at, died_at, detected_at, uptime_ms, fast, summary, NULL, unit, server_unit";
 
 /// One persisted metric aggregate.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
@@ -152,6 +216,11 @@ pub struct PendingWake {
 pub struct Db {
     conn: Connection,
     path: PathBuf,
+    /// Select list for session rows (older schemas, read-only, substitute
+    /// computed values for missing columns).
+    cols: String,
+    /// Schema version at open (after migrating, for writable opens).
+    schema: i64,
 }
 
 /// True when `e` is a UNIQUE constraint failure on `column` (e.g.
@@ -205,9 +274,11 @@ impl Db {
         )?;
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA query_only=ON;")?;
-        let db = Db {
+        let mut db = Db {
             conn,
             path: path.to_path_buf(),
+            cols: SESSION_COLS.to_string(),
+            schema: SCHEMA_VERSION,
         };
         let v = db.schema_version()?;
         if v > SCHEMA_VERSION {
@@ -217,8 +288,23 @@ impl Db {
                 supported: SCHEMA_VERSION,
             });
         }
+        db.schema = v;
+        if v < 3 {
+            db.cols = format!("{SESSION_COLS_V1}, {SESSION_COLS_V3_COMPAT}");
+        }
         perf::record("db.open", t.elapsed());
         Ok(db)
+    }
+
+    /// Schema version this connection reads (after migration for writable
+    /// opens; as found for read-only ones).
+    pub fn schema(&self) -> i64 {
+        self.schema
+    }
+
+    /// Whether the death-record table exists (schema v3+).
+    pub fn has_deaths(&self) -> bool {
+        self.schema >= 3
     }
 
     /// Whether `table` has a column named `column` (used to read databases
@@ -243,7 +329,12 @@ impl Db {
         conn.execute_batch(
             "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;",
         )?;
-        let db = Db { conn, path };
+        let db = Db {
+            conn,
+            path,
+            cols: SESSION_COLS.to_string(),
+            schema: SCHEMA_VERSION,
+        };
         db.migrate()?;
         Ok(db)
     }
@@ -359,7 +450,7 @@ impl Db {
         Ok(self
             .conn
             .query_row(
-                &format!("SELECT {SESSION_COLS} FROM sessions WHERE id = ?1"),
+                &format!("SELECT {} FROM sessions WHERE id = ?1", self.cols),
                 [id],
                 row_to_session,
             )
@@ -369,13 +460,14 @@ impl Db {
     /// All sessions ordered by group, creation time.
     pub fn list_sessions(&self, include_archived: bool) -> Result<Vec<Session>> {
         let t = Instant::now();
+        let cols = &self.cols;
         let sql = if include_archived {
             format!(
-                "SELECT {SESSION_COLS} FROM sessions ORDER BY group_name IS NOT NULL, group_name, created_at, id"
+                "SELECT {cols} FROM sessions ORDER BY group_name IS NOT NULL, group_name, created_at, id"
             )
         } else {
             format!(
-                "SELECT {SESSION_COLS} FROM sessions WHERE archived_at IS NULL \
+                "SELECT {cols} FROM sessions WHERE archived_at IS NULL \
                  ORDER BY group_name IS NOT NULL, group_name, created_at, id"
             )
         };
@@ -389,7 +481,8 @@ impl Db {
 
     pub fn children_of(&self, parent_id: &str) -> Result<Vec<Session>> {
         let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT {SESSION_COLS} FROM sessions WHERE parent_id = ?1 ORDER BY created_at, id"
+            "SELECT {} FROM sessions WHERE parent_id = ?1 ORDER BY created_at, id",
+            self.cols
         ))?;
         let rows = stmt
             .query_map([parent_id], row_to_session)?
@@ -433,13 +526,161 @@ impl Db {
         })
     }
 
+    /// Archive (`Some(time)`) or unarchive. Archiving also clears
+    /// `desired_running`: an archived session is never recovered.
     pub fn set_archived(&self, id: &str, archived_at: Option<i64>) -> Result<bool> {
         self.write(|tx| {
             Ok(tx.execute(
-                "UPDATE sessions SET archived_at = ?2 WHERE id = ?1",
+                "UPDATE sessions SET archived_at = ?2, \
+                 desired_running = CASE WHEN ?2 IS NULL THEN desired_running ELSE 0 END \
+                 WHERE id = ?1",
                 params![id, archived_at],
             )? > 0)
         })
+    }
+
+    /// Set or clear `desired_running`.
+    pub fn set_desired_running(&self, id: &str, desired: bool) -> Result<bool> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE sessions SET desired_running = ?2 WHERE id = ?1",
+                params![id, desired],
+            )? > 0)
+        })
+    }
+
+    /// An explicit stop: `stopped` (source user), not meant to run any more,
+    /// and the current launch closed without a death record.
+    pub fn mark_stopped_by_user(&self, id: &str, detail: &str, now: i64) -> Result<bool> {
+        self.write(|tx| {
+            tx.execute(
+                "UPDATE sessions SET desired_running = 0, ended_gen = launch_gen WHERE id = ?1",
+                [id],
+            )?;
+            set_status_tx(
+                tx,
+                id,
+                Status::Stopped,
+                StatusSource::User,
+                Some(detail),
+                now,
+            )
+        })
+    }
+
+    /// Facts about the launch `launch_gen` learned after tmux created it
+    /// (no-op if the session was relaunched meanwhile).
+    pub fn set_launch_info(
+        &self,
+        id: &str,
+        launch_gen: i64,
+        server_start: Option<i64>,
+        server_unit: Option<&str>,
+        unit: Option<&str>,
+    ) -> Result<bool> {
+        self.write(|tx| {
+            Ok(tx.execute(
+                "UPDATE sessions SET launch_server_start = COALESCE(?3, launch_server_start), \
+                 launch_server_unit = COALESCE(?4, launch_server_unit), \
+                 launch_unit = COALESCE(?5, launch_unit) \
+                 WHERE id = ?1 AND launch_gen = ?2",
+                params![id, launch_gen, server_start, server_unit, unit],
+            )? > 0)
+        })
+    }
+
+    /// Record a launch's end outside a status pass (a failed launch, or a
+    /// dead pane found by `session start`): set the status, close the launch,
+    /// keep or clear `desired_running` and store the death, in one write.
+    /// With `expected_rev`, nothing happens if the row changed meanwhile.
+    pub fn record_death(&self, d: &NewDeath<'_>, expected_rev: Option<i64>) -> Result<bool> {
+        self.write(|tx| record_death_tx(tx, d, expected_rev))
+    }
+
+    /// Death records of one session, newest first (with tails).
+    pub fn deaths_for(&self, session_id: &str, limit: usize) -> Result<Vec<DeathRecord>> {
+        if !self.has_deaths() {
+            return Ok(Vec::new());
+        }
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {DEATH_COLS} FROM session_deaths WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2"
+        ))?;
+        let rows = stmt
+            .query_map(params![session_id, limit], row_to_death)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    /// The newest death record of every session (without tails).
+    pub fn last_deaths(&self) -> Result<HashMap<String, DeathRecord>> {
+        if !self.has_deaths() {
+            return Ok(HashMap::new());
+        }
+        let t = Instant::now();
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {DEATH_COLS_NO_TAIL} FROM session_deaths \
+             WHERE id IN (SELECT MAX(id) FROM session_deaths GROUP BY session_id)"
+        ))?;
+        let rows = stmt
+            .query_map([], row_to_death)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        perf::record("db.last_deaths", t.elapsed());
+        Ok(rows
+            .into_iter()
+            .map(|d| (d.session_id.clone(), d))
+            .collect())
+    }
+
+    /// The newest `per_session` death records (without tails) of each of
+    /// `ids`, newest first.
+    pub fn recent_deaths(
+        &self,
+        ids: &[&str],
+        per_session: usize,
+    ) -> Result<HashMap<String, Vec<DeathRecord>>> {
+        let mut out: HashMap<String, Vec<DeathRecord>> = HashMap::new();
+        if !self.has_deaths() || ids.is_empty() {
+            return Ok(out);
+        }
+        let limit = i64::try_from(per_session).unwrap_or(i64::MAX);
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT {DEATH_COLS_NO_TAIL} FROM session_deaths WHERE session_id = ?1 \
+             ORDER BY id DESC LIMIT ?2"
+        ))?;
+        for id in ids {
+            let rows = stmt
+                .query_map(params![id, limit], row_to_death)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            out.insert((*id).to_string(), rows);
+        }
+        Ok(out)
+    }
+
+    /// Deaths detected since `since_ms`, grouped by cause: (cause, count,
+    /// how many were fast), most frequent first.
+    pub fn death_counts_since(&self, since_ms: i64) -> Result<Vec<(Cause, i64, i64)>> {
+        if !self.has_deaths() {
+            return Ok(Vec::new());
+        }
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT cause, COUNT(*), SUM(fast) FROM session_deaths \
+             WHERE COALESCE(died_at, detected_at) >= ?1 GROUP BY cause ORDER BY COUNT(*) DESC, cause",
+        )?;
+        let rows = stmt
+            .query_map([since_ms], |r| {
+                let c: String = r.get(0)?;
+                Ok((
+                    c,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<i64>>(2)?.unwrap_or(0),
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|(c, n, f)| Cause::parse(&c).map(|c| (c, n, f)))
+            .collect())
     }
 
     /// Unconditionally set the status (bumps `status_rev`) and log an event.
@@ -502,7 +743,8 @@ impl Db {
     }
 
     /// Mark a session as starting, record its conversation id and the new
-    /// launch generation, in one write.
+    /// launch generation, in one write. The session is now meant to be
+    /// running; the launch facts of the previous launch are reset.
     pub fn mark_starting(
         &self,
         id: &str,
@@ -512,11 +754,14 @@ impl Db {
         detail: Option<&str>,
         now: i64,
     ) -> Result<()> {
+        let boot = crate::core::util::boot_id();
         self.write(|tx| {
             tx.execute(
                 "UPDATE sessions SET tool_session_id = ?2, tool_resumable = ?3, last_activity_at = ?4, \
-                 launch_gen = ?5 WHERE id = ?1",
-                params![id, tool_session_id, resumable, now, launch_gen],
+                 launch_gen = ?5, desired_running = 1, started_at = ?4, launch_boot_id = ?6, \
+                 launch_server_start = NULL, launch_unit = NULL, launch_server_unit = NULL \
+                 WHERE id = ?1",
+                params![id, tool_session_id, resumable, now, launch_gen, boot],
             )?;
             set_status_tx(tx, id, Status::Starting, StatusSource::User, detail, now)?;
             Ok(())
@@ -790,6 +1035,121 @@ impl Db {
 
 // ----- transaction helpers (usable inside Db::write closures) -------------
 
+/// A launch's end to record (see [`record_death_tx`]).
+#[derive(Debug, Clone)]
+pub struct NewDeath<'a> {
+    pub session_id: &'a str,
+    pub launch_gen: i64,
+    pub verdict: &'a Verdict,
+    pub started_at: Option<i64>,
+    pub detected_at: i64,
+    pub tail: Option<&'a str>,
+    pub unit: Option<&'a str>,
+    pub server_unit: Option<&'a str>,
+    /// Write the verdict's status into the row (source `tmux`).
+    pub set_status: bool,
+}
+
+/// Record a launch's end in one transaction: optionally set the status,
+/// close the launch (`ended_gen = launch_gen`), clear `desired_running` for
+/// a clean exit, insert the death record and prune old ones. With
+/// `expected_rev`, it is a compare-and-set: returns false and does nothing
+/// when the row changed since it was read, or when the launch generation is
+/// no longer the one that ended.
+pub(crate) fn record_death_tx(
+    tx: &Transaction<'_>,
+    d: &NewDeath<'_>,
+    expected_rev: Option<i64>,
+) -> Result<bool> {
+    let v = d.verdict;
+    let keep = v.keeps_desired_running();
+    let n = if d.set_status {
+        tx.prepare_cached(
+            "UPDATE sessions SET status = ?3, status_source = 'tmux', status_detail = ?4, \
+             status_updated_at = ?5, status_rev = status_rev + 1, ended_gen = launch_gen, \
+             desired_running = CASE WHEN ?6 THEN desired_running ELSE 0 END \
+             WHERE id = ?1 AND launch_gen = ?2 AND (?7 IS NULL OR status_rev = ?7)",
+        )?
+        .execute(params![
+            d.session_id,
+            d.launch_gen,
+            v.status.as_str(),
+            v.detail,
+            d.detected_at,
+            keep,
+            expected_rev
+        ])?
+    } else {
+        tx.prepare_cached(
+            "UPDATE sessions SET ended_gen = launch_gen, \
+             desired_running = CASE WHEN ?3 THEN desired_running ELSE 0 END \
+             WHERE id = ?1 AND launch_gen = ?2 AND (?4 IS NULL OR status_rev = ?4)",
+        )?
+        .execute(params![d.session_id, d.launch_gen, keep, expected_rev])?
+    };
+    if n == 0 {
+        return Ok(false);
+    }
+    if d.set_status {
+        insert_event_tx(
+            tx,
+            Some(d.session_id),
+            &format!("status:{}", v.status),
+            Some(&v.detail),
+            d.detected_at,
+        )?;
+    }
+    tx.prepare_cached(
+        "INSERT INTO session_deaths (session_id, launch_gen, cause, exit_status, exit_signal, \
+         started_at, died_at, detected_at, uptime_ms, fast, summary, tail, unit, server_unit) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+    )?
+    .execute(params![
+        d.session_id,
+        d.launch_gen,
+        v.cause.as_str(),
+        v.exit_status,
+        v.exit_signal,
+        d.started_at,
+        v.died_at,
+        d.detected_at,
+        v.uptime_ms,
+        v.fast,
+        v.summary,
+        d.tail,
+        d.unit.filter(|u| !u.is_empty()),
+        d.server_unit.filter(|u| !u.is_empty()),
+    ])?;
+    tx.prepare_cached(
+        "DELETE FROM session_deaths WHERE session_id = ?1 AND id NOT IN \
+         (SELECT id FROM session_deaths WHERE session_id = ?1 ORDER BY id DESC LIMIT ?2)",
+    )?
+    .execute(params![d.session_id, crate::core::death::KEEP_PER_SESSION])?;
+    insert_event_tx(
+        tx,
+        Some(d.session_id),
+        "death",
+        Some(&v.summary),
+        d.detected_at,
+    )?;
+    Ok(true)
+}
+
+/// Fill in the pane unit of launch `launch_gen` if it is not known yet.
+pub(crate) fn set_launch_unit_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    launch_gen: i64,
+    unit: &str,
+) -> Result<()> {
+    tx.prepare_cached(
+        "UPDATE sessions SET launch_unit = ?3 \
+         WHERE id = ?1 AND launch_gen = ?2 AND launch_unit IS NULL",
+    )?
+    .execute(params![id, launch_gen, unit])?;
+    Ok(())
+}
+
 /// Whether a session already uses exactly this title.
 pub(crate) fn title_taken_tx(conn: &Connection, title: &str) -> Result<bool> {
     Ok(conn
@@ -805,7 +1165,8 @@ pub(crate) fn insert_session_tx(tx: &Transaction<'_>, s: &Session) -> Result<()>
     tx.execute(
         &format!(
             "INSERT INTO sessions ({SESSION_COLS}) VALUES \
-             (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)"
+             (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,\
+             ?20,?21,?22,?23,?24,?25,?26)"
         ),
         params![
             s.id,
@@ -827,6 +1188,13 @@ pub(crate) fn insert_session_tx(tx: &Transaction<'_>, s: &Session) -> Result<()>
             s.last_activity_at,
             s.archived_at,
             s.launch_gen,
+            s.desired_running,
+            s.ended_gen,
+            s.started_at,
+            s.launch_boot_id,
+            s.launch_server_start,
+            s.launch_unit,
+            s.launch_server_unit,
         ],
     )?;
     insert_event_tx(tx, Some(&s.id), "created", Some(&s.title), s.created_at)?;
@@ -983,6 +1351,35 @@ fn row_to_session(r: &Row<'_>) -> rusqlite::Result<Session> {
         last_activity_at: r.get(16)?,
         archived_at: r.get(17)?,
         launch_gen: r.get(18)?,
+        desired_running: r.get(19)?,
+        ended_gen: r.get(20)?,
+        started_at: r.get(21)?,
+        launch_boot_id: r.get(22)?,
+        launch_server_start: r.get(23)?,
+        launch_unit: r.get(24)?,
+        launch_server_unit: r.get(25)?,
+    })
+}
+
+fn row_to_death(r: &Row<'_>) -> rusqlite::Result<DeathRecord> {
+    let cause: String = r.get(3)?;
+    Ok(DeathRecord {
+        id: r.get(0)?,
+        session_id: r.get(1)?,
+        launch_gen: r.get(2)?,
+        // Unknown causes (from a newer binary) degrade to a non-zero exit.
+        cause: Cause::parse(&cause).unwrap_or(Cause::ExitCode),
+        exit_status: r.get(4)?,
+        exit_signal: r.get(5)?,
+        started_at: r.get(6)?,
+        died_at: r.get(7)?,
+        detected_at: r.get(8)?,
+        uptime_ms: r.get(9)?,
+        fast: r.get(10)?,
+        summary: r.get(11)?,
+        tail: r.get(12)?,
+        unit: r.get(13)?,
+        server_unit: r.get(14)?,
     })
 }
 
@@ -1012,7 +1409,187 @@ pub(crate) mod tests {
             last_activity_at: None,
             archived_at: None,
             launch_gen: 0,
+            desired_running: false,
+            ended_gen: 0,
+            started_at: None,
+            launch_boot_id: None,
+            launch_server_start: None,
+            launch_unit: None,
+            launch_server_unit: None,
         }
+    }
+
+    /// A schema-v2 database exactly as the previous release left it, with
+    /// rows in every interesting state (imported, live, errored, archived).
+    fn v2_fixture(p: &Path) {
+        let conn = Connection::open(p).unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.execute_batch(MIGRATIONS[1]).unwrap();
+        conn.pragma_update(None, "user_version", 2).unwrap();
+        conn.execute(
+            "INSERT INTO groups(name, sort_order, collapsed, created_at) VALUES ('work', 1, 1, 5)",
+            [],
+        )
+        .unwrap();
+        type Row<'a> = (&'a str, &'a str, &'a str, i64, Option<i64>, Option<&'a str>);
+        let rows: [Row<'_>; 5] = [
+            ("i1", "imported", "stopped", 0, None, Some("agent-deck:abc")),
+            ("l1", "live", "running", 3, None, None),
+            ("w1", "waiting", "waiting", 1, None, None),
+            ("e1", "crashed", "error", 2, None, None),
+            ("a1", "archived", "stopped", 4, Some(99), None),
+        ];
+        for (id, title, status, launch_gen, archived, imported) in rows {
+            conn.execute(
+                "INSERT INTO sessions (id, title, path, group_name, tool, account, status, \
+                 status_source, status_detail, status_updated_at, status_rev, tmux_session, \
+                 tool_session_id, tool_resumable, parent_id, created_at, last_activity_at, \
+                 archived_at, launch_gen, imported_from) \
+                 VALUES (?1, ?2, '/tmp', 'work', 'claude', NULL, ?3, 'hook', 'd', 7, 11, \
+                 'as-' || ?1, 'conv-' || ?1, 1, NULL, 3, 9, ?4, ?5, ?6)",
+                params![id, title, status, archived, launch_gen, imported],
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO inbox(session_id, from_session_id, kind, body, created_at, notice) \
+             VALUES ('l1', 'w1', 'done', 'b', 1, 'n')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO events(session_id, kind, detail, created_at) VALUES ('l1', 'x', 'y', 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO meta(key, value) VALUES ('last_gc_at', '42')",
+            [],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn v2_database_migrates_to_v3_losslessly() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("v2.db");
+        v2_fixture(&p);
+        let before: Vec<(String, String, String, i64, i64)> = {
+            let conn = Connection::open(&p).unwrap();
+            let mut st = conn
+                .prepare(
+                    "SELECT id, title, status, status_rev, launch_gen FROM sessions ORDER BY id",
+                )
+                .unwrap();
+            st.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+        };
+        // A read-only open (doctor) of the old schema reads the same values
+        // the migration will compute, without migrating.
+        {
+            let ro = Db::open_read_only(&p).unwrap();
+            assert_eq!(ro.schema(), 2);
+            assert!(!ro.has_deaths());
+            let l1 = ro.get_session("l1").unwrap().unwrap();
+            assert!(l1.desired_running && l1.launch_open());
+            assert!(ro.deaths_for("l1", 5).unwrap().is_empty());
+            assert!(ro.last_deaths().unwrap().is_empty());
+        }
+        let db = Db::open(&p).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 3);
+        assert!(db.has_deaths());
+        let all = db.list_sessions(true).unwrap();
+        let after: Vec<(String, String, String, i64, i64)> = {
+            let mut v: Vec<_> = all
+                .iter()
+                .map(|s| {
+                    (
+                        s.id.clone(),
+                        s.title.clone(),
+                        s.status.as_str().to_string(),
+                        s.status_rev,
+                        s.launch_gen,
+                    )
+                })
+                .collect();
+            v.sort();
+            v
+        };
+        assert_eq!(before, after, "no row or value may change");
+        let get = |id: &str| db.get_session(id).unwrap().unwrap();
+        // live statuses: meant to run, launch still open
+        for id in ["l1", "w1"] {
+            let s = get(id);
+            assert!(s.desired_running, "{id}");
+            assert!(s.launch_open(), "{id}");
+            assert_eq!(s.ended_gen, s.launch_gen - 1);
+        }
+        // everything else: closed, not meant to run
+        for id in ["i1", "e1", "a1"] {
+            let s = get(id);
+            assert!(!s.desired_running, "{id}");
+            assert!(!s.launch_open(), "{id}");
+        }
+        let l1 = get("l1");
+        assert_eq!(l1.tool_session_id.as_deref(), Some("conv-l1"));
+        assert!(l1.tool_resumable);
+        assert_eq!(l1.group.as_deref(), Some("work"));
+        assert_eq!(l1.started_at, None);
+        assert_eq!(
+            db.imported_from("i1").unwrap().as_deref(),
+            Some("agent-deck:abc")
+        );
+        assert_eq!(get("a1").archived_at, Some(99));
+        assert_eq!(db.peek_inbox("l1").unwrap().len(), 1);
+        assert_eq!(db.count_events("l1", "x").unwrap(), 1);
+        assert_eq!(db.get_meta("last_gc_at").unwrap().as_deref(), Some("42"));
+        assert!(db.list_groups().unwrap()[0].collapsed);
+        assert_eq!(db.quick_check().unwrap(), "ok");
+        // the new table works and cascades with its session
+        let v = crate::core::death::classify(
+            &crate::core::death::PaneEnd::Missing {
+                server_running: false,
+                server_start_s: None,
+                with_others: true,
+            },
+            &crate::core::death::LaunchFacts::default(),
+            None,
+            1_000,
+        );
+        assert!(
+            db.record_death(
+                &NewDeath {
+                    session_id: "l1",
+                    launch_gen: 3,
+                    verdict: &v,
+                    started_at: None,
+                    detected_at: 1_000,
+                    tail: Some("t"),
+                    unit: Some("tmux-spawn-x.scope"),
+                    server_unit: None,
+                    set_status: true,
+                },
+                Some(l1.status_rev),
+            )
+            .unwrap()
+        );
+        let l1 = get("l1");
+        assert_eq!(l1.status, Status::Stopped);
+        assert!(l1.desired_running, "a server death keeps it recoverable");
+        assert!(!l1.launch_open());
+        assert_eq!(
+            db.last_deaths().unwrap()["l1"].unit.as_deref(),
+            Some("tmux-spawn-x.scope")
+        );
+        db.delete_session("l1", 2).unwrap();
+        assert!(db.deaths_for("l1", 5).unwrap().is_empty());
+        // migrating again is a no-op
+        drop(db);
+        assert_eq!(Db::open(&p).unwrap().schema_version().unwrap(), 3);
     }
 
     #[test]

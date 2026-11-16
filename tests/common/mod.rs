@@ -160,6 +160,32 @@ impl Env {
         self.root.path().join("data")
     }
 
+    /// Add a line to the `[tmux]` section of the generated config.
+    pub fn set_tmux_option(&self, line: &str) {
+        let p = self.root.path().join("config/config.toml");
+        let text = std::fs::read_to_string(&p).unwrap();
+        let text = text.replacen("[tmux]\n", &format!("[tmux]\n{line}\n"), 1);
+        std::fs::write(&p, text).unwrap();
+    }
+
+    /// `#{fmt}` of the session's active pane (e.g. `#{pane_pid}`).
+    pub fn pane_format(&self, tmux_name: &str, fmt: &str) -> String {
+        let o = self.tmux(&[
+            "display-message",
+            "-p",
+            "-t",
+            &format!("={tmux_name}:"),
+            fmt,
+        ]);
+        String::from_utf8_lossy(&o.stdout).trim().to_string()
+    }
+
+    /// The tmux server's pid on the test socket (None: no server).
+    pub fn server_pid(&self) -> Option<u32> {
+        let o = self.tmux(&["display-message", "-p", "#{pid}"]);
+        String::from_utf8_lossy(&o.stdout).trim().parse().ok()
+    }
+
     pub fn cmd(&self) -> Command {
         let mut c = Command::new(BIN);
         let path = format!(

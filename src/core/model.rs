@@ -199,11 +199,35 @@ pub struct Session {
     /// previous process of the same session (e.g. a late SessionEnd during
     /// restart) are ignored.
     pub launch_gen: i64,
+    /// The session is meant to be running: set by start, cleared by an
+    /// explicit stop or archive and by a clean exit (status 0). `recover`
+    /// restarts sessions that have it but are not running.
+    pub desired_running: bool,
+    /// The launch generation whose end has been dealt with (recorded as a
+    /// death, or stopped by the user). `launch_gen > ended_gen` means the
+    /// current launch is still open: its end has not been recorded yet.
+    pub ended_gen: i64,
+    /// When the current (or last) launch started, ms.
+    pub started_at: Option<i64>,
+    /// Boot id of the host when the current launch started.
+    pub launch_boot_id: Option<String>,
+    /// tmux `start_time` (unix seconds) of the server the launch ran on.
+    pub launch_server_start: Option<i64>,
+    /// systemd unit (cgroup leaf) of the session's pane, e.g.
+    /// `tmux-spawn-<uuid>.scope`; `""` when it has none of its own.
+    pub launch_unit: Option<String>,
+    /// systemd unit (cgroup leaf) the tmux server ran in.
+    pub launch_server_unit: Option<String>,
 }
 
 impl Session {
     pub fn short_id(&self) -> &str {
         crate::core::util::short_id(&self.id)
+    }
+
+    /// The current launch has started and its end is not recorded yet.
+    pub fn launch_open(&self) -> bool {
+        self.launch_gen > self.ended_gen
     }
 }
 

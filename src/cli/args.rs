@@ -20,6 +20,10 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
+    /// TUI only: show just this group (new sessions default to it).
+    #[arg(short = 'g', long = "group", value_name = "GROUP")]
+    pub group: Option<String>,
+
     #[command(subcommand)]
     pub command: Option<Cmd>,
 }
@@ -80,6 +84,9 @@ pub enum Cmd {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
+    /// Restart sessions that were running before the tmux server exited or
+    /// the host rebooted (one attempt each, sequentially; never automatic).
+    Recover(RecoverArgs),
     /// Delete orphaned runtime files, tmux sessions and paste buffers.
     Gc {
         /// Only report what would be removed.
@@ -154,6 +161,32 @@ pub struct ListArgs {
     /// Do not run a status pass first (show stored statuses).
     #[arg(long)]
     pub no_refresh: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct RecoverArgs {
+    /// Only show what would be restarted.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Do not ask for confirmation.
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Only sessions in this group.
+    #[arg(short, long)]
+    pub group: Option<String>,
+    /// Restart at most this many sessions.
+    #[arg(short = 'n', long)]
+    pub limit: Option<usize>,
+    /// Pause between two starts (e.g. 2s, 500ms).
+    #[arg(long, default_value = "2s", value_parser = parse_spacing)]
+    pub spacing: std::time::Duration,
+    /// How long to wait for each restarted session to come up (e.g. 10s).
+    #[arg(long, default_value = "10s", value_parser = parse_spacing, hide = true)]
+    pub verify: std::time::Duration,
+}
+
+fn parse_spacing(s: &str) -> Result<std::time::Duration, String> {
+    crate::core::util::parse_duration(s)
 }
 
 #[derive(Debug, Clone, Args)]

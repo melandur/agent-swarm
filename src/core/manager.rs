@@ -8,13 +8,45 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::core::Context;
+use crate::core::config::LaunchAs;
+use crate::core::db::NewDeath;
+use crate::core::death::{self, DeathRecord};
 use crate::core::error::{Error, Result};
 use crate::core::hook::DETAIL_TURN_COMPLETE;
 use crate::core::identity;
 use crate::core::launch::{self, LaunchInputs, LaunchMode};
 use crate::core::model::{Group, InboxItem, Session, Status, StatusSource, Tool};
-use crate::core::tmux::{NewSessionSpec, ServerOptions};
+use crate::core::systemd;
+use crate::core::tmux::{NewSessionInfo, NewSessionSpec, ServerOptions, Tmux, TmuxError};
 use crate::core::util::{self, now_ms, short_id};
+
+/// How the dedicated tmux server would be started now
+/// ([`Context::server_launch_plan`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchPlan {
+    /// `Scope` or `Direct` (never `Auto`).
+    pub mode: LaunchAs,
+    /// The transient scope's name, for `Scope`.
+    pub unit: Option<String>,
+    /// Command prefix for tmux (empty: direct).
+    pub wrap: Vec<String>,
+    /// Why it is direct, when it is.
+    pub note: Option<String>,
+    /// Starting is impossible (`launch_as = "scope"` without systemd).
+    pub error: Option<String>,
+}
+
+/// Capture by tmux session name, mapping "no such session/server" to
+/// [`Error::NotRunning`] (the TUI preview uses this with its own [`Tmux`]).
+pub fn capture_tmux(tmux: &Tmux, tmux_name: &str, lines: usize, escapes: bool) -> Result<String> {
+    match tmux.capture_pane(tmux_name, lines, escapes) {
+        Ok(t) => Ok(t),
+        Err(TmuxError::SessionNotFound(_) | TmuxError::NoServer(_)) => {
+            Err(Error::NotRunning(tmux_name.to_string()))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
 
 /// Request for [`Context::add_session`].
 #[derive(Debug, Clone, Default)]
@@ -353,6 +385,13 @@ impl Context {
             last_activity_at: None,
             archived_at: None,
             launch_gen: 0,
+            desired_running: false,
+            ended_gen: 0,
+            started_at: None,
+            launch_boot_id: None,
+            launch_server_start: None,
+            launch_unit: None,
+            launch_server_unit: None,
         };
         let s = self.db.insert_session_titled(s, dedupe)?;
         log::info!(
@@ -365,21 +404,212 @@ impl Context {
         Ok(s)
     }
 
-    /// Write `<data>/tmux.conf` if its contents changed; returns its path.
-    pub fn write_tmux_conf(&self) -> Result<PathBuf> {
-        let opts = ServerOptions {
+    fn server_options(&self) -> ServerOptions {
+        ServerOptions {
             history_limit: self.config.tmux.history_limit,
             detach_key: self.config.tmux.detach_key.clone(),
             load_user_config: self.config.tmux.load_user_config,
             home: util::home_dir(),
-        };
-        let text = opts.render();
+        }
+    }
+
+    /// Write `<data>/tmux.conf` if its contents changed; returns its path.
+    pub fn write_tmux_conf(&self) -> Result<PathBuf> {
+        let text = self.server_options().render();
         let p = self.paths.tmux_conf();
         if std::fs::read_to_string(&p).ok().as_deref() != Some(text.as_str()) {
             util::write_atomic(&p, text.as_bytes())
                 .map_err(|e| Error::io(format!("writing {}", p.display()), e))?;
         }
         Ok(p)
+    }
+
+    /// A status pass without waking parents: records the end of every
+    /// launch that ended (reaping dead panes) before an action looks at
+    /// tmux. Fails when tmux cannot be asked. Returns the snapshot taken
+    /// before reaping and whether dead panes were reaped (then the server
+    /// may have exited with its last session: `exit-empty`).
+    fn refresh(&self) -> Result<(crate::core::TmuxSnapshot, bool)> {
+        let report = self.status_engine().pass()?;
+        let reaped = report.deaths().any(|(_, d)| d.pane_id.is_some());
+        match (report.snapshot, report.tmux_error) {
+            (Some(s), _) => Ok((s, reaped)),
+            (None, e) => Err(Error::Invalid(format!(
+                "tmux is not usable: {}",
+                e.unwrap_or_else(|| "unknown error".into())
+            ))),
+        }
+    }
+
+    /// How a server started now would be launched (`[tmux] launch_as`).
+    pub fn server_launch_plan(&self) -> LaunchPlan {
+        let unit = systemd::server_unit_name(self.tmux.socket_name());
+        match self.config.tmux.launch_as {
+            LaunchAs::Direct => LaunchPlan {
+                mode: LaunchAs::Direct,
+                unit: None,
+                wrap: Vec::new(),
+                note: Some(
+                    "launch_as = \"direct\": the server inherits the cgroup of whatever starts it"
+                        .into(),
+                ),
+                error: None,
+            },
+            want => match systemd::user_manager_available() {
+                Ok(bin) => LaunchPlan {
+                    mode: LaunchAs::Scope,
+                    wrap: systemd::scope_wrapper(&bin, &unit),
+                    unit: Some(unit),
+                    note: None,
+                    error: None,
+                },
+                Err(why) if want == LaunchAs::Auto => LaunchPlan {
+                    mode: LaunchAs::Direct,
+                    unit: None,
+                    wrap: Vec::new(),
+                    note: Some(format!("launch_as = \"auto\" falls back to direct: {why}")),
+                    error: None,
+                },
+                Err(why) => LaunchPlan {
+                    mode: LaunchAs::Scope,
+                    unit: Some(unit),
+                    wrap: Vec::new(),
+                    note: None,
+                    error: Some(format!(
+                        "launch_as = \"scope\" but systemd-run --user is not usable: {why}"
+                    )),
+                },
+            },
+        }
+    }
+
+    /// `new-session`, starting the server in its own scope when it is not
+    /// running (per [`Context::server_launch_plan`]). A systemd-run failure
+    /// (unit name still taken by a dying server, user bus gone) is retried
+    /// once with a unique unit name; in `auto` mode it then falls back to a
+    /// direct start.
+    fn create_tmux_session(
+        &self,
+        spec: &NewSessionSpec<'_>,
+        server_running: bool,
+    ) -> Result<NewSessionInfo> {
+        if server_running {
+            return Ok(self.tmux.new_session(spec)?);
+        }
+        let plan = self.server_launch_plan();
+        if let Some(e) = plan.error {
+            return Err(Error::Invalid(e));
+        }
+        if plan.wrap.is_empty() {
+            if let Some(n) = &plan.note {
+                log::info!("starting tmux server directly ({n})");
+            }
+            return Ok(self.tmux.new_session(spec)?);
+        }
+        let first = self.tmux.new_session(&NewSessionSpec {
+            wrap: &plan.wrap,
+            ..spec.clone()
+        });
+        let err = match first {
+            Ok(info) => {
+                log::info!(
+                    "started tmux server '{}' in {}",
+                    self.tmux.socket_name(),
+                    plan.unit.as_deref().unwrap_or("its own scope")
+                );
+                return Ok(info);
+            }
+            Err(TmuxError::Failed { stderr, .. }) if systemd::is_systemd_run_failure(&stderr) => {
+                stderr
+            }
+            Err(e) => return Err(e.into()),
+        };
+        log::warn!("systemd-run failed ({err}); retrying with a unique unit name");
+        let unique = format!(
+            "{}-{}.scope",
+            plan.unit
+                .as_deref()
+                .unwrap_or("agent-swarm-tmux")
+                .trim_end_matches(".scope"),
+            now_ms()
+        );
+        let wrap2: Vec<String> = plan
+            .wrap
+            .iter()
+            .map(|w| {
+                if w.starts_with("--unit=") {
+                    format!("--unit={unique}")
+                } else {
+                    w.clone()
+                }
+            })
+            .collect();
+        match self.tmux.new_session(&NewSessionSpec {
+            wrap: &wrap2,
+            ..spec.clone()
+        }) {
+            Ok(info) => Ok(info),
+            Err(TmuxError::Failed { stderr, .. })
+                if systemd::is_systemd_run_failure(&stderr)
+                    && self.config.tmux.launch_as == LaunchAs::Auto =>
+            {
+                log::warn!(
+                    "systemd-run failed again ({stderr}); starting the tmux server directly"
+                );
+                Ok(self.tmux.new_session(spec)?)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// After tmux created the pane: remember which units the pane and the
+    /// server run in, and (with `[tmux] protect_panes`) ask systemd-oomd to
+    /// avoid the pane's scope. Never fails the start.
+    fn after_launch(&self, s: &Session, launch_gen: i64, info: &NewSessionInfo) {
+        let server_unit = info.server_pid.and_then(systemd::unit_of_pid);
+        // tmux moves the pane into its own scope asynchronously; take it if
+        // it is there already, otherwise the status pass fills it in.
+        let pane_unit = |wait: Duration| -> Option<String> {
+            let pid = info.pane_pid?;
+            let deadline = Instant::now() + wait;
+            loop {
+                let u = systemd::unit_of_pid(pid);
+                if u.is_some() && u != server_unit {
+                    return u;
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        };
+        let mut unit = pane_unit(Duration::ZERO);
+        if self.config.tmux.protect_panes {
+            if unit.is_none() {
+                unit = pane_unit(Duration::from_secs(3));
+            }
+            match unit.as_deref() {
+                Some(u) => match systemd::protect_unit(u) {
+                    Ok(()) => {
+                        log::info!("session {}: asked systemd-oomd to avoid {u}", s.short_id())
+                    }
+                    Err(e) => log::warn!("session {}: protect_panes: {e}", s.short_id()),
+                },
+                None => log::warn!(
+                    "session {}: protect_panes: the pane never got a scope of its own",
+                    s.short_id()
+                ),
+            }
+        }
+        if let Err(e) = self.db.set_launch_info(
+            &s.id,
+            launch_gen,
+            info.server_start,
+            server_unit.as_deref(),
+            unit.as_deref(),
+        ) {
+            log::warn!("session {}: recording launch facts: {e}", s.short_id());
+        }
     }
 
     /// Start a stopped session. Claude sessions resume their conversation
@@ -393,14 +623,24 @@ impl Context {
                 s.short_id()
             )));
         }
-        let snap = self.tmux.list_panes()?;
+        // Records how the previous launch ended (and reaps its dead pane)
+        // before anything is relaunched.
+        let (snap, mut killed) = self.refresh()?;
+        let s = self.get_session(id)?;
         if let Some(p) = snap.get(&s.tmux_session) {
             if !p.dead {
                 return Err(Error::AlreadyRunning(s.title.clone()));
             }
-            // A failed pane kept for diagnostics: clear it before relaunching.
-            self.tmux.kill_session(&s.tmux_session)?;
+            // A dead pane whose end was recorded earlier: clear it.
+            killed |= self.tmux.kill_session(&s.tmux_session)?;
         }
+        // Killing the server's last session ends the server: ask again, so
+        // a new server is started the configured way (its own scope).
+        let server_running = if killed && snap.server_running {
+            self.tmux.server_running()?
+        } else {
+            snap.server_running
+        };
         if !Path::new(&s.path).is_dir() {
             let msg = format!("working directory {} no longer exists", s.path);
             self.db.set_status(
@@ -467,27 +707,55 @@ impl Context {
             Some(detail),
             now,
         )?;
-        let res = self.tmux.new_session(&NewSessionSpec {
-            name: &s.tmux_session,
-            cwd: &spec.cwd,
-            env: &spec.env,
-            argv: &spec.argv,
-            width: self.config.tmux.width,
-            height: self.config.tmux.height,
-            server_conf: Some(&conf),
-        });
-        if let Err(e) = res {
-            let msg = format!("launch failed: {e}");
-            log::error!("session {} ({}): {msg}", s.short_id(), s.title);
-            self.db.set_status(
-                &s.id,
-                Status::Error,
-                StatusSource::System,
-                Some(&msg),
-                now_ms(),
-            )?;
-            return Err(e.into());
-        }
+        let before = self.server_options().runtime_commands();
+        let res = self.create_tmux_session(
+            &NewSessionSpec {
+                name: &s.tmux_session,
+                cwd: &spec.cwd,
+                env: &spec.env,
+                argv: &spec.argv,
+                width: self.config.tmux.width,
+                height: self.config.tmux.height,
+                server_conf: Some(&conf),
+                wrap: &[],
+                before: &before,
+            },
+            server_running,
+        );
+        let info = match res {
+            Ok(info) => info,
+            Err(e) => {
+                log::error!("session {} ({}): launch failed: {e}", s.short_id(), s.title);
+                let now = now_ms();
+                let verdict = death::classify(
+                    &death::PaneEnd::LaunchFailed {
+                        error: e.to_string(),
+                    },
+                    &death::LaunchFacts {
+                        started_at: Some(now),
+                        ..death::LaunchFacts::default()
+                    },
+                    None,
+                    now,
+                );
+                self.db.record_death(
+                    &NewDeath {
+                        session_id: &s.id,
+                        launch_gen,
+                        verdict: &verdict,
+                        started_at: Some(now),
+                        detected_at: now,
+                        tail: None,
+                        unit: None,
+                        server_unit: None,
+                        set_status: true,
+                    },
+                    None,
+                )?;
+                return Err(e);
+            }
+        };
+        self.after_launch(&s, launch_gen, &info);
         log::info!(
             "started session {} ({}) mode={:?} argv={:?}",
             s.short_id(),
@@ -513,18 +781,19 @@ impl Context {
         }
     }
 
-    /// Stop a session (kills its tmux session). Idempotent.
+    /// Stop a session (kills its tmux session). It is no longer meant to be
+    /// running (`recover` leaves it alone). Idempotent.
     pub fn stop_session(&self, id: &str) -> Result<Session> {
+        self.get_session(id)?;
+        // A launch that already ended keeps its own death record.
+        if let Err(e) = self.refresh() {
+            log::warn!("stop: status pass failed: {e}");
+        }
         let s = self.get_session(id)?;
         let killed = self.tmux.kill_session(&s.tmux_session)?;
-        if killed || s.status.is_live() {
-            self.db.set_status(
-                &s.id,
-                Status::Stopped,
-                StatusSource::User,
-                Some("stopped by user"),
-                now_ms(),
-            )?;
+        if killed || s.status.is_live() || s.launch_open() || s.desired_running {
+            self.db
+                .mark_stopped_by_user(&s.id, "stopped by user", now_ms())?;
             log::info!("stopped session {} ({})", s.short_id(), s.title);
         }
         self.get_session(id)
@@ -532,6 +801,9 @@ impl Context {
 
     /// Stop (if running) and start again; claude resumes its conversation.
     pub fn restart_session(&self, id: &str) -> Result<Session> {
+        self.get_session(id)?;
+        // Record a launch that already ended before its pane is killed.
+        self.refresh()?;
         let s = self.get_session(id)?;
         self.tmux.kill_session(&s.tmux_session)?;
         self.db.add_event(Some(&s.id), "restart", None, now_ms())?;
@@ -679,18 +951,48 @@ impl Context {
         Ok(from)
     }
 
-    /// Last `lines` lines of the session's pane (also works for a dead pane
-    /// kept after a failure).
+    /// Last `lines` lines of a tmux session's active pane, by tmux session
+    /// name. A missing session or server is [`Error::NotRunning`].
+    pub fn capture_tmux(&self, tmux_name: &str, lines: usize, escapes: bool) -> Result<String> {
+        capture_tmux(&self.tmux, tmux_name, lines, escapes)
+    }
+
+    /// Last `lines` lines of the session's pane. When the session is not
+    /// running, the last lines recorded when its last launch ended (up to
+    /// [`death::TAIL_LINES`]); [`Error::NotRunning`] if there are none.
     pub fn capture_output(&self, id: &str, lines: usize, escapes: bool) -> Result<String> {
         let s = self.get_session(id)?;
-        match self.tmux.capture_pane(&s.tmux_session, lines, escapes) {
-            Ok(t) => Ok(t),
-            Err(
-                crate::core::tmux::TmuxError::SessionNotFound(_)
-                | crate::core::tmux::TmuxError::NoServer(_),
-            ) => Err(Error::NotRunning(s.title)),
-            Err(e) => Err(e.into()),
+        match capture_tmux(&self.tmux, &s.tmux_session, lines, escapes) {
+            Err(Error::NotRunning(_)) => match self.last_tail(&s.id)? {
+                Some(t) => {
+                    let all: Vec<&str> = t.lines().collect();
+                    Ok(all[all.len().saturating_sub(lines)..].join("\n"))
+                }
+                None => Err(Error::NotRunning(s.title)),
+            },
+            other => other,
         }
+    }
+
+    /// The pane output recorded with the session's newest death record.
+    pub fn last_tail(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .deaths_for(id, 1)?
+            .into_iter()
+            .next()
+            .and_then(|d| d.tail)
+            .filter(|t| !t.trim().is_empty()))
+    }
+
+    /// Death records of a session, newest first.
+    pub fn deaths(&self, id: &str, limit: usize) -> Result<Vec<DeathRecord>> {
+        self.db.deaths_for(id, limit)
+    }
+
+    /// Persist a group's collapsed flag (TUI). Unknown groups are ignored.
+    pub fn set_group_collapsed(&self, name: &str, collapsed: bool) -> Result<bool> {
+        self.db.set_group_collapsed(name, collapsed)
     }
 
     /// Attach the terminal to a running session (blocks until detach), then

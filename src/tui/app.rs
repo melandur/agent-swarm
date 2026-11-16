@@ -15,7 +15,9 @@ use ratatui::layout::Rect;
 use ratatui::text::Line;
 
 use crate::core::config::Config;
+use crate::core::death::DeathRecord;
 use crate::core::model::{Group, Session, Status};
+use crate::core::recover::RecoverSummary;
 use crate::core::tmux::{PaneInfo, TmuxSnapshot};
 use crate::tui::input::TextInput;
 use crate::tui::layout;
@@ -72,6 +74,10 @@ pub struct Settings {
     /// Working directory of the TUI (default path for new sessions).
     pub cwd: Option<String>,
     pub detach_key: String,
+    /// `-g/--group`: only this group is shown; new sessions default to it.
+    pub scope_group: Option<String>,
+    /// `NO_COLOR` is set: draw without colours (modifiers stay).
+    pub no_color: bool,
 }
 
 impl Settings {
@@ -94,7 +100,15 @@ impl Settings {
                 .ok()
                 .map(|p| p.to_string_lossy().into_owned()),
             detach_key: config.tmux.detach_key.clone(),
+            scope_group: None,
+            no_color: crate::core::util::no_color(),
         }
+    }
+
+    fn in_scope(&self, s: &Session) -> bool {
+        self.scope_group
+            .as_ref()
+            .is_none_or(|g| s.group.as_ref() == Some(g))
     }
 }
 
@@ -112,6 +126,10 @@ pub struct StatusUpdate {
     /// The pass itself failed (database error, ...).
     pub error: Option<String>,
     pub elapsed: Duration,
+    /// The newest death record of each session (no tails).
+    pub deaths: Option<HashMap<String, DeathRecord>>,
+    /// What `recover` would restart (the banner).
+    pub recover: Option<RecoverSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,6 +149,8 @@ pub struct PreviewUpdate {
     pub captured_at_ms: i64,
     /// Number of lines requested.
     pub lines: usize,
+    /// The lines were recorded when the session ended (it is not running).
+    pub recorded: bool,
 }
 
 /// A new-session request (converted to [`crate::core::NewSession`] by the
@@ -143,6 +163,8 @@ pub struct AddRequest {
     pub tool: String,
     pub account: Option<String>,
     pub start: bool,
+    /// Parent session id (a child created with `c`).
+    pub parent: Option<String>,
 }
 
 /// Mutating operations, run off the UI thread.
@@ -171,6 +193,10 @@ pub enum Action {
     },
     /// Delete a group; its sessions become ungrouped.
     DeleteGroup(String),
+    /// `agent-swarm recover` (optionally for one group).
+    Recover {
+        group: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,6 +247,10 @@ pub enum Msg {
     WorkerDied(String),
     /// A timer deadline passed (see [`App::next_deadline`]).
     Tick,
+    /// SIGTERM, SIGHUP or SIGINT arrived: quit (restoring the terminal).
+    Signal(i32),
+    /// Progress of a long action (recover), shown in the status line.
+    Progress(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,6 +271,8 @@ pub enum ConfirmKind {
     Delete(String),
     DeleteGroup(String),
     StartAttach(String),
+    /// Restart this many sessions (recover).
+    Recover(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -312,6 +344,8 @@ pub struct NewForm {
     pub focus: NewField,
     pub error: Option<String>,
     pub busy: Option<u64>,
+    /// Create the session as a child of this one: (id, title).
+    pub parent: Option<(String, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -386,6 +420,8 @@ pub struct PreviewEntry {
     pub activity: i64,
     pub captured_at_ms: i64,
     pub requested: usize,
+    /// Lines recorded when the session ended (not a live capture).
+    pub recorded: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -412,8 +448,19 @@ enum Fallback {
 #[derive(Debug)]
 pub struct App {
     pub settings: Settings,
-    /// Non-archived sessions in database order (group, creation time).
+    /// The sessions the list can show, in database order (group, creation
+    /// time): non-archived ones, plus archived ones while `show_archived`.
     pub sessions: Vec<Session>,
+    /// Every session of the last status pass (within the group scope).
+    pub all_sessions: Vec<Session>,
+    /// Archived sessions are listed too (toggle `A`).
+    pub show_archived: bool,
+    /// Newest death record per session.
+    pub deaths: HashMap<String, DeathRecord>,
+    /// What `recover` would restart (banner, key `v`).
+    pub recover: RecoverSummary,
+    /// The signal that ended the TUI, if one did.
+    pub exit_signal: Option<i32>,
     pub groups: Vec<Group>,
     pub snapshot: Option<TmuxSnapshot>,
     pub tmux_error: Option<String>,
@@ -452,6 +499,11 @@ impl App {
         App {
             settings,
             sessions: Vec::new(),
+            all_sessions: Vec::new(),
+            show_archived: false,
+            deaths: HashMap::new(),
+            recover: RecoverSummary::default(),
+            exit_signal: None,
             groups: Vec::new(),
             snapshot: None,
             tmux_error: None,
@@ -500,6 +552,29 @@ impl App {
 
     pub fn session(&self, id: &str) -> Option<&Session> {
         self.sessions.iter().find(|s| s.id == id)
+    }
+
+    /// How the session's current (last) launch ended, if it did.
+    pub fn last_death(&self, s: &Session) -> Option<&DeathRecord> {
+        self.deaths
+            .get(&s.id)
+            .filter(|d| d.launch_gen == s.launch_gen && !s.status.is_live())
+    }
+
+    /// Non-archived sessions in scope (what counts and summaries show).
+    pub fn active_sessions(&self) -> impl Iterator<Item = &Session> {
+        self.sessions.iter().filter(|s| s.archived_at.is_none())
+    }
+
+    /// Rebuild `sessions` from `all_sessions` for the archived toggle.
+    fn refilter(&mut self) {
+        let show = self.show_archived;
+        self.sessions = self
+            .all_sessions
+            .iter()
+            .filter(|s| show || s.archived_at.is_none())
+            .cloned()
+            .collect();
     }
 
     pub fn selected_row(&self) -> Option<&Row> {
@@ -634,6 +709,11 @@ impl App {
                 self.flash(text, Level::Error);
             }
             Msg::Tick => {}
+            Msg::Signal(sig) => {
+                self.exit_signal = Some(sig);
+                fx.push(Effect::Quit);
+            }
+            Msg::Progress(text) => self.flash(text, Level::Info),
         }
         if self.flash.as_ref().is_some_and(|f| f.until <= now.mono) {
             self.flash = None;
@@ -681,6 +761,7 @@ impl App {
                 collapsed: &self.collapsed,
                 filter: &self.filter,
                 status: self.status_filter,
+                archived: self.show_archived,
             },
         );
         let last = self.rows.len().saturating_sub(1);
@@ -751,22 +832,39 @@ impl App {
                 .as_ref()
                 .is_none_or(|o| o.server_running != n.server_running || o.sessions != n.sessions)
         });
+        let scope = self.settings.scope_group.clone();
+        let sessions: Option<Vec<Session>> = u.sessions.map(|v| {
+            v.into_iter()
+                .filter(|s| self.settings.in_scope(s))
+                .collect()
+        });
+        let groups: Option<Vec<Group>> = u.groups.map(|g| {
+            g.into_iter()
+                .filter(|g| scope.as_ref().is_none_or(|s| *s == g.name))
+                .collect()
+        });
         let changed = first
             || u.error != self.pass_error
             || u.tmux_error != self.tmux_error
             || snapshot_changed
-            || u.groups.as_ref().is_some_and(|g| *g != self.groups)
-            || u.sessions.as_ref().is_some_and(|new| {
-                !new.iter()
-                    .filter(|s| s.archived_at.is_none())
-                    .eq(self.sessions.iter())
-            });
+            || groups.as_ref().is_some_and(|g| *g != self.groups)
+            || sessions
+                .as_ref()
+                .is_some_and(|new| *new != self.all_sessions)
+            || u.deaths.as_ref().is_some_and(|d| *d != self.deaths)
+            || u.recover.is_some_and(|r| r != self.recover);
         if !changed {
             return;
         }
         self.pass_error = u.error;
         self.tmux_error = u.tmux_error;
-        if let Some(groups) = u.groups {
+        if let Some(d) = u.deaths {
+            self.deaths = d;
+        }
+        if let Some(r) = u.recover {
+            self.recover = r;
+        }
+        if let Some(groups) = groups {
             for g in &groups {
                 if self.known_groups.insert(g.name.clone()) && g.collapsed {
                     self.collapsed.insert(Some(g.name.clone()));
@@ -774,11 +872,9 @@ impl App {
             }
             self.groups = groups;
         }
-        if let Some(sessions) = u.sessions {
-            self.sessions = sessions
-                .into_iter()
-                .filter(|s| s.archived_at.is_none())
-                .collect();
+        if let Some(sessions) = sessions {
+            self.all_sessions = sessions;
+            self.refilter();
             let ids: HashSet<&str> = self.sessions.iter().map(|s| s.id.as_str()).collect();
             self.preview.cache.retain(|id, _| ids.contains(id.as_str()));
         }
@@ -812,7 +908,14 @@ impl App {
         };
         let pane = self.pane(s);
         if pane.is_none() && !s.status.is_live() {
-            return false; // stopped: nothing to capture
+            // Ended: nothing to capture, but the lines recorded when it
+            // ended can be shown (fetched once per death).
+            return self.last_death(s).is_some_and(|d| {
+                self.preview
+                    .cache
+                    .get(id)
+                    .is_none_or(|e| !e.recorded || e.captured_at_ms < d.detected_at)
+            });
         }
         let activity = pane.map_or(0, |p| p.activity);
         // The activity stamp comes from the last status pass, so it lags by
@@ -914,6 +1017,7 @@ impl App {
                 activity: p.activity,
                 captured_at_ms: p.captured_at_ms,
                 requested: p.lines,
+                recorded: p.recorded,
             },
         );
         if self.preview.cache.len() > PREVIEW_CACHE_MAX {
@@ -1102,7 +1206,19 @@ impl App {
             KeyCode::Char('l') | KeyCode::Right => self.expand_selected(fx),
             KeyCode::Char(' ') => self.toggle_selected_group(fx),
             KeyCode::Enter => self.enter(fx),
-            KeyCode::Char('n') => self.open_new(),
+            KeyCode::Char('n') => self.open_new(None),
+            KeyCode::Char('c') => match self.selected_session() {
+                Some(s) => {
+                    let parent = (s.id.clone(), s.title.clone());
+                    self.open_new(Some(parent));
+                }
+                None => self.flash(
+                    "select the session that should be the parent".into(),
+                    Level::Info,
+                ),
+            },
+            KeyCode::Char('A') => self.toggle_archived(),
+            KeyCode::Char('v') => self.open_recover(),
             KeyCode::Char('s') => self.session_action(Action::Start, "start", "starting", fx),
             KeyCode::Char('x') => self.session_action(Action::Stop, "stop", "stopping", fx),
             KeyCode::Char('r') => {
@@ -1124,6 +1240,46 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn toggle_archived(&mut self) {
+        self.show_archived = !self.show_archived;
+        let n = self
+            .all_sessions
+            .iter()
+            .filter(|s| s.archived_at.is_some())
+            .count();
+        self.refilter();
+        self.rebuild(self.selected_key(), Fallback::Clamp);
+        let text = if self.show_archived {
+            format!("showing archived sessions ({n})")
+        } else {
+            "archived sessions hidden".to_string()
+        };
+        self.flash(text, Level::Info);
+    }
+
+    /// Key `v`: confirm, then restart what `recover` would restart.
+    fn open_recover(&mut self) {
+        let n = self.recover.count;
+        if n == 0 {
+            self.flash("nothing to recover".into(), Level::Info);
+            return;
+        }
+        let what = if self.recover.after_server_exit {
+            "were running before the last server exit"
+        } else {
+            "should be running but are not"
+        };
+        self.mode = Mode::Dialog(Dialog::Confirm(Confirm {
+            kind: ConfirmKind::Recover(n),
+            title: "Recover sessions".into(),
+            message: format!(
+                "{n} session(s) {what}. Restart them one at a time (Claude resumes its \
+                 conversation)? Sessions that died within 15 s twice in a row stay stopped."
+            ),
+            default_yes: true,
+        }));
     }
 
     fn cycle_status(&mut self, step: usize) {
@@ -1294,7 +1450,9 @@ impl App {
 
     // ----- dialogs ------------------------------------------------------------
 
-    fn open_new(&mut self) {
+    /// The new-session dialog; with `parent` (id, title) the new session is
+    /// created as that session's child.
+    fn open_new(&mut self, parent: Option<(String, String)>) {
         let sel = self.selected_session();
         let path = sel
             .map(|s| s.path.clone())
@@ -1304,7 +1462,8 @@ impl App {
         let group = match self.selected_row() {
             Some(Row::Group { name, .. }) => name.clone(),
             _ => sel.and_then(|s| s.group.clone()),
-        };
+        }
+        .or_else(|| self.settings.scope_group.clone());
         let tool = self
             .settings
             .tools
@@ -1321,6 +1480,7 @@ impl App {
             focus: NewField::Path,
             error: None,
             busy: None,
+            parent,
         }));
     }
 
@@ -1448,6 +1608,11 @@ impl App {
                     Some((&id, "starting")),
                     fx,
                 );
+            }
+            ConfirmKind::Recover(n) => {
+                let group = self.settings.scope_group.clone();
+                self.run(Action::Recover { group }, "recover".into(), None, fx);
+                self.flash(format!("recovering {n} session(s)…"), Level::Info);
             }
         }
     }
@@ -1585,6 +1750,7 @@ impl App {
                             .checked_sub(1)
                             .and_then(|i| self.settings.accounts.get(i).cloned()),
                         start: f.start,
+                        parent: f.parent.as_ref().map(|(id, _)| id.clone()),
                     };
                     let label = "create session".to_string();
                     let id = self.run(Action::Add(req), label, None, fx);

@@ -25,7 +25,15 @@ pub mod view;
 
 use crate::core::Context;
 
-/// Run the TUI (blocks until the user quits). Needs a terminal.
-pub fn run(ctx: Context) -> anyhow::Result<()> {
-    runtime::run(ctx)
+/// Options of the TUI (`agent-swarm [-g <group>]`).
+#[derive(Debug, Clone, Default)]
+pub struct TuiOptions {
+    /// Show only this group; new sessions default to it.
+    pub group: Option<String>,
+}
+
+/// Run the TUI (blocks until the user quits). Needs a terminal. Returns
+/// the signal that ended it, if one did.
+pub fn run(ctx: Context, opts: TuiOptions) -> anyhow::Result<Option<i32>> {
+    runtime::run(ctx, opts)
 }

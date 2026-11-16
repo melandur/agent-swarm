@@ -964,6 +964,13 @@ fn plan(
             last_activity_at: d.last_activity_at,
             archived_at: d.archived_at,
             launch_gen: 0,
+            desired_running: false,
+            ended_gen: 0,
+            started_at: None,
+            launch_boot_id: None,
+            launch_server_start: None,
+            launch_unit: None,
+            launch_server_unit: None,
         };
         e.action = Action::Imported;
         e.title = Some(title);

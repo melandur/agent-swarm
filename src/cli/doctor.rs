@@ -202,6 +202,8 @@ pub fn run(json: bool, reset_perf: bool) -> Result<ExitCode> {
         ),
     );
 
+    server_checks(&ctx, &config, &mut add);
+
     match ctx.status_pass_dry() {
         Ok(r) => {
             let n = r.sessions.len();
@@ -223,9 +225,29 @@ pub fn run(json: bool, reset_perf: bool) -> Result<ExitCode> {
                     ),
                 ),
             }
+            if let Some(snap) = &r.snapshot {
+                let down = crate::core::recover::wanted_but_down(&r.sessions, snap, None);
+                if !down.is_empty() {
+                    add(
+                        "recover",
+                        Level::Warn,
+                        format!(
+                            "{} session(s) were meant to be running but are not ({}); \
+                             `agent-swarm recover --dry-run` shows them",
+                            down.len(),
+                            down.iter()
+                                .take(5)
+                                .map(|s| s.title.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ),
+                    );
+                }
+            }
         }
         Err(e) => add("status pass", Level::Fail, e.to_string()),
     }
+    death_checks(&ctx, &mut add);
     add(
         "inbox",
         Level::Info,
@@ -275,6 +297,153 @@ pub fn run(json: bool, reset_perf: bool) -> Result<ExitCode> {
     finish(json, &checks, &metrics)
 }
 
+/// Where the tmux server lives (cgroup, OOM preference), how a new one
+/// would be started, and whether panes got scopes of their own.
+fn server_checks(
+    ctx: &Context,
+    config: &Config,
+    add: &mut impl FnMut(&'static str, Level, String),
+) {
+    use crate::core::systemd;
+    let plan = ctx.server_launch_plan();
+    let how = match (&plan.error, plan.mode, &plan.unit, &plan.note) {
+        (Some(e), _, _, _) => (Level::Fail, e.clone()),
+        (None, crate::core::config::LaunchAs::Scope, Some(u), _) => (
+            Level::Ok,
+            format!(
+                "launch_as = \"{}\": a new server starts in its own scope {u} \
+                 (ManagedOOMPreference=avoid)",
+                config.tmux.launch_as.as_str()
+            ),
+        ),
+        (None, _, _, Some(n)) => (Level::Info, n.clone()),
+        _ => (Level::Info, "the server starts directly".into()),
+    };
+    add("server launch", how.0, how.1);
+    let info = match ctx.tmux.server_info() {
+        Ok(Some(i)) => i,
+        Ok(None) => return,
+        Err(e) => {
+            add("server cgroup", Level::Warn, e.to_string());
+            return;
+        }
+    };
+    let (pid, _start) = info;
+    let Some(cg) = systemd::cgroup_of(pid) else {
+        add(
+            "server cgroup",
+            Level::Info,
+            format!("server pid {pid}: cgroup not readable"),
+        );
+        return;
+    };
+    let unit = systemd::unit_of_cgroup(&cg);
+    let pref = systemd::is_unit_name(&unit)
+        .then(|| systemd::unit_property(&unit, "ManagedOOMPreference"))
+        .flatten()
+        .unwrap_or_else(|| "?".into());
+    let xattr = systemd::oomd_xattr(&cg)
+        .map(|x| format!(", cgroup xattrs: {x}"))
+        .unwrap_or_default();
+    let own = unit.starts_with("agent-swarm-tmux-");
+    let (level, hint) = if own {
+        (Level::Ok, String::new())
+    } else if unit.starts_with("tmux-spawn-") {
+        (
+            Level::Warn,
+            " (inside a tmux pane's scope: if that pane's scope is stopped or OOM-killed, every \
+             session dies; stop all sessions so the next start uses its own scope)"
+                .to_string(),
+        )
+    } else {
+        (
+            Level::Info,
+            " (not its own scope: the server shares the fate of this unit)".to_string(),
+        )
+    };
+    add(
+        "server cgroup",
+        level,
+        format!("pid {pid} in {unit} (ManagedOOMPreference={pref}{xattr}){hint}"),
+    );
+    // Panes that never got a scope of their own share the server's fate.
+    if let Ok(snap) = ctx.tmux.list_panes() {
+        let live: Vec<u32> = snap
+            .sessions
+            .values()
+            .filter(|p| !p.dead)
+            .filter_map(|p| p.pid)
+            .collect();
+        let shared = live
+            .iter()
+            .filter(|p| systemd::cgroup_of(**p).as_deref() == Some(cg.as_str()))
+            .count();
+        let level = if shared == 0 { Level::Ok } else { Level::Warn };
+        add(
+            "pane scopes",
+            level,
+            format!(
+                "{} live panes, {shared} sharing the server's cgroup; protect_panes = {}",
+                live.len(),
+                config.tmux.protect_panes
+            ),
+        );
+    }
+}
+
+/// Deaths in the last 24 h and 7 days, grouped by cause.
+fn death_checks(ctx: &Context, add: &mut impl FnMut(&'static str, Level, String)) {
+    if !ctx.db.has_deaths() {
+        add(
+            "deaths",
+            Level::Info,
+            "no death records yet (the database is migrated to schema v3 by the next command)"
+                .into(),
+        );
+        return;
+    }
+    let now = crate::core::util::now_ms();
+    for (name, window, label) in [
+        ("deaths 24h", 86_400_000i64, "last 24 h"),
+        ("deaths 7d", 7 * 86_400_000i64, "last 7 days"),
+    ] {
+        match ctx.db.death_counts_since(now - window) {
+            Ok(rows) if rows.is_empty() => {
+                add(name, Level::Ok, format!("no sessions ended in the {label}"))
+            }
+            Ok(rows) => {
+                let total: i64 = rows.iter().map(|r| r.1).sum();
+                let fast: i64 = rows.iter().map(|r| r.2).sum();
+                let parts: Vec<String> = rows
+                    .iter()
+                    .map(|(c, n, f)| {
+                        if *f > 0 {
+                            format!("{n} {} ({f} fast)", c.label())
+                        } else {
+                            format!("{n} {}", c.label())
+                        }
+                    })
+                    .collect();
+                let bad = rows.iter().any(|(c, _, _)| !c.is_clean());
+                add(
+                    name,
+                    if bad { Level::Warn } else { Level::Ok },
+                    format!(
+                        "{total} ended in the {label}: {}{}",
+                        parts.join(", "),
+                        if fast > 0 {
+                            format!("; {fast} within 15 s of starting")
+                        } else {
+                            String::new()
+                        }
+                    ),
+                );
+            }
+            Err(e) => add(name, Level::Warn, e.to_string()),
+        }
+    }
+}
+
 fn finish(json: bool, checks: &[Check], metrics: &[Metric]) -> Result<ExitCode> {
     let failed = checks.iter().any(|c| c.level == Level::Fail);
     if json {
@@ -288,7 +457,7 @@ fn finish(json: bool, checks: &[Check], metrics: &[Metric]) -> Result<ExitCode> 
                 Level::Warn => "WARN",
                 Level::Fail => "FAIL",
             };
-            println!("{tag}  {:<12} {}", c.name, c.message);
+            println!("{tag}  {:<13} {}", c.name, c.message);
         }
         if !metrics.is_empty() {
             println!("\ntimings (all processes, since last reset):");

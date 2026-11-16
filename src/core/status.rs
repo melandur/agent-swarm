@@ -9,9 +9,14 @@
 //!
 //! Liveness facts (tmux) vs. reported status (Claude hooks):
 //!
-//! * tmux session missing → `stopped` (exactly once; never respawned).
-//! * pane dead (the program exited with a failure and `remain-on-exit failed`
-//!   kept the pane) → `error` with the exit status; a clean exit → `stopped`.
+//! * The end of every launch is recorded exactly once, as a death record
+//!   ([`crate::core::death`]) written in the same compare-and-set as the
+//!   status change:
+//!   * pane dead (`remain-on-exit on` keeps every exited pane): exit status
+//!     0 → `stopped`, otherwise `error`; the last lines are captured and the
+//!     dead pane is then reaped (killed by pane id);
+//!   * tmux session missing → `stopped`, classified as session killed,
+//!     server exited or host rebooted. Never respawned.
 //! * pane alive:
 //!   * shell: foreground command is a shell → `idle`, else `running`;
 //!   * custom tool: window activity within the last few seconds → `running`,
@@ -24,13 +29,15 @@
 //!     creating the tmux session and updating the DB) is adopted after a
 //!     grace period.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use rusqlite::{Transaction, params};
 
-use crate::core::db::{self, Db, PendingWake};
+use crate::core::db::{self, Db, NewDeath, PendingWake};
+use crate::core::death::{self, DeathRecord, LaunchFacts, PaneEnd, Verdict};
 use crate::core::error::Result;
-use crate::core::model::{Session, Status, StatusSource, Tool};
+use crate::core::model::{Group, Session, Status, StatusSource, Tool};
 use crate::core::perf;
 use crate::core::tmux::{PaneInfo, Tmux, TmuxSnapshot, is_shell_command};
 use crate::core::util::{now_ms, short_id, truncate};
@@ -81,6 +88,43 @@ pub struct Change {
     pub detail: Option<String>,
     /// New `last_activity_at` (ms), if it should be written.
     pub last_activity_at: Option<i64>,
+    /// The launch ended: record it (and reap the dead pane, if any).
+    pub death: Option<PendingDeath>,
+    /// A live tmux session was adopted: reopen the launch.
+    pub reopen: bool,
+}
+
+/// A launch end found by [`reconcile`], to be recorded by the pass.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingDeath {
+    pub launch_gen: i64,
+    pub verdict: Verdict,
+    pub started_at: Option<i64>,
+    /// The dead pane (`%N`) to capture and then reap; `None` when the tmux
+    /// session is gone.
+    pub pane_id: Option<String>,
+    pub unit: Option<String>,
+    pub server_unit: Option<String>,
+    /// Last lines of the dead pane (filled in by the pass before writing).
+    pub tail: Option<String>,
+}
+
+/// Build the death for a row whose launch ended as `end`.
+fn pending_death(row: &Session, end: &PaneEnd, pane_id: Option<&str>, now: i64) -> PendingDeath {
+    let facts = LaunchFacts {
+        started_at: row.started_at,
+        boot_id: row.launch_boot_id.as_deref(),
+        server_start_s: row.launch_server_start,
+    };
+    PendingDeath {
+        launch_gen: row.launch_gen,
+        verdict: death::classify(end, &facts, crate::core::util::boot_id(), now),
+        started_at: row.started_at,
+        pane_id: pane_id.map(str::to_string),
+        unit: row.launch_unit.clone(),
+        server_unit: row.launch_server_unit.clone(),
+        tail: None,
+    }
 }
 
 /// Derive the status of a live pane for tools without hooks.
@@ -112,26 +156,61 @@ pub fn reconcile(
     opts: &ReconcileOptions,
 ) -> Vec<Change> {
     let mut out = Vec::new();
+    // The launch's end has not been recorded yet. A live status without an
+    // open launch (rows from before death records) counts too.
+    let is_open = |row: &Session| row.launch_open() || row.status.is_live();
+    // Open launches whose tmux session vanished, per server they ran on:
+    // several at once means the server went away under them.
+    let mut vanished: HashMap<Option<i64>, usize> = HashMap::new();
+    for row in rows {
+        if is_open(row) && snap.get(&row.tmux_session).is_none() {
+            *vanished.entry(row.launch_server_start).or_insert(0) += 1;
+        }
+    }
     for row in rows {
         let pane = snap.get(&row.tmux_session);
         let age = now - row.status_updated_at;
+        let open = is_open(row);
+        let mut death: Option<PendingDeath> = None;
+        let mut reopen = false;
         let target: Option<(Status, Option<String>)> = match pane {
             None => match row.status {
-                Status::Stopped | Status::Error => None,
                 Status::Starting if age < opts.starting_grace_ms => None,
-                _ => Some((Status::Stopped, Some("tmux session gone".into()))),
+                _ if open => {
+                    let end = PaneEnd::Missing {
+                        server_running: snap.server_running,
+                        server_start_s: snap.server_start,
+                        with_others: vanished
+                            .get(&row.launch_server_start)
+                            .is_some_and(|n| *n > 1),
+                    };
+                    let d = pending_death(row, &end, None, now);
+                    let t = (d.verdict.status, Some(d.verdict.detail.clone()));
+                    death = Some(d);
+                    Some(t)
+                }
+                _ => None,
             },
             Some(p) if p.dead => {
-                let code = p.dead_status.unwrap_or(0);
-                let (st, detail) = if code == 0 {
-                    (Status::Stopped, "process exited".to_string())
-                } else {
-                    (Status::Error, format!("process exited with status {code}"))
+                let end = PaneEnd::Exited {
+                    status: p.dead_status,
+                    signal: p.dead_signal,
+                    dead_time_s: p.dead_time,
                 };
-                (row.status != st).then_some((st, Some(detail)))
+                let d = pending_death(row, &end, Some(&p.pane_id), now);
+                let t = (d.verdict.status, Some(d.verdict.detail.clone()));
+                if open {
+                    death = Some(d);
+                    Some(t)
+                } else {
+                    // Already recorded (the reap failed or raced): only fix
+                    // the status if it disagrees.
+                    (row.status != t.0).then_some(t)
+                }
             }
             Some(p) => match row.status {
                 Status::Stopped => (age >= opts.adopt_grace_ms).then(|| {
+                    reopen = true;
                     (
                         derived_live_status(&row.tool, p, now, opts),
                         Some("adopted live tmux session".into()),
@@ -139,6 +218,7 @@ pub fn reconcile(
                 }),
                 Status::Error if row.status_source == StatusSource::Tmux => {
                     (age >= opts.adopt_grace_ms).then(|| {
+                        reopen = true;
                         (
                             derived_live_status(&row.tool, p, now, opts),
                             Some("adopted live tmux session".into()),
@@ -187,6 +267,8 @@ pub fn reconcile(
                 to: Some(to),
                 detail,
                 last_activity_at: pane_activity_ms.filter(|a| *a > prev_activity),
+                death,
+                reopen,
             }),
             None => {
                 if let Some(a) = pane_activity_ms {
@@ -200,6 +282,8 @@ pub fn reconcile(
                             to: None,
                             detail: None,
                             last_activity_at: Some(a),
+                            death: None,
+                            reopen: false,
                         });
                     }
                 }
@@ -209,12 +293,73 @@ pub fn reconcile(
     out
 }
 
+/// Pane units to remember: rows whose open launch has a live pane but no
+/// recorded unit yet, once the pane had time to move into its own scope
+/// (tmux does that asynchronously). Reads `/proc`, only for those rows (so
+/// normally for none). Returns (session id, launch gen, unit).
+pub fn units_to_record(
+    rows: &[Session],
+    snap: &TmuxSnapshot,
+    now: i64,
+) -> Vec<(String, i64, String)> {
+    let mut out = Vec::new();
+    for row in rows {
+        if row.launch_unit.is_some()
+            || !row.launch_open()
+            || row.archived_at.is_some()
+            || row.started_at.is_some_and(|s| now - s < UNIT_SETTLE_MS)
+        {
+            continue;
+        }
+        let Some(pid) = snap
+            .get(&row.tmux_session)
+            .filter(|p| !p.dead)
+            .and_then(|p| p.pid)
+        else {
+            continue;
+        };
+        // "" = checked, but unknown (no cgroup v2): never read again for
+        // this launch. A unit equal to the server's means the pane never
+        // got a scope of its own (doctor reports that).
+        let unit = crate::core::systemd::unit_of_pid(pid).unwrap_or_default();
+        out.push((row.id.clone(), row.launch_gen, unit));
+    }
+    out
+}
+
+/// How long after a start the pane's unit is looked up.
+const UNIT_SETTLE_MS: i64 = 2_000;
+
 /// Apply changes with compare-and-set; returns the changes that applied.
+/// A change with a death records it (status, closed launch, death row) in
+/// the same compare-and-set.
 pub fn apply_changes_tx(tx: &Transaction<'_>, changes: &[Change], now: i64) -> Result<Vec<Change>> {
     let mut applied = Vec::with_capacity(changes.len());
     for c in changes {
-        let n = match c.to {
-            Some(to) => tx
+        let n = match (&c.death, c.to) {
+            (Some(d), _) => {
+                let won = db::record_death_tx(
+                    tx,
+                    &NewDeath {
+                        session_id: &c.session_id,
+                        launch_gen: d.launch_gen,
+                        verdict: &d.verdict,
+                        started_at: d.started_at,
+                        detected_at: now,
+                        tail: d.tail.as_deref(),
+                        unit: d.unit.as_deref(),
+                        server_unit: d.server_unit.as_deref(),
+                        set_status: true,
+                    },
+                    Some(c.expected_rev),
+                )?;
+                if won && c.last_activity_at.is_some() {
+                    tx.prepare_cached("UPDATE sessions SET last_activity_at = ?2 WHERE id = ?1")?
+                        .execute(params![c.session_id, c.last_activity_at])?;
+                }
+                usize::from(won)
+            }
+            (None, Some(to)) => tx
                 .prepare_cached(
                     "UPDATE sessions SET status = ?3, status_source = 'tmux', status_detail = ?4, \
                      status_updated_at = ?5, status_rev = status_rev + 1, \
@@ -229,7 +374,7 @@ pub fn apply_changes_tx(tx: &Transaction<'_>, changes: &[Change], now: i64) -> R
                     now,
                     c.last_activity_at
                 ])?,
-            None => tx
+            (None, None) => tx
                 .prepare_cached(
                     "UPDATE sessions SET last_activity_at = ?3 WHERE id = ?1 AND status_rev = ?2",
                 )?
@@ -242,14 +387,23 @@ pub fn apply_changes_tx(tx: &Transaction<'_>, changes: &[Change], now: i64) -> R
             );
             continue;
         }
+        if c.reopen {
+            tx.prepare_cached(
+                "UPDATE sessions SET ended_gen = MIN(ended_gen, launch_gen - 1) WHERE id = ?1",
+            )?
+            .execute([&c.session_id])?;
+        }
         if let Some(to) = c.to {
-            db::insert_event_tx(
-                tx,
-                Some(&c.session_id),
-                &format!("status:{to}"),
-                c.detail.as_deref(),
-                now,
-            )?;
+            if c.death.is_none() {
+                // (record_death_tx logged the status event already)
+                db::insert_event_tx(
+                    tx,
+                    Some(&c.session_id),
+                    &format!("status:{to}"),
+                    c.detail.as_deref(),
+                    now,
+                )?;
+            }
             log::info!(
                 "session {} ({}) {} -> {}{}",
                 short_id(&c.session_id),
@@ -262,7 +416,11 @@ pub fn apply_changes_tx(tx: &Transaction<'_>, changes: &[Change], now: i64) -> R
                     .unwrap_or_default()
             );
             if let Some(parent) = &c.parent_id {
-                if matches!(to, Status::Stopped | Status::Error) {
+                // A recorded death always reaches the parent (also when a
+                // hook had already set the status, e.g. SessionEnd).
+                if matches!(to, Status::Stopped | Status::Error)
+                    && (c.from != to || c.death.is_some())
+                {
                     let body = format!(
                         "child {} ({}) is {}{}",
                         c.title,
@@ -302,7 +460,7 @@ pub fn apply_changes_tx(tx: &Transaction<'_>, changes: &[Change], now: i64) -> R
 }
 
 /// Result of one status pass.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct PassReport {
     /// All sessions (including archived) with the applied changes folded in.
     pub sessions: Vec<Session>,
@@ -313,6 +471,27 @@ pub struct PassReport {
     /// Set when the tmux call failed (timeout, missing binary, ...).
     pub tmux_error: Option<String>,
     pub elapsed: Duration,
+    /// Groups, when asked for ([`PassExtras::groups`]).
+    pub groups: Option<Vec<Group>>,
+    /// The newest death record of each session (without tails), when asked
+    /// for ([`PassExtras::last_deaths`]).
+    pub last_deaths: Option<HashMap<String, DeathRecord>>,
+}
+
+impl PassReport {
+    /// Deaths this pass recorded.
+    pub fn deaths(&self) -> impl Iterator<Item = (&Change, &PendingDeath)> {
+        self.changes
+            .iter()
+            .filter_map(|c| c.death.as_ref().map(|d| (c, d)))
+    }
+}
+
+/// Extra reads a front end wants with a pass (the TUI asks for both).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PassExtras {
+    pub groups: bool,
+    pub last_deaths: bool,
 }
 
 /// Runs status passes against one DB connection and tmux socket.
@@ -330,35 +509,54 @@ impl<'a> StatusEngine<'a> {
     /// One pass. The DB is read *before* tmux so the snapshot is never older
     /// than the rows it is compared with. Archived sessions are not
     /// reconciled (they stay as they are), but are part of the report.
+    ///
+    /// One tmux call (`list-panes -a`) in the steady state. When launches
+    /// ended with a dead pane, two more: one capturing the dead panes' last
+    /// lines, one reaping them after their deaths were recorded.
     pub fn pass(&self) -> Result<PassReport> {
-        self.run(true)
+        self.run(true, PassExtras::default())
+    }
+
+    /// [`StatusEngine::pass`] plus extra reads (groups, last deaths).
+    pub fn pass_with(&self, extras: PassExtras) -> Result<PassReport> {
+        self.run(true, extras)
     }
 
     /// A pass that writes nothing: `changes` are the changes a real pass
     /// would try to apply (folded into `sessions`), no inbox items are
-    /// posted. Used by `doctor`.
+    /// posted, no pane is captured or reaped. Used by `doctor`.
     pub fn dry_pass(&self) -> Result<PassReport> {
-        self.run(false)
+        self.run(false, PassExtras::default())
     }
 
-    fn run(&self, write: bool) -> Result<PassReport> {
+    fn run(&self, write: bool, extras: PassExtras) -> Result<PassReport> {
         let t = Instant::now();
         let mut rows = self.db.list_sessions(true)?;
+        let read_extras = |r: &mut PassReport| -> Result<()> {
+            if extras.groups {
+                r.groups = Some(self.db.list_groups()?);
+            }
+            if extras.last_deaths {
+                r.last_deaths = Some(self.db.last_deaths()?);
+            }
+            Ok(())
+        };
         let snap = match self.tmux.list_panes() {
             Ok(s) => s,
             Err(e) => {
                 log::warn!("status pass: tmux unavailable, keeping stored statuses: {e}");
-                return Ok(PassReport {
+                let mut r = PassReport {
                     sessions: rows,
-                    changes: Vec::new(),
-                    snapshot: None,
                     tmux_error: Some(e.to_string()),
                     elapsed: t.elapsed(),
-                });
+                    ..PassReport::default()
+                };
+                read_extras(&mut r)?;
+                return Ok(r);
             }
         };
         let now = now_ms();
-        let changes = if rows.iter().any(|r| r.archived_at.is_some()) {
+        let mut changes = if rows.iter().any(|r| r.archived_at.is_some()) {
             let active: Vec<Session> = rows
                 .iter()
                 .filter(|r| r.archived_at.is_none())
@@ -368,12 +566,32 @@ impl<'a> StatusEngine<'a> {
         } else {
             reconcile(&rows, &snap, now, &self.opts)
         };
-        let applied = if changes.is_empty() || !write {
+        let units = if write {
+            units_to_record(&rows, &snap, now)
+        } else {
+            Vec::new()
+        };
+        let applied = if !write || (changes.is_empty() && units.is_empty()) {
             changes
         } else {
+            self.capture_dead_tails(&mut changes);
             let tw = Instant::now();
-            let a = self.db.write(|tx| apply_changes_tx(tx, &changes, now))?;
+            let a = self.db.write(|tx| {
+                for (id, launch_gen, unit) in &units {
+                    db::set_launch_unit_tx(tx, id, *launch_gen, unit)?;
+                }
+                apply_changes_tx(tx, &changes, now)
+            })?;
             perf::record("status.write", tw.elapsed());
+            self.reap_dead_panes(&a);
+            for (id, launch_gen, unit) in &units {
+                if let Some(row) = rows
+                    .iter_mut()
+                    .find(|r| &r.id == id && r.launch_gen == *launch_gen)
+                {
+                    row.launch_unit = Some(unit.clone());
+                }
+            }
             a
         };
         for c in &applied {
@@ -388,6 +606,15 @@ impl<'a> StatusEngine<'a> {
                 if let Some(a) = c.last_activity_at {
                     row.last_activity_at = Some(a);
                 }
+                if let Some(d) = &c.death {
+                    row.ended_gen = row.launch_gen;
+                    if !d.verdict.keeps_desired_running() {
+                        row.desired_running = false;
+                    }
+                }
+                if c.reopen {
+                    row.ended_gen = row.ended_gen.min(row.launch_gen - 1);
+                }
             }
         }
         let elapsed = t.elapsed();
@@ -399,13 +626,56 @@ impl<'a> StatusEngine<'a> {
             },
             elapsed,
         );
-        Ok(PassReport {
+        let mut report = PassReport {
             sessions: rows,
             changes: applied,
             snapshot: Some(snap),
             tmux_error: None,
             elapsed,
-        })
+            ..PassReport::default()
+        };
+        read_extras(&mut report)?;
+        Ok(report)
+    }
+
+    /// Capture the last lines of every dead pane whose death is about to be
+    /// recorded (one tmux call for all of them).
+    fn capture_dead_tails(&self, changes: &mut [Change]) {
+        let ids: Vec<String> = changes
+            .iter()
+            .filter_map(|c| c.death.as_ref()?.pane_id.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        match self.tmux.capture_panes(&refs, death::TAIL_LINES + 5) {
+            Ok(mut tails) => {
+                for c in changes.iter_mut() {
+                    if let Some(d) = c.death.as_mut() {
+                        if let Some(text) = d.pane_id.as_ref().and_then(|p| tails.remove(p)) {
+                            d.tail = Some(death::clean_tail(&text, death::TAIL_LINES));
+                        }
+                    }
+                }
+            }
+            Err(e) => log::warn!("capturing dead panes failed: {e}"),
+        }
+    }
+
+    /// Kill the dead panes whose deaths were just recorded (by pane id, so
+    /// a session restarted meanwhile under the same name is never hit).
+    fn reap_dead_panes(&self, applied: &[Change]) {
+        let ids: Vec<&str> = applied
+            .iter()
+            .filter_map(|c| c.death.as_ref()?.pane_id.as_deref())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        if let Err(e) = self.tmux.kill_panes(&ids) {
+            log::warn!("reaping dead panes failed: {e}");
+        }
     }
 }
 
@@ -596,6 +866,8 @@ mod tests {
             pid: Some(1),
             dead,
             dead_status: code,
+            dead_signal: None,
+            dead_time: None,
             current_command: cmd.into(),
             current_path: "/".into(),
             activity: activity_s,
@@ -614,6 +886,8 @@ mod tests {
                 .into_iter()
                 .map(|p| (p.session_name.clone(), p))
                 .collect::<HashMap<_, _>>(),
+            server_start: None,
+            server_pid: None,
         }
     }
 
@@ -942,6 +1216,231 @@ mod tests {
             Status::Running
         );
         assert_eq!(real.sessions.len(), 2, "archived rows are still reported");
+    }
+
+    /// A row of the current schema: launched (gen 1) at `started`.
+    fn launched(id: &str, tool: Tool, status: Status, started: i64) -> Session {
+        let mut s = row(id, tool, status, started);
+        s.launch_gen = 1;
+        s.ended_gen = 0;
+        s.desired_running = true;
+        s.started_at = Some(started);
+        s.launch_boot_id = crate::core::util::boot_id().map(str::to_string);
+        s.launch_server_start = Some(NOW / 1000 - 3_600);
+        s
+    }
+
+    fn dead(name: &str, status: Option<i32>, signal: Option<i32>, at_s: i64) -> PaneInfo {
+        let mut p = pane(name, true, status, "x", 0);
+        p.pid = None;
+        p.dead_signal = signal;
+        p.dead_time = Some(at_s);
+        p.pane_id = format!("%{name}");
+        p
+    }
+
+    #[test]
+    fn every_open_launch_end_is_recorded_once_with_its_cause() {
+        let rows = vec![
+            launched("clean", Tool::Shell, Status::Idle, NOW - 3_600_000),
+            launched("fail", Tool::Claude, Status::Running, NOW - 4_000),
+            launched("sig", Tool::Claude, Status::Idle, NOW - 600_000),
+            // a hook already said stopped (SessionEnd): still recorded
+            launched("hooked", Tool::Claude, Status::Stopped, NOW - 600_000),
+            launched("gone", Tool::Shell, Status::Idle, NOW - 600_000),
+        ];
+        let mut s = snap(vec![
+            dead("as-clean", Some(0), None, NOW / 1000),
+            dead("as-fail", Some(2), None, NOW / 1000),
+            dead("as-sig", None, Some(9), NOW / 1000),
+            dead("as-hooked", Some(0), None, NOW / 1000),
+        ]);
+        s.server_start = Some(NOW / 1000 - 3_600);
+        let c = reconcile(&rows, &s, NOW, &opts());
+        let causes: Vec<(String, Option<Status>, death::Cause, bool)> = c
+            .iter()
+            .map(|c| {
+                let d = c.death.as_ref().unwrap();
+                (c.session_id.clone(), c.to, d.verdict.cause, d.verdict.fast)
+            })
+            .collect();
+        assert_eq!(
+            causes,
+            vec![
+                (
+                    "clean".into(),
+                    Some(Status::Stopped),
+                    death::Cause::CleanExit,
+                    false
+                ),
+                (
+                    "fail".into(),
+                    Some(Status::Error),
+                    death::Cause::ExitCode,
+                    true
+                ),
+                (
+                    "sig".into(),
+                    Some(Status::Error),
+                    death::Cause::Signal,
+                    false
+                ),
+                (
+                    "hooked".into(),
+                    Some(Status::Stopped),
+                    death::Cause::CleanExit,
+                    false
+                ),
+                (
+                    "gone".into(),
+                    Some(Status::Stopped),
+                    death::Cause::SessionGone,
+                    false
+                ),
+            ]
+        );
+        assert_eq!(
+            c[0].death.as_ref().unwrap().pane_id.as_deref(),
+            Some("%as-clean")
+        );
+        assert_eq!(c[4].death.as_ref().unwrap().pane_id, None);
+        // recorded launches are closed: nothing more to do
+        let mut done = rows.clone();
+        for (r, ch) in done.iter_mut().zip(&c) {
+            r.ended_gen = r.launch_gen;
+            r.status = ch.to.unwrap();
+        }
+        assert!(reconcile(&done, &snap(vec![]), NOW, &opts()).is_empty());
+    }
+
+    #[test]
+    fn server_gone_and_reboot_are_told_apart() {
+        let rows = vec![
+            launched("a", Tool::Claude, Status::Idle, NOW - 600_000),
+            launched("b", Tool::Shell, Status::Idle, NOW - 600_000),
+        ];
+        let none = TmuxSnapshot {
+            server_running: false,
+            taken_at_ms: NOW,
+            ..TmuxSnapshot::default()
+        };
+        let c = reconcile(&rows, &none, NOW, &opts());
+        let d = c[0].death.as_ref().unwrap();
+        assert_eq!(d.verdict.cause, death::Cause::ServerGone);
+        assert_eq!(c[0].detail.as_deref(), Some("tmux server exited"));
+        assert!(d.verdict.keeps_desired_running());
+        // only one session on the server: that session ended (and the
+        // server exited with it, `exit-empty`)
+        let c = reconcile(&rows[..1], &none, NOW, &opts());
+        assert_eq!(
+            c[0].death.as_ref().unwrap().verdict.cause,
+            death::Cause::SessionGone
+        );
+        let mut other_boot = rows.clone();
+        other_boot[0].launch_boot_id = Some("some-other-boot".into());
+        if crate::core::util::boot_id().is_some() {
+            let c = reconcile(&other_boot, &none, NOW, &opts());
+            assert_eq!(
+                c[0].death.as_ref().unwrap().verdict.cause,
+                death::Cause::HostRebooted
+            );
+        }
+    }
+
+    #[test]
+    fn adoption_reopens_the_launch() {
+        let mut r = launched("a", Tool::Shell, Status::Stopped, NOW - 60_000);
+        r.ended_gen = 1;
+        let s = snap(vec![pane("as-a", false, None, "bash", NOW / 1000)]);
+        let c = reconcile(&[r], &s, NOW, &opts());
+        assert!(c[0].reopen);
+        assert!(c[0].death.is_none());
+    }
+
+    #[test]
+    fn deaths_are_written_with_cas_and_close_the_launch() {
+        let db = Db::open_in_memory().unwrap();
+        let mut p = launched("p", Tool::Claude, Status::Idle, NOW - 60_000);
+        p.title = "parent".into();
+        db.insert_session(&p).unwrap();
+        let mut k = launched("k", Tool::Claude, Status::Stopped, NOW - 4_000);
+        k.title = "kid".into();
+        k.parent_id = Some("p".into());
+        db.insert_session(&k).unwrap();
+        let rows = vec![db.get_session("k").unwrap().unwrap()];
+        let s = snap(vec![dead("as-k", Some(0), None, NOW / 1000)]);
+        let mut changes = reconcile(&rows, &s, NOW, &opts());
+        changes[0].death.as_mut().unwrap().tail = Some("last words".into());
+        let applied = db.write(|tx| apply_changes_tx(tx, &changes, NOW)).unwrap();
+        assert_eq!(applied.len(), 1);
+        let k = db.get_session("k").unwrap().unwrap();
+        assert_eq!(k.ended_gen, 1);
+        assert!(!k.desired_running, "a clean exit is not revived");
+        assert_eq!(k.status_detail.as_deref(), Some("process exited cleanly"));
+        let deaths = db.deaths_for("k", 5).unwrap();
+        assert_eq!(deaths.len(), 1);
+        assert_eq!(deaths[0].cause, death::Cause::CleanExit);
+        assert!(deaths[0].fast);
+        assert_eq!(deaths[0].tail.as_deref(), Some("last words"));
+        // the parent hears about it even though a hook had set `stopped`
+        assert_eq!(db.peek_inbox("p").unwrap().len(), 1);
+        // a second, concurrent pass loses the compare-and-set
+        let again = db.write(|tx| apply_changes_tx(tx, &changes, NOW)).unwrap();
+        assert!(again.is_empty());
+        assert_eq!(db.deaths_for("k", 5).unwrap().len(), 1);
+        assert_eq!(db.count_events("k", "status:stopped").unwrap(), 1);
+    }
+
+    #[test]
+    fn death_records_are_bounded_per_session() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session(&launched("k", Tool::Shell, Status::Idle, NOW))
+            .unwrap();
+        for g in 1..=(death::KEEP_PER_SESSION + 5) {
+            db.write(|tx| {
+                tx.execute(
+                    "UPDATE sessions SET launch_gen = ?1, ended_gen = ?1 - 1 WHERE id = 'k'",
+                    [g],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let v = death::classify(
+                &PaneEnd::Exited {
+                    status: Some(1),
+                    signal: None,
+                    dead_time_s: Some(NOW / 1000),
+                },
+                &LaunchFacts::default(),
+                None,
+                NOW,
+            );
+            assert!(
+                db.record_death(
+                    &NewDeath {
+                        session_id: "k",
+                        launch_gen: g,
+                        verdict: &v,
+                        started_at: None,
+                        detected_at: NOW,
+                        tail: None,
+                        unit: None,
+                        server_unit: None,
+                        set_status: true,
+                    },
+                    None,
+                )
+                .unwrap()
+            );
+        }
+        let all = db.deaths_for("k", 100).unwrap();
+        assert_eq!(all.len() as i64, death::KEEP_PER_SESSION);
+        assert_eq!(all[0].launch_gen, death::KEEP_PER_SESSION + 5);
+        let counts = db.death_counts_since(0).unwrap();
+        assert_eq!(
+            counts,
+            vec![(death::Cause::ExitCode, death::KEEP_PER_SESSION, 0)]
+        );
     }
 
     #[test]

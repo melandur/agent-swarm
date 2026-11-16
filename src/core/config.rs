@@ -53,6 +53,34 @@ pub struct TmuxConfig {
     /// Source the user's ~/.tmux.conf (before agent-swarm's own options) when
     /// the dedicated server starts.
     pub load_user_config: bool,
+    /// How the dedicated tmux server is started: in a transient systemd user
+    /// scope of its own (`scope`), inheriting the caller's cgroup
+    /// (`direct`), or `auto` (scope when `systemd-run --user` is usable).
+    pub launch_as: LaunchAs,
+    /// Ask systemd-oomd to avoid each session's pane scope
+    /// (`ManagedOOMPreference=avoid`), so other processes are picked first
+    /// under memory pressure. Off by default; see the README.
+    pub protect_panes: bool,
+}
+
+/// `[tmux] launch_as`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LaunchAs {
+    #[default]
+    Auto,
+    Scope,
+    Direct,
+}
+
+impl LaunchAs {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LaunchAs::Auto => "auto",
+            LaunchAs::Scope => "scope",
+            LaunchAs::Direct => "direct",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -129,6 +157,8 @@ impl Default for TmuxConfig {
             height: 50,
             send_enter_delay_ms: 100,
             load_user_config: true,
+            launch_as: LaunchAs::Auto,
+            protect_panes: false,
         }
     }
 }
@@ -162,6 +192,11 @@ history_limit = 50000
 detach_key = "C-q"            # detach from an attached session (no prefix)
 command_timeout_ms = 5000     # every tmux call is killed after this
 load_user_config = true       # source ~/.tmux.conf before our own options
+# Start the tmux server in its own systemd user scope (survives the terminal
+# that started it; deprioritized for systemd-oomd): auto | scope | direct
+launch_as = "auto"
+# Also ask systemd-oomd to avoid each session's pane scope (see README).
+protect_panes = false
 
 [status]
 interval_ms = 1000
@@ -444,6 +479,28 @@ args = ["--x"]
         assert_eq!(
             c.tool_config(&Tool::Custom("aider".into())).args,
             vec!["--x"]
+        );
+    }
+
+    #[test]
+    fn launch_as_and_protect_panes() {
+        let c = Config::parse("").unwrap();
+        assert_eq!(c.tmux.launch_as, LaunchAs::Auto);
+        assert!(!c.tmux.protect_panes);
+        let c = Config::parse("[tmux]\nlaunch_as = \"scope\"\nprotect_panes = true\n").unwrap();
+        assert_eq!(c.tmux.launch_as, LaunchAs::Scope);
+        assert!(c.tmux.protect_panes);
+        assert_eq!(
+            Config::parse("[tmux]\nlaunch_as = \"direct\"")
+                .unwrap()
+                .tmux
+                .launch_as,
+            LaunchAs::Direct
+        );
+        let err = Config::parse("[tmux]\nlaunch_as = \"systemd\"").unwrap_err();
+        assert!(
+            err.contains("launch_as") || err.contains("unknown variant"),
+            "{err}"
         );
     }
 

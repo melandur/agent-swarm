@@ -31,6 +31,11 @@ struct Host {
 impl Host {
     /// Start the TUI (with `env`'s environment) in a `w`x`h` pane.
     fn start(env: &Env, w: u16, h: u16) -> Host {
+        Host::start_args(env, w, h, &[])
+    }
+
+    /// [`Host::start`] with command line arguments for the TUI.
+    fn start_args(env: &Env, w: u16, h: u16, args: &[&str]) -> Host {
         let n = HOSTS.fetch_add(1, Ordering::SeqCst);
         let socket = format!("agent-swarm-tuihost-{}-{n}", std::process::id());
         // The exact environment the CLI tests use (private dirs, socket,
@@ -47,7 +52,12 @@ impl Host {
         }
         script.push_str("export TERM=xterm-256color\n");
         script.push_str("before=$(stty -g)\n");
-        script.push_str(&format!("{}\n", sh_quote(BIN)));
+        let mut cmdline = sh_quote(BIN);
+        for a in args {
+            cmdline.push(' ');
+            cmdline.push_str(&sh_quote(a));
+        }
+        script.push_str(&format!("{cmdline}\n"));
         script.push_str("rc=$?\n");
         script.push_str("after=$(stty -g)\n");
         script.push_str(
@@ -151,6 +161,39 @@ impl Host {
         )
         .trim()
         .to_string()
+    }
+
+    /// The TUI process (the child of the host pane's shell script).
+    fn tui_pid(&self) -> u32 {
+        let sh: u32 = self.display("#{pane_pid}").parse().unwrap();
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let o = Command::new("pgrep")
+                .args(["-P", &sh.to_string()])
+                .output()
+                .unwrap();
+            if let Some(pid) = String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .find_map(|l| l.trim().parse().ok())
+            {
+                return pid;
+            }
+            assert!(Instant::now() < deadline, "no TUI process under {sh}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Check the terminal came back intact after the TUI exited with `rc`.
+    fn check_restored(&self, rc: i32) {
+        let s = self.wait_for("TUI-EXITED");
+        assert!(s.contains(&format!("TUI-EXITED rc={rc}")), "{s}");
+        assert!(s.contains("TTY-RESTORED"), "stty settings changed:\n{s}");
+        assert_eq!(
+            self.display("#{alternate_on}"),
+            "0",
+            "still on the alternate screen"
+        );
+        assert_eq!(self.display("#{cursor_flag}"), "1", "cursor still hidden");
     }
 
     /// Quit with `q` and check the terminal came back intact.
@@ -373,4 +416,86 @@ fn tui_refuses_without_a_terminal() {
     assert!(!o.status.success());
     let err = String::from_utf8_lossy(&o.stderr);
     assert!(err.contains("interactive terminal"), "{err}");
+}
+
+#[test]
+fn tui_restores_the_terminal_on_sigterm_sighup_and_sigint() {
+    for (sig, num) in [("TERM", 15), ("HUP", 1), ("INT", 2)] {
+        let env = Env::new();
+        let host = Host::start(&env, 100, 28);
+        host.wait_for("No sessions yet.");
+        assert_eq!(host.display("#{alternate_on}"), "1");
+        let pid = host.tui_pid();
+        let ok = Command::new("kill")
+            .args([&format!("-{sig}"), &pid.to_string()])
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "kill -{sig}");
+        // exits like a shell reports a signal (128+n), terminal restored
+        host.check_restored(128 + num);
+    }
+}
+
+#[test]
+fn tui_offers_to_recover_sessions_after_the_server_died() {
+    let env = Env::new();
+    env.run(&["add", &dir(&env, "a"), "-t", "alpha"]);
+    env.run(&["add", &dir(&env, "b"), "-t", "beta"]);
+    env.run(&["session", "start", "alpha"]);
+    env.run(&["session", "start", "beta"]);
+    env.wait_status("beta", "idle", secs(10));
+    // the server dies under both sessions
+    assert!(env.tmux(&["kill-server"]).status.success());
+    // wide enough for the whole preview header
+    let host = Host::start(&env, 180, 30);
+    host.wait_for("2 sessions were running before the last server exit — press v to recover");
+    // nothing restarts without the user's action
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert_eq!(env.show("alpha")["status"], "stopped");
+    host.wait_selected("alpha");
+    let s = host.capture();
+    assert!(s.contains("tmux server exited"), "{s}");
+    assert!(s.contains("was running (v recovers)"), "{s}");
+    host.keys(&["v"]);
+    host.wait_for("Recover sessions");
+    host.keys(&["y"]);
+    host.wait_for("recover: 2 up");
+    for t in ["alpha", "beta"] {
+        let name = env.show(t)["tmux_session"].as_str().unwrap().to_string();
+        assert!(env.tmux_has(&name), "{t} not restarted");
+    }
+    host.wait("banner gone", |s| !s.contains("press v to recover"));
+    host.quit_and_check_restored();
+}
+
+#[test]
+fn tui_group_scope_and_creating_a_child() {
+    let env = Env::new();
+    env.run(&["add", &dir(&env, "a"), "-t", "alpha", "-g", "team"]);
+    env.run(&["add", &dir(&env, "o"), "-t", "outsider", "-g", "other"]);
+    let host = Host::start_args(&env, 110, 30, &["-g", "team"]);
+    let s = host.wait("the scoped list", |s| {
+        s.contains("alpha") && s.contains("· team")
+    });
+    assert!(!s.contains("outsider"), "{s}");
+    assert!(!s.contains("other"), "{s}");
+    host.wait_selected("alpha");
+    // c: a new session as a child of the selected one, in the scoped group
+    host.keys(&["c"]);
+    host.wait_for("New child of 'alpha'");
+    host.keys(&["C-u"]);
+    host.text(&dir(&env, "kid"));
+    host.keys(&["Tab"]);
+    host.text("kid");
+    host.keys(&["Enter"]);
+    let s = host.wait("child created", |s| {
+        s.contains("created and started kid") && s.contains("└")
+    });
+    assert!(Host::selected(&s).contains("kid"), "{s}");
+    let alpha = env.show("alpha")["id"].as_str().unwrap().to_string();
+    let kid = env.show("kid");
+    assert_eq!(kid["parent_id"], alpha.as_str());
+    assert_eq!(kid["group"], "team");
+    host.quit_and_check_restored();
 }

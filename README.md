@@ -10,10 +10,13 @@ Every session is a tmux session on a **dedicated tmux server**
 status from **Claude Code hooks**, and checks liveness with **one tmux call per
 status pass**.
 
-> Status: phase 1 — core library, CLI and tests, plus the pieces needed to
-> replace agent-deck: `import agent-deck`, archiving, urgent child events,
-> waking idle parents and `send` between sessions. The TUI (`agent-swarm` with
-> no arguments) is a stub that prints a notice; it arrives in phase 2.
+> Status: core library, CLI, terminal UI (`agent-swarm` with no arguments,
+> see [The TUI](#the-tui)), `import agent-deck`, archiving, parent
+> notifications, `send` between sessions, plus the robustness work that makes
+> it a daily driver: [death records](#death-records) (why every session
+> ended), [`recover`](#recovering-after-a-reboot-or-server-exit) after a
+> reboot or server exit, and a tmux server in
+> [its own systemd scope](#protecting-the-tmux-server).
 > Coming from agent-deck? See [Migrating from agent-deck](#migrating-from-agent-deck).
 
 ## Design principles
@@ -21,13 +24,16 @@ status pass**.
 These come from problems seen in agent-deck:
 
 1. **No respawn loops.** No `pipe-pane`, no reviver. A session whose tmux
-   session is gone is marked `stopped` exactly once. Restarting is always an
-   explicit command.
+   session is gone is marked `stopped` exactly once, and why it ended is
+   recorded. Restarting is always an explicit command (`session start`,
+   `recover`, or a key in the TUI); `recover` tries each session once and
+   leaves alone a session that died within 15 s of starting twice in a row.
 2. **One tmux call per status pass**, whatever the number of sessions:
    `tmux -L <socket> list-panes -a -F <format>` with unit-separator fields
-   (session name, pane pid, dead flag and exit status, foreground command,
-   window activity, ...). Pane contents are captured only on demand
-   (`session output`, or a TUI preview).
+   (session name, pane pid, dead flag, exit status, signal and time,
+   foreground command, window activity, server start time, ...). Pane
+   contents are captured only on demand (`session output`, a TUI preview),
+   and once when a pane dies (its last lines go into the death record).
 3. **Event-driven status.** Claude Code hooks run `agent-swarm hook <event>`,
    which writes the status into SQLite in one short transaction. Shell status
    comes from the list-panes pass (foreground command is a shell → `idle`,
@@ -59,9 +65,12 @@ Other robustness rules:
 
 ## Build and install
 
-Requires Rust 1.85+ (edition 2024) and a tmux 3.x recent enough to support
-`remain-on-exit failed` and multi-argument `new-session` commands. It was
-developed and tested against tmux 3.8 only. SQLite is bundled.
+Requires Rust 1.85+ (edition 2024) and a tmux recent enough to support
+`remain-on-exit on`, the `pane_dead_status`/`pane_dead_signal`/`pane_dead_time`
+formats, `new-session -P -F` and multi-argument `new-session` commands. It was
+developed and tested against tmux 3.8 (built with systemd support) and
+systemd 262 only. SQLite is bundled. `systemd-run`/`systemctl --user` are
+optional (see [Protecting the tmux server](#protecting-the-tmux-server)).
 
 ```sh
 cargo build --release
@@ -86,6 +95,8 @@ agent-swarm session send api "run the test suite"
 agent-swarm session output api --lines 80
 agent-swarm session stop api
 agent-swarm rm api
+agent-swarm                                             # the TUI
+agent-swarm recover --dry-run                           # after a reboot: what was running
 ```
 
 ## Files
@@ -126,6 +137,8 @@ width = 200                    # initial size of new sessions
 height = 50
 send_enter_delay_ms = 100      # pause between pasting text and pressing Enter
 load_user_config = true        # source ~/.tmux.conf / ~/.config/tmux/tmux.conf first
+launch_as = "auto"             # auto | scope | direct: where the tmux server runs
+protect_panes = false          # ask systemd-oomd to avoid each session's pane
 
 [status]
 interval_ms = 1000             # status pass interval for the TUI
@@ -164,9 +177,16 @@ Notes:
   To apply changes to a running server, stop all sessions (the server exits
   when its last session ends) or run
   `tmux -L agent-swarm source-file ~/.local/share/agent-swarm/tmux.conf`.
-* The server keeps failed panes (`remain-on-exit failed`), so a crashed tool
-  shows up as `error` with its exit status, and `session output` still shows
-  what it printed.
+* The server keeps every pane whose program exited (`remain-on-exit on`)
+  until the next status pass has recorded why it ended (exit status, signal,
+  last 40 lines) and reaped it. A `pane-died` hook (at hook index 99, so your
+  own `pane-died` hooks keep working) detaches clients from a session whose
+  program exited cleanly, so typing `exit` in an attached shell returns you
+  to where you came from as before; a failed pane stays on screen with
+  `[agent-swarm] pane exited (status N)`. These settings are also sent with
+  every `new-session`, so a server started by an older agent-swarm gets them.
+* `launch_as`, `protect_panes`: see
+  [Protecting the tmux server](#protecting-the-tmux-server).
 * `CLAUDE_CONFIG_DIR` is exported only when an account's `claude_config_dir`
   is not the default `~/.claude`. Setting it to `~/.claude` would make Claude
   look for `.claude.json` inside that directory and appear logged out.
@@ -185,29 +205,33 @@ index, so two concurrent `add`s can never end up with the same title: with
 an explicit `-t` one of them fails with "already exists", with a defaulted
 title the second gets `name-2`.
 
+Running `agent-swarm` without a subcommand opens the [TUI](#the-tui);
+`agent-swarm -g <group>` opens it scoped to one group.
+
 | Command | What it does |
 |---|---|
 | `add <path> [-t title] [-g group] [-c tool] [--account a] [--parent s \| --no-parent]` | Register a session (not started). The title defaults to the directory name (`name-2`, ... if taken). The parent defaults to the current session (`$AGENT_SWARM_SESSION_ID`). |
 | `launch <path> [add options] [-m msg \| --message-file f] [--wait-secs 30]` | add + start. With a message: waits until the session is ready (claude: first hook event), then sends it. If it is not ready in time, the message is **not** sent and the exit code is 1. |
-| `list` / `ls [-a\|--all \| --archived] [-g group] [--no-refresh]` | Runs one status pass, then prints the sessions. Archived sessions are hidden unless `--all` (everything) or `--archived` (only archived). |
+| `list` / `ls [-a\|--all \| --archived] [-g group] [--no-refresh]` | Runs one status pass, then prints the sessions. Archived sessions are hidden unless `--all` (everything) or `--archived` (only archived). The REASON column says why a stopped/error session is down (`clean exit`, `exit 1, fast`, `SIGKILL`, `server exit`, `reboot`, `by user`, ...); `--json` adds `reason` and `last_death`. Titles are aligned by display width (CJK titles line up). |
 | `status [--no-refresh]` | Counts by status (archived sessions excluded). |
 | `rm <s> [-f]` | Kill the tmux session, delete runtime files, delete the row. A running session needs `-f`. |
 | `rename <s> <title>` | Rename. |
-| `session start <s>` | Start a stopped session. Claude resumes its conversation when one exists. |
-| `session stop <s>` | Kill the tmux session and mark it `stopped`. |
+| `session start <s>` | Start a stopped session. Claude resumes its conversation when one exists. The session is now meant to be running (`recover` brings it back after a server exit). |
+| `session stop <s>` | Kill the tmux session and mark it `stopped`. It is no longer meant to be running. |
 | `session restart <s>` | Stop if running, then start (claude: `--resume`). |
 | `session attach <s> [--no-start]` | Attach this terminal; starts the session first unless `--no-start`. Inside a client of the same server it switches instead of nesting. After detaching, a finished turn is acknowledged. |
 | `session send <s> "msg" [--message-file f\|-] [--no-enter] [--raw]` | Paste text (multi-line safe), then press Enter. Sent from inside another agent-swarm session to a non-shell session, the text is prefixed with `[agent-swarm from:<sender id>] ` (`--raw` turns that off). |
-| `session output <s> [-n 50] [--escapes]` | Last lines of the pane. |
-| `session show <s>` | Details of one session. |
+| `session output <s> [-n 50] [--escapes]` | Last lines of the pane. When the session is not running: the last lines recorded when it ended (with a note on stderr). |
+| `session show <s>` | Details of one session, including whether it is meant to be running, the current launch (pane and server units) and how its last launches ended (newest first, with the last output of the newest). For a launch killed by SIGKILL, or whose tmux server vanished, it asks the user journal (`journalctl --user -u <unit>`, only here, never in a status pass) whether systemd-oomd or the kernel OOM killer did it. |
 | `session current` | The session this shell runs in (exit 1 outside one). |
 | `session children [s]` | Child sessions (default: of the current session). |
 | `session ack <s>` | Mark a finished turn as seen (`waiting` → `idle`). |
-| `session archive <s> [--stop]` / `session unarchive <s>` | Archive: hidden from `list`/`status`, skipped by status passes, cannot be started until unarchived. A running session needs `--stop`. |
+| `session archive <s> [--stop]` / `session unarchive <s>` | Archive: hidden from `list`/`status`, skipped by status passes, never recovered, cannot be started until unarchived. A running session needs `--stop`. |
 | `group list \| add <g> \| rm <g> \| move <s> [g]` | Groups. `rm` ungroups the group's sessions. `move` without a group ungroups. |
 | `inbox drain [s]` / `inbox peek [s]` | Child→parent events (default: the current session's inbox). `drain` deletes them. |
+| `recover [--dry-run] [-y\|--yes] [-g group] [-n\|--limit n] [--spacing 2s]` | Restart the sessions that were meant to be running but are not (after a reboot, a server exit, a crash). See [Recovering](#recovering-after-a-reboot-or-server-exit). Without `--yes` it shows the list and asks (and refuses when stdin is not a terminal). Exit 1 if a restart failed or died again. |
 | `gc [--dry-run]` | Remove orphaned runtime dirs, orphaned `as-*` tmux sessions on our socket, leftover paste buffers, and old event-log rows. |
-| `doctor [--reset-perf]` | tmux and version, server, claude binary, config validity, DB integrity, orphans, one timed **dry** status pass (reports pending changes, writes nothing), timing aggregates. Read-only: it opens the database read-only, never creates it and never persists its own timings (only `--reset-perf` writes). Exit 1 if a check fails. |
+| `doctor [--reset-perf]` | tmux and version, server, claude binary, config validity, DB integrity, orphans, how a new tmux server would be started (`launch_as`), which cgroup the running server is in and its `ManagedOOMPreference` (and the `user.oomd_*` xattr when `getfattr` is installed), panes sharing the server's cgroup, one timed **dry** status pass (reports pending changes, writes nothing), sessions waiting to be recovered, deaths in the last 24 h and 7 days grouped by cause, timing aggregates. Read-only: it opens the database read-only (an older schema is read as is, not migrated), never creates it and never persists its own timings (only `--reset-perf` writes). Exit 1 if a check fails. |
 | `import agent-deck [--from dir\|state.db] [--profile default] [--deck-config f] [--dry-run] [--include-archived] [--accounts-only] [--busy-timeout-ms 3000]` | Import agent-deck sessions. See [Migrating from agent-deck](#migrating-from-agent-deck). |
 | `config path \| show \| init [--force]` | Config helpers. |
 | `version`, `completion <shell>` | |
@@ -223,11 +247,13 @@ Statuses: `starting`, `running`, `waiting` (needs you), `idle`, `stopped`,
 1. Read all session rows (one query).
 2. One `tmux list-panes -a` call. Reading the DB first means the snapshot is
    never older than the rows it is compared with.
-3. `reconcile(rows, snapshot, now)`, a pure function:
-   * tmux session missing → `stopped` (once; a `starting` row gets a 5 s grace
-     period);
-   * pane dead (kept by `remain-on-exit failed`) → `error` with
-     "process exited with status N";
+3. `reconcile(rows, snapshot, now)`, a pure function. The end of every
+   launch is recorded exactly once (see [Death records](#death-records)):
+   * tmux session missing → `stopped` ("tmux session gone", "tmux server
+     exited" or "host rebooted"; a `starting` row gets a 5 s grace period);
+   * pane dead (kept by `remain-on-exit on`) → exit status 0: `stopped`
+     ("process exited cleanly"); otherwise `error` ("process exited with
+     status N", "killed by SIGKILL ...");
    * pane alive:
      * **shell**: the foreground command is a shell → `idle`, otherwise
        `running`;
@@ -241,15 +267,24 @@ Statuses: `starting`, `running`, `waiting` (needs you), `idle`, `stopped`,
      between creating the tmux session and updating the DB) is adopted after
      5 s.
 4. Write only the rows that changed, in one transaction, each as a
-   compare-and-set on `status_rev`. No changes means no write. A child that
-   stops or errors posts an item to its parent's inbox.
+   compare-and-set on `status_rev`; a death record is written in the same
+   compare-and-set as its status change, so two concurrent passes never
+   record a death twice. No changes means no write. A child that stops or
+   errors posts an item to its parent's inbox.
+5. Only when panes died: one tmux call captures their last lines (before the
+   write) and one reaps them (after it, by pane id, so a session restarted
+   meanwhile under the same name is never hit).
 
 Archived sessions are not reconciled (they keep their stored status) but are
 still part of the pass report.
 
-The CLI runs a pass for `list` and `status`. The TUI runs one every
-`[status] interval_ms`. `doctor` runs a dry pass that only reports what a
-pass would change.
+The CLI runs a pass for `list`, `status`, `recover` and before `session
+start/stop/restart` (so the end of the previous launch is recorded before a
+new one starts). The TUI runs one every `[status] interval_ms`. `doctor` runs
+a dry pass that only reports what a pass would change.
+
+Timings: see [Performance](#performance)
+(`cargo test --release --test bench_status -- --ignored --nocapture`).
 
 ### Claude Code integration
 
@@ -353,6 +388,230 @@ agent-swarm session (`$AGENT_SWARM_SESSION_ID` set), the text is prefixed with
 `[agent-swarm from:<sender id>] `, so the receiving agent knows whom to answer
 (`agent-swarm session send <sender id> ...`). Shell targets get the text
 unchanged.
+
+## The TUI
+
+`agent-swarm` without a subcommand opens a full-screen terminal UI (ratatui):
+the session list on the left (grouped, children nested under their parent),
+a live preview of the selected session on the right, key hints and a status
+summary at the bottom. `agent-swarm -g <group>` shows only that group (new
+sessions default to it, `recover` is limited to it).
+
+| Keys | Action |
+|---|---|
+| `j` `k` `↓` `↑`, `^n` `^p` | move |
+| `g` `G` `Home` `End`, `PgUp` `PgDn` `^u` `^d` | top / bottom, page up / down |
+| `h` `l` `←` `→`, `Space` | collapse / expand / toggle a group (remembered in the database) |
+| `Enter` | attach (detach with `[tmux] detach_key`, default `C-q`); on a stopped session it offers to start it first |
+| `n` | new session (dialog: path, title, group, tool, account, start now) |
+| `c` | new session as a **child** of the selected one (same dialog, titled "New child of ...") |
+| `s` `x` `r` | start / stop / restart |
+| `d` `Delete` | delete the session or the (empty or not) group, asks first |
+| `R` | rename |
+| `m` | move to a group (`Tab` completes names; empty = ungrouped) |
+| `a` | acknowledge a finished turn (`waiting` → `idle`) |
+| `w` | jump to the next waiting session (expands its group) |
+| `v` | recover: restart the sessions that were running before the last server exit (asks first) |
+| `A` | show / hide archived sessions (shown dimmed in their groups) |
+| `/` | incremental filter on title, group, path, tool (substring; fuzzy on titles when nothing matches) |
+| `Tab` `S-Tab` | cycle the status filter |
+| `Esc` | clear filters |
+| `?` | help |
+| `q` `^c` | quit |
+
+Behaviour:
+
+* **Never blocks.** tmux and the database are only used by worker threads:
+  a status pass every `[status] interval_ms`, preview captures (debounced
+  100 ms after the selection settles, refreshed every 500 ms while the pane
+  produces output), and actions (start, stop, recover, ...) run one at a
+  time. The screen is redrawn only when something visible changed.
+* **Preview.** Live sessions show the captured pane (with colours). Ended
+  sessions show in the header how the last launch ended (cause, how long it
+  ran, "fast" when under 15 s) and in the body the last lines recorded when
+  it ended; sessions meant to be running say "was running (v recovers)".
+* **Recover banner.** When sessions that were meant to be running are down,
+  the hint line shows "⚠ N sessions were running before the last server
+  exit — press v to recover" (or "... meant to be running but died ..." when
+  no server exit was involved). Nothing restarts until you press `v` and
+  confirm. Opening the TUI never starts anything by itself.
+* **Signals.** SIGTERM, SIGHUP and SIGINT quit the TUI cleanly: raw mode
+  off, main screen back, cursor shown; the exit status is 128 + the signal.
+  A second signal restores the terminal and exits at once.
+* **`NO_COLOR`** (set and non-empty) draws without colours, previews
+  included; selection (reverse video) and status glyphs remain.
+* A panic restores the terminal before the message is printed; a crashed
+  worker thread is reported in the UI instead of killing it.
+
+## Death records
+
+Every time a launch of a session ends, agent-swarm records why, once, in the
+`session_deaths` table (the last 20 per session are kept):
+
+| Field | |
+|---|---|
+| cause | `clean_exit` (status 0), `exit_code` (non-zero), `signal`, `session_gone` (the tmux session vanished while the server ran on, or it was the server's only session), `server_gone` (several sessions vanished with their server), `host_rebooted` (the boot id changed since the launch), `launch_failed` |
+| exit status / signal | from tmux (`pane_dead_status`, `pane_dead_signal`) |
+| died at, uptime | `pane_dead_time` (1 s resolution) minus the launch time |
+| fast | it ended less than 15 s after it started (for a vanished session: noticed less than 15 s after the start) |
+| tail | the last 40 lines of the pane |
+| units | the pane's systemd scope and the server's, for journal lookups |
+
+How it works: the server keeps every exited pane (`remain-on-exit on`), the
+status pass sees the dead pane in its one `list-panes` call, captures its
+last lines, records the death in the same compare-and-set as the status
+change, then kills the dead pane. A missing tmux session is classified by
+comparing the boot id and the tmux server start time stored at launch with
+the current ones, and by whether other sessions of the same server vanished
+at the same time.
+
+Consequences:
+
+* A shell (or Claude) that exits with status 0 is `stopped`, not `error`, and
+  is no longer meant to be running. Anything else keeps the session "meant
+  to be running" so `recover` can bring it back.
+* `session stop` and `session restart` are not deaths: the launch is closed
+  without a record (and `stop` clears "meant to be running").
+* A recorded death of a child is posted to its parent's inbox, also when a
+  Claude hook (`SessionEnd`) had already marked the child `stopped`.
+* Storage: schema v3, migrated in place by the first command after the
+  upgrade (new columns on `sessions`, a new `session_deaths` table; no row
+  or value is changed, sessions that were live become "meant to be
+  running"). `doctor` reads a v2 database without migrating it. Sessions
+  launched before the upgrade have no launch facts (start time, boot id,
+  server start), so their end is classified with less detail (no reboot
+  detection, no uptime).
+* `list` shows a REASON column, `session show` the records and the last
+  output, `session output` the recorded lines of a session that is not
+  running, the TUI the cause in the preview header, and `doctor` the deaths
+  of the last 24 h / 7 days grouped by cause and how many were fast.
+* OOM kills: a pane killed by systemd-oomd or the kernel OOM killer dies by
+  SIGKILL; `session show` then asks the user journal about the pane's scope
+  (`systemd-oomd killed N process(es) in this unit`, `The kernel OOM killer
+  killed some processes in this unit`). This lookup never runs in a status
+  pass.
+
+## Recovering after a reboot or server exit
+
+Each session has `desired_running`: set by `session start` (and the TUI's
+start), cleared by `session stop`, archiving and a clean exit. After a
+reboot, a tmux server crash or kill, or a crash of the program itself, these
+sessions are `stopped`/`error` but still meant to be running.
+
+```sh
+agent-swarm recover --dry-run          # what would be restarted, and how each one ended
+agent-swarm recover                    # shows the list, asks, restarts them
+agent-swarm recover --yes -g work --limit 5 --spacing 3s
+```
+
+* Sequential, one attempt per session per invocation, `--spacing` (default
+  2 s) between starts so two dozen Claude processes do not start at once.
+* Claude sessions resume their conversation (`--resume`). The usual guard
+  applies: a conversation open in another process (agent-deck?) is not
+  resumed, the session is reported as failed.
+* Each start is verified: Claude until its first hook event (up to 10 s;
+  "started, unconfirmed" if none came, e.g. a trust dialog), other tools
+  until the pane has stayed alive for 1.5 s. A start that dies during
+  verification is reported.
+* **No loops:** a session whose last two launches each died within 15 s of
+  starting is left stopped and reported ("died within 15 s of starting twice
+  in a row"). `session start` still works if you want to try again.
+* Nothing ever runs this automatically: plain `agent-swarm` (TUI) only shows
+  the banner.
+
+Optional, not installed by agent-swarm: a user unit that recovers on login.
+It runs `recover` once per login; with the rules above it cannot loop.
+
+```ini
+# ~/.config/systemd/user/agent-swarm-recover.service  (create it yourself)
+[Unit]
+Description=Restart agent-swarm sessions that were running before the last reboot
+After=default.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/agent-swarm recover --yes --spacing 5s
+
+[Install]
+WantedBy=default.target
+```
+
+Then `systemctl --user daemon-reload && systemctl --user enable agent-swarm-recover.service`.
+Think about whether you want that: every session that was running before
+the reboot comes back, Claude sessions included. It needs `launch_as` =
+`auto` or `scope` (the default): with `direct`, the tmux server would be
+started inside this service's cgroup and killed when the oneshot service
+finishes. This unit is a suggestion and was not tested as an installed unit.
+
+## Protecting the tmux server
+
+tmux 3.8 (built with systemd support) moves every pane into its own
+transient scope, `tmux-spawn-<uuid>.scope` under `app.slice`, but the
+**server** stays in the cgroup of whatever started it. Started from a
+terminal, the server lives in the terminal's scope; started from a tmux pane
+(an agent launching sessions), it lives in that pane's scope. If that scope
+is stopped or OOM-killed, the server and **every** session die with it.
+
+With `[tmux] launch_as = "auto"` (default) or `"scope"`, the command that
+starts the server runs as
+
+```
+systemd-run --user --scope --quiet --collect --unit=agent-swarm-tmux-<socket>.scope \
+  --property=ManagedOOMPreference=avoid -- tmux -L <socket> ... new-session ...
+```
+
+Only the first `new-session` (when no server is running) does this; later
+sessions are created normally. Verified on systemd 262 / tmux 3.8:
+
+* the server runs in `app.slice/agent-swarm-tmux-<socket>.scope` and keeps
+  running when the terminal, TUI or pane that started it goes away, and when
+  that launcher's scope is stopped;
+* panes still get their own `tmux-spawn-*.scope` (asynchronously: for a few
+  hundred ms after `new-session` a new pane can still be in the server's
+  scope); `doctor` reports panes that share the server's cgroup;
+* the user manager sets the `user.oomd_avoid` xattr on the server's cgroup.
+  systemd-oomd honours it when it picks a victim for **memory pressure**
+  under `app.slice` (same owner): the server is only chosen if nothing else
+  can be. It is **not** honoured for **swap**-based kills (systemd only
+  honours it there for root-owned cgroups), and it does nothing against the
+  kernel OOM killer;
+* the scope disappears with the server (`--collect`). If the unit name is
+  still taken (a server that is just exiting), it retries once with a unique
+  name; in `auto` mode a failing `systemd-run` (no user manager, no
+  `XDG_RUNTIME_DIR`) falls back to starting tmux directly, which `doctor`
+  reports. `launch_as = "scope"` makes that an error instead, `"direct"`
+  never uses systemd-run.
+
+What this does **not** protect: the panes. A pane (your Claude session or a
+shell running a heavy job) is still an ordinary oomd candidate and can still
+be killed; that is a death with cause `signal` (SIGKILL), recorded and
+recoverable. The server's own memory (scrollback of every pane,
+`history-limit`) counts against the server scope.
+
+`[tmux] protect_panes = true` (off by default) also asks oomd to avoid each
+session's pane scope: after the start agent-swarm waits for tmux to move the
+pane into its `tmux-spawn-*.scope`, then runs `systemctl --user set-property
+--runtime <scope> ManagedOOMPreference=avoid MemoryAccounting=yes`.
+(`ManagedOOMPreference` alone updates the property but not the xattr oomd
+reads; re-realizing the cgroup via `MemoryAccounting=yes` does. The drop-ins
+are runtime-only and vanish with the scope.) Verified: the property and the
+`user.oomd_avoid` xattr are set. Is it wise? `avoid` only reorders victims:
+other processes in `app.slice` (browsers, other terminals, jobs not started
+by agent-swarm) are killed first. If your memory-hungry jobs run *inside*
+agent-swarm shell sessions, protecting every pane gains nothing, and a
+runaway agent would be killed last. Hence off by default.
+
+## Why sessions die, and what agent-swarm does about it
+
+Investigated on the machine agent-swarm was written for (agent-deck before):
+
+| What happened | What agent-swarm does |
+|---|---|
+| Reboots (11 in 10 weeks) kill the tmux server; nothing brought sessions back. | The death is recorded as `host_rebooted` (boot id changed). The sessions stay meant to be running; the TUI shows the recover banner, `agent-swarm recover` restarts them (Claude resumes its conversation). Optional user unit above for recover-on-login. |
+| systemd-oomd killed a pane's `tmux-spawn-*.scope` under memory pressure (policy: pressure > 50 % for 20 s on `app.slice`, swap > 90 %). | Recorded as `signal` (SIGKILL) with the pane's scope; `session show` confirms oomd/kernel OOM from the user journal. Recoverable. `protect_panes` can deprioritize panes (see above for the trade-off). |
+| The whole tmux server lived in the scope of the first session ever launched, so killing that scope killed every session. | The server starts in its own scope `agent-swarm-tmux-<socket>.scope`, deprioritized for oomd memory-pressure kills; `doctor` warns when the running server lives in a pane's scope. |
+| 3.7 % of spawns died within 3–13 s with no exit code or reason. | Every exited pane is kept until its exit status/signal, exit time and last 40 lines are recorded; deaths under 15 s are flagged "fast" (and counted by `doctor`); `recover` never restarts a session that died fast twice in a row. |
+| Shell sessions that simply exited were labelled `error` with no explanation. | Exit status 0 is `stopped` ("process exited cleanly") and the session is no longer meant to be running; anything else says what happened. |
 
 ## Migrating from agent-deck
 
@@ -464,8 +723,16 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt
 ```
 
-The integration tests (`tests/cli.rs`, `tests/import.rs`, `tests/parity.rs`)
-drive the real binary. `tests/import.rs` builds a synthetic agent-deck
+The integration tests (`tests/cli.rs`, `tests/import.rs`, `tests/parity.rs`,
+`tests/lifecycle.rs`, `tests/tui_e2e.rs`) drive the real binary.
+`tests/lifecycle.rs` covers death records, `recover` (including a server
+killed under its sessions and the fast-death rule), a v2 database upgraded
+through the binary, `launch_as` scope/direct and `protect_panes`; the
+systemd tests skip themselves when `systemd-run --user` (or `getfattr`) is
+not available, and their transient scopes belong to the private test socket
+and disappear with its server. `tests/tui_e2e.rs` runs the TUI inside a tmux
+pane on a second private socket (keys via `send-keys`, assertions on
+`capture-pane`), including signals and the recover banner. `tests/import.rs` builds a synthetic agent-deck
 database with agent-deck's schema (duplicate titles, parent links, archived
 rows, unknown tools, locked database); no real agent-deck data is used. Each test uses
 private config, data and cache dirs, a private `HOME`, and its own tmux socket
@@ -481,8 +748,28 @@ src/main.rs          thin entry point
 src/lib.rs           crate root
 src/core/            library: paths, config, db, model, tmux, status, launch,
                      identity, hook, gc, log, perf, manager (the public API),
+                     death (why sessions ended), recover, systemd (scopes,
+                     OOM preferences, journal), text (display widths),
                      agent_deck (import), procscan (open conversations)
 src/cli/             clap front end (args, output, doctor)
-src/tui/             phase 2 (stub)
-tests/               integration tests
+src/tui/             terminal UI: app (pure reducer), view, rows, layout,
+                     runtime (terminal, threads, signals), ansi, input, text
+tests/               integration tests (+ an ignored status-pass benchmark)
 ```
+
+## Performance
+
+Status pass over 30 live shell sessions, release build, 300 passes after a
+warm-up (`tests/bench_status.rs`):
+
+| | mean | median | p95 |
+|---|---|---|---|
+| status pass, before death records (previous release) | 2.56–2.63 ms | 2.54–2.63 ms | 2.95 ms |
+| status pass, now | 2.61–2.63 ms | 2.61–2.64 ms | 2.87–2.94 ms |
+| TUI pass now (plus groups, last deaths, recover summary) | 2.55–2.58 ms | 2.55–2.58 ms | 2.86–2.92 ms |
+
+Still one tmux call per pass in the steady state; the recorded-death
+machinery costs nothing until a pane actually dies (then: one capture call,
+one write, one reap call). The Claude hook is unchanged: about 0.32 ms of
+work and 1.6 ms wall time per call, process start included (300 calls,
+release build, same machine).

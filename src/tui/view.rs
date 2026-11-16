@@ -82,6 +82,20 @@ pub fn render(app: &App, f: &mut Frame<'_>) {
         Mode::Dialog(d) => render_dialog(app, f, area, d),
         Mode::Normal | Mode::Filter(_) => {}
     }
+    if app.settings.no_color {
+        strip_colors(f.buffer_mut());
+    }
+}
+
+/// `NO_COLOR`: drop every foreground/background colour from the frame
+/// (pane previews included); bold, reverse, underline etc. stay, so the
+/// selection and the status glyphs remain readable.
+pub fn strip_colors(buf: &mut ratatui::buffer::Buffer) {
+    for cell in buf.content.iter_mut() {
+        cell.set_fg(Color::Reset);
+        cell.set_bg(Color::Reset);
+        cell.underline_color = Color::Reset;
+    }
 }
 
 // ----- list ------------------------------------------------------------------
@@ -93,8 +107,20 @@ fn render_list(app: &App, f: &mut Frame<'_>, a: &Areas) {
             " agent-swarm ",
             Style::new().add_modifier(Modifier::BOLD),
         )];
+        if let Some(g) = &app.settings.scope_group {
+            title.push(Span::styled(
+                format!("· {} ", truncate(g, 20)),
+                Style::new().fg(Color::Cyan),
+            ));
+        }
         if app.loaded {
-            title.push(Span::styled(format!("{} ", app.sessions.len()), dim()));
+            title.push(Span::styled(
+                format!("{} ", app.active_sessions().count()),
+                dim(),
+            ));
+        }
+        if app.show_archived {
+            title.push(Span::styled("+archived ", dim()));
         }
         let mut block = Block::bordered()
             .border_type(BorderType::Rounded)
@@ -123,6 +149,19 @@ fn render_list(app: &App, f: &mut Frame<'_>, a: &Areas) {
     if app.rows.is_empty() {
         let msg = if !app.loaded {
             vec![Line::styled("loading…", dim())]
+        } else if app.sessions.is_empty() && app.settings.scope_group.is_some() {
+            vec![
+                Line::from(format!(
+                    "No sessions in group '{}'.",
+                    app.settings.scope_group.as_deref().unwrap_or("")
+                )),
+                Line::from(""),
+                Line::from(vec![
+                    Span::raw("Press "),
+                    Span::styled("n", key_style()),
+                    Span::raw(" to create one."),
+                ]),
+            ]
         } else if app.sessions.is_empty() {
             vec![
                 Line::from("No sessions yet."),
@@ -235,6 +274,7 @@ fn row_line<'a>(app: &'a App, row: &Row, selected: bool, w: usize) -> Line<'a> {
             // Right column: pending action, or tool + age.
             let (right, right_style) = match app.pending.get(&s.id) {
                 Some(p) => (format!("{p}…"), Style::new().fg(Color::Magenta)),
+                None if s.archived_at.is_some() && w >= 22 => ("archived".into(), dim()),
                 None => {
                     let age = format_age(app.activity_ms(s), app.now.wall_ms);
                     if w >= 34 {
@@ -253,7 +293,9 @@ fn row_line<'a>(app: &'a App, row: &Row, selected: bool, w: usize) -> Line<'a> {
             spans.push(Span::styled(glyph(s.status), status_style(s.status)));
             spans.push(Span::raw(" "));
             let title = fit(&s.title, title_w);
-            let title_style = if s.status == Status::Stopped {
+            let title_style = if s.archived_at.is_some() {
+                dim().add_modifier(Modifier::ITALIC)
+            } else if s.status == Status::Stopped {
                 Style::new().fg(Color::Gray)
             } else {
                 Style::new()
@@ -371,13 +413,42 @@ fn render_session_header(app: &App, f: &mut Frame<'_>, area: Rect, s: &Session) 
         format!("{} {}", glyph(s.status), s.status),
         status_style(s.status),
     )];
-    if let Some(d) = &s.status_detail {
-        l1.push(Span::styled(format!(": {d}"), dim()));
+    // Ended sessions: how the last launch ended (cause, how long it ran).
+    match app.last_death(s) {
+        Some(d) => {
+            let style = if d.cause.is_clean() {
+                dim()
+            } else {
+                Style::new().fg(Color::Red)
+            };
+            l1.push(Span::styled(format!(": {}", d.summary), style));
+            l1.push(Span::styled(
+                format!(" · {} ago", format_age(d.at(), now)),
+                dim(),
+            ));
+        }
+        None => {
+            if let Some(d) = &s.status_detail {
+                l1.push(Span::styled(format!(": {d}"), dim()));
+            }
+            l1.push(Span::styled(
+                format!(" · {} ago", format_age(s.status_updated_at, now)),
+                dim(),
+            ));
+        }
     }
-    l1.push(Span::styled(
-        format!(" · {} ago", format_age(s.status_updated_at, now)),
-        dim(),
-    ));
+    if s.desired_running && !s.status.is_live() && s.archived_at.is_none() {
+        l1.push(Span::styled(
+            " · was running (v recovers)",
+            Style::new().fg(Color::Yellow),
+        ));
+    }
+    if let Some(a) = s.archived_at {
+        l1.push(Span::styled(
+            format!(" · archived {} ago", format_age(a, now)),
+            dim(),
+        ));
+    }
     if let Some(p) = app.pending.get(&s.id) {
         l1.push(Span::styled(
             format!(" · {p}…"),
@@ -439,6 +510,21 @@ fn render_session_body(app: &App, f: &mut Frame<'_>, area: Rect, s: &Session) {
     }
     let entry = app.preview.cache.get(&s.id);
     let has_pane = app.pane(s).is_some();
+    // Ended, with the last lines recorded when it ended.
+    if !has_pane && !s.status.is_live() {
+        if let Some(e) = entry.filter(|e| e.recorded && e.error.is_none()) {
+            let h = usize::from(area.height);
+            let mut lines = vec![Line::styled(
+                "── last output before it ended ──",
+                dim().add_modifier(Modifier::ITALIC),
+            )];
+            let body = h.saturating_sub(1);
+            let start = e.lines.len().saturating_sub(body);
+            lines.extend(e.lines[start..].iter().cloned());
+            f.render_widget(Paragraph::new(lines), area);
+            return;
+        }
+    }
     if s.status == Status::Stopped && !has_pane {
         let lines = vec![
             Line::styled("stopped", status_style(Status::Stopped)),
@@ -483,6 +569,7 @@ fn render_session_body(app: &App, f: &mut Frame<'_>, area: Rect, s: &Session) {
 const HINTS: &[(&str, &str)] = &[
     ("⏎", "attach"),
     ("n", "new"),
+    ("c", "child"),
     ("s", "start"),
     ("x", "stop"),
     ("r", "restart"),
@@ -528,6 +615,17 @@ fn render_hints(app: &App, f: &mut Frame<'_>, area: Rect) {
         );
         return;
     }
+    if let Some(text) = recover_banner(app) {
+        let text = truncate(&text, w.saturating_sub(1)).into_owned();
+        f.render_widget(
+            Paragraph::new(Line::styled(
+                format!(" {text}"),
+                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            )),
+            area,
+        );
+        return;
+    }
     let mut spans = vec![Span::raw(" ")];
     let mut used = 1;
     for (k, d) in HINTS {
@@ -540,6 +638,24 @@ fn render_hints(app: &App, f: &mut Frame<'_>, area: Rect) {
         used += need;
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
+}
+
+/// The one-line recover banner, when sessions are waiting to be recovered.
+pub fn recover_banner(app: &App) -> Option<String> {
+    let n = app.recover.count;
+    if n == 0 {
+        return None;
+    }
+    let (s, were) = if n == 1 {
+        ("session", "was")
+    } else {
+        ("sessions", "were")
+    };
+    Some(if app.recover.after_server_exit {
+        format!("⚠ {n} {s} {were} running before the last server exit — press v to recover")
+    } else {
+        format!("⚠ {n} {s} {were} meant to be running but died — press v to recover")
+    })
 }
 
 fn render_summary(app: &App, f: &mut Frame<'_>, area: Rect) {
@@ -578,7 +694,7 @@ fn render_summary(app: &App, f: &mut Frame<'_>, area: Rect) {
         right = vec![Span::styled(t, style)];
     }
     // Left side: counts.
-    let counts = crate::tui::rows::count_statuses(app.sessions.iter());
+    let counts = crate::tui::rows::count_statuses(app.active_sessions());
     let mut left: Vec<Span<'static>> = vec![Span::raw(" ")];
     let mut first = true;
     for st in SUMMARY_ORDER {
@@ -649,12 +765,15 @@ fn render_help(app: &App, f: &mut Frame<'_>, area: Rect) {
         ("Space", "toggle group"),
         ("Enter", "attach (offers to start a stopped session)"),
         ("n", "new session"),
+        ("c", "new child of the selected session"),
         ("s x r", "start / stop / restart"),
         ("d", "delete session or group (asks first)"),
         ("R", "rename"),
         ("m", "move to group (Tab completes)"),
         ("a", "acknowledge a finished turn"),
         ("w", "jump to the next waiting session"),
+        ("v", "recover sessions that were running (asks first)"),
+        ("A", "show / hide archived sessions"),
         ("/", "filter (title, group, path; Esc clears)"),
         ("Tab S-Tab", "cycle the status filter"),
         ("Esc", "clear filters"),
@@ -752,7 +871,14 @@ fn input_spans(input: &TextInput, w: usize, focused: bool) -> (Vec<Span<'static>
 fn render_new(app: &App, f: &mut Frame<'_>, area: Rect, form: &NewForm) {
     let w = 76u16.min(area.width);
     let r = centered(area, w, 11);
-    let inner = popup(f, r, "New session", Color::Green);
+    let title = match &form.parent {
+        Some((_, p)) => format!(
+            "New child of '{}'",
+            truncate(p, usize::from(w.saturating_sub(24)))
+        ),
+        None => "New session".to_string(),
+    };
+    let inner = popup(f, r, &title, Color::Green);
     if inner.width == 0 || inner.height == 0 {
         return;
     }

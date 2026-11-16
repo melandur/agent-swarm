@@ -1,14 +1,17 @@
 //! Plain-text rendering helpers for the CLI.
 
+use std::collections::HashMap;
 use std::io::IsTerminal;
 
 use crate::core::agent_deck::{Action, ImportReport};
+use crate::core::death::DeathRecord;
 use crate::core::model::{Session, Status};
-use crate::core::util::{format_age, home_dir, short_id, truncate};
+use crate::core::text::{pad_right, truncate, truncate_start, width};
+use crate::core::util::{format_age, format_duration_ms, no_color, short_id, tilde_home};
 
 /// Whether to emit ANSI colours on stdout.
 pub fn color_enabled() -> bool {
-    std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal()
+    !no_color() && std::io::stdout().is_terminal()
 }
 
 pub fn status_colored(s: Status, color: bool) -> String {
@@ -26,34 +29,21 @@ pub fn status_colored(s: Status, color: bool) -> String {
     format!("\x1b[{code}m{}\x1b[0m", s.as_str())
 }
 
-/// Replace a leading $HOME with `~`.
-pub fn tilde_path(p: &str) -> String {
-    if let Some(h) = home_dir() {
-        let h = h.to_string_lossy();
-        if let Some(rest) = p.strip_prefix(&*h) {
-            if rest.is_empty() || rest.starts_with('/') {
-                return format!("~{rest}");
-            }
-        }
-    }
-    p.to_string()
-}
-
 /// Render rows as an aligned table. `colored` cells may contain ANSI codes;
-/// widths are computed on `plain`.
+/// widths are terminal cells computed on `plain` (CJK titles line up).
 pub fn table(headers: &[&str], rows: &[Vec<(String, String)>]) -> String {
     let n = headers.len();
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
+    let mut widths: Vec<usize> = headers.iter().map(|h| width(h)).collect();
     for r in rows {
         for (i, (plain, _)) in r.iter().enumerate().take(n) {
-            widths[i] = widths[i].max(plain.chars().count());
+            widths[i] = widths[i].max(width(plain));
         }
     }
     let mut out = String::new();
     let header: Vec<String> = headers
         .iter()
         .enumerate()
-        .map(|(i, h)| format!("{h:<w$}", w = widths[i]))
+        .map(|(i, h)| pad_right(h, widths[i]))
         .collect();
     out.push_str(header.join("  ").trim_end());
     out.push('\n');
@@ -65,7 +55,7 @@ pub fn table(headers: &[&str], rows: &[Vec<(String, String)>]) -> String {
             }
             line.push_str(shown);
             if i + 1 < n {
-                let pad = widths[i].saturating_sub(plain.chars().count());
+                let pad = widths[i].saturating_sub(width(plain));
                 line.push_str(&" ".repeat(pad));
             }
         }
@@ -75,29 +65,86 @@ pub fn table(headers: &[&str], rows: &[Vec<(String, String)>]) -> String {
     out
 }
 
+/// Short reason a stopped/errored session is down: the end of its last
+/// launch when recorded, else its status detail ("by user", "new", ...).
+/// Empty for live sessions.
+pub fn reason(s: &Session, last_death: Option<&DeathRecord>) -> String {
+    if s.status.is_live() {
+        return String::new();
+    }
+    if let Some(d) = last_death.filter(|d| d.launch_gen == s.launch_gen) {
+        return d.short_label();
+    }
+    match s.status_detail.as_deref() {
+        Some("stopped by user") => "by user".into(),
+        Some("created") => "new".into(),
+        Some(d) if d.starts_with("imported") => "imported".into(),
+        Some(d) => truncate(d, 24).into_owned(),
+        None => String::new(),
+    }
+}
+
 /// The session table used by `list` and `session children`.
-pub fn sessions_table(sessions: &[Session], now: i64) -> String {
+pub fn sessions_table(
+    sessions: &[Session],
+    last_deaths: &HashMap<String, DeathRecord>,
+    now: i64,
+) -> String {
     let color = color_enabled();
     let rows: Vec<Vec<(String, String)>> = sessions
         .iter()
         .map(|s| {
             let cell = |v: String| (v.clone(), v);
             let status_plain = s.status.as_str().to_string();
+            let why = reason(s, last_deaths.get(&s.id));
             vec![
                 cell(short_id(&s.id).to_string()),
-                cell(truncate(&s.title, 40)),
+                cell(truncate(&s.title, 40).into_owned()),
                 cell(s.group.clone().unwrap_or_else(|| "-".into())),
                 cell(s.tool.as_str().to_string()),
                 (status_plain, status_colored(s.status, color)),
+                cell(if why.is_empty() { "-".into() } else { why }),
                 cell(format_age(s.status_updated_at, now)),
-                cell(truncate(&tilde_path(&s.path), 50)),
+                cell(truncate_start(&tilde_home(&s.path), 50).into_owned()),
             ]
         })
         .collect();
     table(
-        &["ID", "TITLE", "GROUP", "TOOL", "STATUS", "SINCE", "PATH"],
+        &[
+            "ID", "TITLE", "GROUP", "TOOL", "STATUS", "REASON", "SINCE", "PATH",
+        ],
         &rows,
     )
+}
+
+/// Death records of one session, newest first, for `session show`.
+pub fn deaths_section(deaths: &[DeathRecord], now: i64, with_tail: bool) -> String {
+    let mut out = String::new();
+    if deaths.is_empty() {
+        return out;
+    }
+    out.push_str("\nhow its launches ended (newest first):\n");
+    for (i, d) in deaths.iter().enumerate() {
+        out.push_str(&format!(
+            "  {} ago  launch #{}  {}{}\n",
+            format_age(d.at(), now),
+            d.launch_gen,
+            d.summary,
+            match &d.unit {
+                Some(u) => format!("  [{u}]"),
+                None => String::new(),
+            }
+        ));
+        if i == 0 && with_tail {
+            if let Some(t) = d.tail.as_deref().filter(|t| !t.trim().is_empty()) {
+                out.push_str("  last output:\n");
+                for l in t.lines() {
+                    out.push_str(&format!("  │ {l}\n"));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Multi-line detail view of one session.
@@ -134,6 +181,34 @@ pub fn session_details(s: &Session, now: i64) -> String {
     kv("created", format!("{} ago", format_age(s.created_at, now)));
     if let Some(a) = s.last_activity_at {
         kv("last activity", format!("{} ago", format_age(a, now)));
+    }
+    kv(
+        "meant to run",
+        if s.desired_running {
+            if s.status.is_live() {
+                "yes".to_string()
+            } else {
+                "yes (not running: `agent-swarm recover` restarts it)".to_string()
+            }
+        } else {
+            "no".to_string()
+        },
+    );
+    if s.launch_gen > 0 {
+        let mut l = format!("#{}", s.launch_gen);
+        if let Some(t) = s.started_at {
+            l.push_str(&format!(", started {} ago", format_age(t, now)));
+            if s.launch_open() {
+                l.push_str(&format!(" (up {})", format_duration_ms(now - t)));
+            }
+        }
+        if let Some(u) = s.launch_unit.as_deref().filter(|u| !u.is_empty()) {
+            l.push_str(&format!(", pane unit {u}"));
+        }
+        if let Some(u) = s.launch_server_unit.as_deref() {
+            l.push_str(&format!(", server unit {u}"));
+        }
+        kv("launch", l);
     }
     out
 }
@@ -179,7 +254,7 @@ pub fn import_report(r: &ImportReport, config_file: &std::path::Path) -> String 
             details.extend(e.notes.iter().cloned());
             vec![
                 cell(action.to_string()),
-                cell(truncate(&title, 40)),
+                cell(truncate(&title, 40).into_owned()),
                 cell(e.source_tool.clone()),
                 cell(e.group.clone().unwrap_or_else(|| "-".into())),
                 cell(conv),
@@ -257,5 +332,34 @@ mod tests {
         assert_eq!(lines[0], "H1    H2");
         assert_eq!(lines[1], "a     \x1b[1mxyz\x1b[0m");
         assert_eq!(lines[2], "long  b");
+    }
+
+    #[test]
+    fn cjk_titles_line_up() {
+        let cell = |s: &str| (s.to_string(), s.to_string());
+        let rows = vec![
+            vec![cell("日本語"), cell("x")],
+            vec![cell("abc"), cell("y")],
+        ];
+        let t = table(&["TITLE", "NEXT"], &rows);
+        let col = |l: &str, needle: &str| {
+            let i = l.find(needle).unwrap();
+            width(&l[..i])
+        };
+        let lines: Vec<&str> = t.lines().collect();
+        assert_eq!(col(lines[0], "NEXT"), col(lines[1], "x"));
+        assert_eq!(col(lines[1], "x"), col(lines[2], "y"));
+    }
+
+    #[test]
+    fn reasons() {
+        use crate::core::db::tests::sample;
+        let mut s = sample("a", "a");
+        s.status_detail = Some("stopped by user".into());
+        assert_eq!(reason(&s, None), "by user");
+        s.status_detail = Some("created".into());
+        assert_eq!(reason(&s, None), "new");
+        s.status = Status::Idle;
+        assert_eq!(reason(&s, None), "");
     }
 }

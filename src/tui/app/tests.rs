@@ -23,6 +23,8 @@ fn settings() -> Settings {
         home: Some(PathBuf::from("/home/u")),
         cwd: Some("/home/u/code".into()),
         detach_key: "C-q".into(),
+        scope_group: None,
+        no_color: false,
     }
 }
 
@@ -35,6 +37,8 @@ fn pane(name: &str, activity: i64) -> PaneInfo {
         pid: Some(1),
         dead: false,
         dead_status: None,
+        dead_signal: None,
+        dead_time: None,
         current_command: "sh".into(),
         current_path: "/".into(),
         activity,
@@ -55,6 +59,8 @@ fn snapshot(sessions: &[Session], activity: i64) -> TmuxSnapshot {
             .filter(|s| s.status.is_live())
             .map(|s| (s.tmux_session.clone(), pane(&s.tmux_session, activity)))
             .collect::<HashMap<_, _>>(),
+        server_start: None,
+        server_pid: None,
     }
 }
 
@@ -99,6 +105,8 @@ impl H {
             tmux_error: None,
             error: None,
             elapsed: Duration::from_millis(2),
+            deaths: None,
+            recover: None,
         };
         self.app.update(Msg::Status(Box::new(u)), self.now)
     }
@@ -644,6 +652,7 @@ fn new_session_dialog_builds_the_request() {
             tool: "claude".into(),
             account: Some("work".into()),
             start: false,
+            parent: None,
         })]
     );
     let req = req_of(&fx);
@@ -846,6 +855,8 @@ fn unchanged_status_updates_do_not_redraw() {
             tmux_error: Some("tmux list-panes timed out".into()),
             error: None,
             elapsed: Duration::from_millis(5000),
+            deaths: None,
+            recover: None,
         })),
         h.now,
     );
@@ -901,6 +912,7 @@ fn preview_is_debounced_and_captures_the_settled_selection() {
             activity: c[0].activity,
             captured_at_ms: h.now.wall_ms,
             lines: c[0].lines,
+            recorded: false,
         })),
         h.now,
     );
@@ -928,6 +940,7 @@ fn deliver(h: &mut H, c: &CaptureRequest, text: &str) -> Vec<Effect> {
         activity: c.activity,
         captured_at_ms: h.now.wall_ms,
         lines: c.lines,
+        recorded: false,
     };
     h.app.update(Msg::Preview(Box::new(u)), h.now)
 }
@@ -1022,6 +1035,7 @@ fn capture_errors_and_resize() {
             activity: c.activity,
             captured_at_ms: h.now.wall_ms,
             lines: c.lines,
+            recorded: false,
         })),
         h.now,
     );
@@ -1075,4 +1089,253 @@ fn a_second_action_on_a_busy_session_is_refused() {
     assert!(h.app.flash.as_ref().unwrap().text.contains("busy"));
     h.done(req_of(&fx), Ok(ActionOk::default()));
     assert_eq!(runs(&h.key('x')).len(), 1);
+}
+
+// ----- death records, recover, scope, children, archived, signals -------------
+
+fn death_of(s: &Session, cause: crate::core::death::Cause, summary: &str) -> DeathRecord {
+    DeathRecord {
+        id: 1,
+        session_id: s.id.clone(),
+        launch_gen: s.launch_gen,
+        cause,
+        exit_status: Some(1),
+        exit_signal: None,
+        started_at: Some(WALL0 - 10_000),
+        died_at: Some(WALL0 - 5_000),
+        detected_at: WALL0 - 4_000,
+        uptime_ms: Some(5_000),
+        fast: true,
+        summary: summary.into(),
+        tail: None,
+        unit: None,
+        server_unit: None,
+    }
+}
+
+impl H {
+    fn status_full(
+        &mut self,
+        sessions: Vec<Session>,
+        deaths: HashMap<String, DeathRecord>,
+        recover: RecoverSummary,
+    ) -> Vec<Effect> {
+        let snap = snapshot(&sessions, (WALL0 - 60_000) / 1000);
+        let u = StatusUpdate {
+            sessions: Some(sessions),
+            groups: Some(vec![]),
+            snapshot: Some(snap),
+            tmux_error: None,
+            error: None,
+            elapsed: Duration::from_millis(2),
+            deaths: Some(deaths),
+            recover: Some(recover),
+        };
+        self.app.update(Msg::Status(Box::new(u)), self.now)
+    }
+}
+
+#[test]
+fn recover_key_asks_then_runs_recover() {
+    let mut h = H::new(three(), vec![]);
+    // nothing to recover: v only says so
+    assert!(runs(&h.key('v')).is_empty());
+    assert!(
+        h.app
+            .flash
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("nothing to recover")
+    );
+    h.status_full(
+        three(),
+        HashMap::new(),
+        RecoverSummary {
+            count: 2,
+            after_server_exit: true,
+        },
+    );
+    assert_eq!(h.app.recover.count, 2);
+    let banner = crate::tui::view::recover_banner(&h.app).unwrap();
+    assert_eq!(
+        banner,
+        "⚠ 2 sessions were running before the last server exit — press v to recover"
+    );
+    h.app.flash = None;
+    assert!(runs(&h.key('v')).is_empty(), "asks first");
+    let Mode::Dialog(Dialog::Confirm(c)) = &h.app.mode else {
+        panic!("expected a confirmation")
+    };
+    assert_eq!(c.kind, ConfirmKind::Recover(2));
+    assert!(c.default_yes);
+    let fx = h.key('y');
+    assert_eq!(runs(&fx), vec![&Action::Recover { group: None }]);
+    // progress lines from the worker show up in the status line
+    h.app
+        .update(Msg::Progress("recover: alpha Up: idle".into()), h.now);
+    assert!(h.app.flash.as_ref().unwrap().text.contains("alpha"));
+    // declining does nothing
+    h.key('v');
+    assert!(runs(&h.key('n')).is_empty());
+    // after a crash (not a server exit) the banner says so
+    h.status_full(
+        three(),
+        HashMap::new(),
+        RecoverSummary {
+            count: 1,
+            after_server_exit: false,
+        },
+    );
+    assert_eq!(
+        crate::tui::view::recover_banner(&h.app).unwrap(),
+        "⚠ 1 session was meant to be running but died — press v to recover"
+    );
+}
+
+#[test]
+fn group_scope_shows_one_group_and_defaults_new_sessions_to_it() {
+    let now = Now {
+        mono: Instant::now(),
+        wall_ms: WALL0,
+    };
+    let mut s = settings();
+    s.scope_group = Some("work".into());
+    let mut h = H {
+        app: App::new(s, (120, 40), now),
+        now,
+    };
+    let sessions = vec![
+        sess("a", "alpha", Some("work"), Status::Idle),
+        sess("b", "beta", Some("play"), Status::Idle),
+        sess("c", "gamma", None, Status::Idle),
+    ];
+    h.status(sessions, vec![group("work"), group("play")]);
+    assert_eq!(h.titles(), vec!["#work", "alpha"]);
+    assert_eq!(h.app.groups.len(), 1);
+    // a new session goes into the scoped group, even from the group header
+    h.key('g');
+    h.key('n');
+    let Mode::Dialog(Dialog::New(f)) = &h.app.mode else {
+        panic!()
+    };
+    assert_eq!(f.group.value(), "work");
+    h.code(KeyCode::Esc);
+    // recover is scoped too
+    h.status_full(
+        vec![sess("a", "alpha", Some("work"), Status::Idle)],
+        HashMap::new(),
+        RecoverSummary {
+            count: 1,
+            after_server_exit: true,
+        },
+    );
+    h.key('v');
+    assert_eq!(
+        runs(&h.key('y')),
+        vec![&Action::Recover {
+            group: Some("work".into())
+        }]
+    );
+}
+
+#[test]
+fn c_creates_a_child_of_the_selected_session() {
+    let mut h = H::new(
+        vec![sess("p", "parent", Some("work"), Status::Idle)],
+        vec![group("work")],
+    );
+    // on the group header there is no parent to use
+    h.key('g');
+    assert_eq!(h.selected(), "[work]");
+    h.key('c');
+    assert_eq!(h.app.mode, Mode::Normal);
+    assert!(h.app.flash.as_ref().unwrap().text.contains("parent"));
+    h.key('j');
+    assert_eq!(h.selected(), "parent");
+    h.key('c');
+    let Mode::Dialog(Dialog::New(f)) = &h.app.mode else {
+        panic!("expected the new dialog")
+    };
+    assert_eq!(f.parent, Some(("p".to_string(), "parent".to_string())));
+    assert_eq!(f.group.value(), "work");
+    let fx = h.code(KeyCode::Enter);
+    let Action::Add(req) = runs(&fx)[0] else {
+        panic!("expected an add")
+    };
+    assert_eq!(req.parent.as_deref(), Some("p"));
+    assert_eq!(req.group.as_deref(), Some("work"));
+    // `n` never sets a parent
+    h.done(req_of(&fx), Ok(ActionOk::default()));
+    h.key('n');
+    let Mode::Dialog(Dialog::New(f)) = &h.app.mode else {
+        panic!()
+    };
+    assert_eq!(f.parent, None);
+}
+
+#[test]
+fn archived_sessions_toggle() {
+    let mut all = three();
+    all[2].archived_at = Some(WALL0 - 1_000);
+    let mut h = H::new(all, vec![]);
+    assert_eq!(h.titles(), vec!["alpha", "beta"]);
+    h.key('A');
+    assert!(h.app.show_archived);
+    assert_eq!(h.titles(), vec!["alpha", "beta", "gamma"]);
+    assert!(h.app.flash.as_ref().unwrap().text.contains("archived"));
+    // counts ignore archived sessions
+    assert_eq!(h.app.active_sessions().count(), 2);
+    h.key('A');
+    assert_eq!(h.titles(), vec!["alpha", "beta"]);
+}
+
+#[test]
+fn signals_quit_and_are_remembered() {
+    let mut h = H::new(three(), vec![]);
+    let fx = h.app.update(Msg::Signal(15), h.now);
+    assert!(fx.contains(&Effect::Quit));
+    assert_eq!(h.app.exit_signal, Some(15));
+}
+
+#[test]
+fn ended_sessions_preview_their_recorded_last_lines() {
+    let mut s = three();
+    s[2].status = Status::Error;
+    s[2].launch_gen = 3;
+    let d = death_of(
+        &s[2],
+        crate::core::death::Cause::ExitCode,
+        "process exited with status 1 after 5s (fast)",
+    );
+    let mut h = H::new(s.clone(), vec![]);
+    // without a death record an ended session is not captured
+    h.key('G');
+    assert_eq!(h.selected(), "gamma");
+    assert!(captures(&h.advance(200)).is_empty());
+    // with one, its recorded tail is fetched once
+    let deaths: HashMap<String, DeathRecord> = [(s[2].id.clone(), d)].into_iter().collect();
+    let mut fx = h.status_full(s.clone(), deaths.clone(), RecoverSummary::default());
+    fx.extend(h.advance(200));
+    let caps = captures(&fx);
+    assert_eq!(caps.len(), 1);
+    assert_eq!(caps[0].id, "c");
+    h.app.update(
+        Msg::Preview(Box::new(PreviewUpdate {
+            id: "c".into(),
+            result: Ok(crate::tui::ansi::parse("boom\nTraceback")),
+            activity: 0,
+            captured_at_ms: WALL0,
+            lines: 30,
+            recorded: true,
+        })),
+        h.now,
+    );
+    assert!(h.app.preview.cache["c"].recorded);
+    assert!(captures(&h.advance(2_000)).is_empty(), "fetched once");
+    assert!(h.app.last_death(&h.app.sessions[2]).is_some());
+    // a death of an older launch is not "the last death"
+    let mut relaunched = s[2].clone();
+    relaunched.launch_gen = 4;
+    assert!(h.app.last_death(&relaunched).is_none());
 }

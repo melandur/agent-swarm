@@ -13,6 +13,11 @@
 //!   parents ([`status::wake_parents`]); a front end that drives
 //!   [`StatusEngine`] itself should call that after each pass.
 //!   `Context::status_pass_dry()` computes the same changes without writing.
+//!   `Context::status_pass_with()` also returns groups and last deaths.
+//! * [`death`] — why sessions ended (death records); [`recover`] — restart
+//!   sessions that were running before a server exit or reboot.
+//! * [`systemd`] — the tmux server's own scope, pane OOM preferences.
+//! * [`text`] — display-width-aware truncation (CLI tables and TUI).
 //! * [`agent_deck`] — `agent-swarm import agent-deck`.
 //! * [`model`] — [`Session`], [`Status`], [`Tool`], [`StatusSource`], [`Group`],
 //!   [`InboxItem`].
@@ -20,6 +25,7 @@
 pub mod agent_deck;
 pub mod config;
 pub mod db;
+pub mod death;
 pub mod error;
 pub mod gc;
 pub mod hook;
@@ -31,7 +37,10 @@ pub mod model;
 pub mod paths;
 pub mod perf;
 pub mod procscan;
+pub mod recover;
 pub mod status;
+pub mod systemd;
+pub mod text;
 pub mod tmux;
 pub mod util;
 
@@ -39,11 +48,12 @@ use std::path::PathBuf;
 
 pub use config::Config;
 pub use db::Db;
+pub use death::{Cause, DeathRecord};
 pub use error::{Error, Result};
 pub use manager::{ListFilter, NewSession, SessionUpdate};
 pub use model::{Group, InboxItem, Session, Status, StatusSource, Tool};
 pub use paths::Paths;
-pub use status::{Change, PassReport, StatusEngine};
+pub use status::{Change, PassExtras, PassReport, StatusEngine};
 pub use tmux::{PaneInfo, Tmux, TmuxError, TmuxSnapshot};
 
 /// Everything a front end needs: resolved paths, parsed config, an open
@@ -124,17 +134,35 @@ impl Context {
         Db::open(&self.paths.db_file())
     }
 
+    /// A second context on the same store and the same tmux socket (its own
+    /// database connection), e.g. for a worker thread. Unlike
+    /// [`Context::from_parts`] it keeps this context's tmux client (socket
+    /// resolved once, `AGENT_SWARM_SOCKET` included) and executable path.
+    pub fn sibling(&self) -> Result<Context> {
+        let mut c = Context::from_parts(self.paths.clone(), self.config.clone())?;
+        c.tmux = self.tmux.clone();
+        c.exe = self.exe.clone();
+        Ok(c)
+    }
+
     /// The status engine bound to this context.
     pub fn status_engine(&self) -> StatusEngine<'_> {
         StatusEngine::new(&self.db, &self.tmux, status::ReconcileOptions::default())
     }
 
     /// Run one status pass: one `tmux list-panes -a`, one DB read, and writes
-    /// only for rows whose status changed. Archived sessions are skipped.
-    /// With `[inbox] wake_parents`, pending child notices are then typed
-    /// into idle parents (failures are logged, never returned).
+    /// only for rows whose status changed (launch ends are recorded as death
+    /// records, dead panes captured and reaped). Archived sessions are
+    /// skipped. With `[inbox] wake_parents`, pending child notices are then
+    /// typed into idle parents (failures are logged, never returned).
     pub fn status_pass(&self) -> Result<PassReport> {
-        let report = self.status_engine().pass()?;
+        self.status_pass_with(status::PassExtras::default())
+    }
+
+    /// [`Context::status_pass`] that also returns the groups and/or the last
+    /// death of every session (what the TUI shows), read in the same pass.
+    pub fn status_pass_with(&self, extras: status::PassExtras) -> Result<PassReport> {
+        let report = self.status_engine().pass_with(extras)?;
         if self.config.inbox.wake_parents {
             let delay = std::time::Duration::from_millis(self.config.tmux.send_enter_delay_ms);
             if let Err(e) = status::wake_parents(&self.db, &self.tmux, &report, delay) {

@@ -1,106 +1,16 @@
-//! Display-width helpers.
-//!
-//! Widths are terminal cells computed with the same unicode-width rules
-//! ratatui uses when it writes to the buffer (via [`CellWidth`] and
-//! [`Span::styled_graphemes`], which also drop control characters), so a
-//! string truncated here never overflows its column.
+//! Display-width helpers for the TUI: re-exports of [`crate::core::text`]
+//! (shared with the CLI tables) and the `~` path helper from
+//! [`crate::core::util`].
 
-use std::borrow::Cow;
-
-use ratatui::buffer::CellWidth;
-use ratatui::style::Style;
-use ratatui::text::Span;
-
-/// Display width of `s` in terminal cells (control characters count 0).
-pub fn width(s: &str) -> usize {
-    let span = Span::raw(s);
-    span.styled_graphemes(Style::default())
-        .map(|g| usize::from(g.symbol.cell_width()))
-        .sum()
-}
-
-/// Truncate `s` to at most `max` cells, ending with `…` when cut.
-pub fn truncate(s: &str, max: usize) -> Cow<'_, str> {
-    if width(s) <= max {
-        return Cow::Borrowed(s);
-    }
-    if max == 0 {
-        return Cow::Borrowed("");
-    }
-    let budget = max - 1;
-    let mut out = String::new();
-    let mut used = 0;
-    let span = Span::raw(s);
-    for g in span.styled_graphemes(Style::default()) {
-        let w = usize::from(g.symbol.cell_width());
-        if used + w > budget {
-            break;
-        }
-        out.push_str(g.symbol);
-        used += w;
-    }
-    out.push('…');
-    Cow::Owned(out)
-}
-
-/// Truncate keeping the *end* of `s` (for paths): `…/tail`.
-pub fn truncate_start(s: &str, max: usize) -> Cow<'_, str> {
-    if width(s) <= max {
-        return Cow::Borrowed(s);
-    }
-    if max == 0 {
-        return Cow::Borrowed("");
-    }
-    let budget = max - 1;
-    let span = Span::raw(s);
-    let graphemes: Vec<&str> = span
-        .styled_graphemes(Style::default())
-        .map(|g| g.symbol)
-        .collect();
-    let mut used = 0;
-    let mut start = graphemes.len();
-    for (i, g) in graphemes.iter().enumerate().rev() {
-        let w = usize::from(g.cell_width());
-        if used + w > budget {
-            break;
-        }
-        used += w;
-        start = i;
-    }
-    let mut out = String::from("…");
-    for g in &graphemes[start..] {
-        out.push_str(g);
-    }
-    Cow::Owned(out)
-}
-
-/// `s` truncated to `w` cells and padded with spaces to exactly `w` cells.
-pub fn fit(s: &str, w: usize) -> String {
-    let t = truncate(s, w);
-    let pad = w.saturating_sub(width(&t));
-    let mut out = t.into_owned();
-    out.extend(std::iter::repeat_n(' ', pad));
-    out
-}
-
-/// Replace a leading `$HOME` with `~`.
-pub fn tilde(path: &str, home: Option<&std::path::Path>) -> String {
-    if let Some(h) = home {
-        let h = h.to_string_lossy();
-        if !h.is_empty() {
-            if let Some(rest) = path.strip_prefix(&*h) {
-                if rest.is_empty() || rest.starts_with('/') {
-                    return format!("~{rest}");
-                }
-            }
-        }
-    }
-    path.to_string()
-}
+pub use crate::core::text::{fit, truncate, truncate_start, width};
+pub use crate::core::util::tilde;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::buffer::CellWidth;
+    use ratatui::style::Style;
+    use ratatui::text::Span;
     use std::path::Path;
 
     #[test]
@@ -110,6 +20,29 @@ mod tests {
         assert_eq!(width("a\u{1b}b"), 2);
         assert_eq!(width(""), 0);
         assert_eq!(width("e\u{301}"), 1); // combining accent
+    }
+
+    /// The core implementation must agree with what ratatui draws.
+    #[test]
+    fn core_width_matches_ratatui() {
+        let corpus = [
+            "plain ascii",
+            "日本語のタイトル",
+            "ｶﾞｷﾞ halfwidth",
+            "e\u{301}\u{302} stacked",
+            "emoji 👍🏽 family 👨‍👩‍👧",
+            "tab\tand\u{1b}[31mescape",
+            "한국어 텍스트",
+            "mixed 中文 and ascii",
+            "\u{200b}zero width",
+        ];
+        for s in corpus {
+            let ratatui: usize = Span::raw(s)
+                .styled_graphemes(Style::default())
+                .map(|g| usize::from(g.symbol.cell_width()))
+                .sum();
+            assert_eq!(width(s), ratatui, "{s:?}");
+        }
     }
 
     #[test]

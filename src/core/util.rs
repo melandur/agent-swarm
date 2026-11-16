@@ -106,6 +106,78 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// Result of [`run_command`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CmdOutput {
+    pub code: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+impl CmdOutput {
+    pub fn success(&self) -> bool {
+        self.code == Some(0)
+    }
+}
+
+/// Run `program args...` (stdin closed) and collect its output, killing it
+/// after `timeout`. Errors: the program could not be started, or timed out.
+pub fn run_command(
+    program: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> std::io::Result<CmdOutput> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let read = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut p) = pipe {
+                let _ = p.read_to_end(&mut buf);
+            }
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    };
+    let out = read(
+        child
+            .stdout
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let err = read(
+        child
+            .stderr
+            .take()
+            .map(|p| Box::new(p) as Box<dyn Read + Send>),
+    );
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("{program} timed out after {} ms", timeout.as_millis()),
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    };
+    Ok(CmdOutput {
+        code: status.code(),
+        stdout: out.join().unwrap_or_default(),
+        stderr: err.join().unwrap_or_default().trim().to_string(),
+    })
+}
+
 /// Find an executable in `PATH` (or return it if it is a path that exists).
 pub fn which(cmd: &str) -> Option<PathBuf> {
     if cmd.contains('/') {
@@ -126,6 +198,115 @@ pub fn truncate(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+/// Replace a leading `home` directory in `path` with `~`.
+pub fn tilde(path: &str, home: Option<&Path>) -> String {
+    if let Some(h) = home {
+        let h = h.to_string_lossy();
+        if !h.is_empty() {
+            if let Some(rest) = path.strip_prefix(&*h) {
+                if rest.is_empty() || rest.starts_with('/') {
+                    return format!("~{rest}");
+                }
+            }
+        }
+    }
+    path.to_string()
+}
+
+/// [`tilde`] with `$HOME`.
+pub fn tilde_home(path: &str) -> String {
+    tilde(path, home_dir().as_deref())
+}
+
+/// True when colours must not be used (`NO_COLOR` set and non-empty, see
+/// <https://no-color.org>).
+pub fn no_color() -> bool {
+    std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty())
+}
+
+/// This boot's id (`/proc/sys/kernel/random/boot_id`), cached for the
+/// process lifetime (it cannot change while we run). `None` off Linux.
+pub fn boot_id() -> Option<&'static str> {
+    static ID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    ID.get_or_init(|| {
+        std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+    .as_deref()
+}
+
+/// Parse a duration like `2s`, `500ms`, `1m`, `1.5s` or a bare number of
+/// seconds.
+pub fn parse_duration(s: &str) -> Result<std::time::Duration, String> {
+    let t = s.trim();
+    let (num, mult_ms) = if let Some(n) = t.strip_suffix("ms") {
+        (n, 1.0)
+    } else if let Some(n) = t.strip_suffix('s') {
+        (n, 1_000.0)
+    } else if let Some(n) = t.strip_suffix('m') {
+        (n, 60_000.0)
+    } else {
+        (t, 1_000.0)
+    };
+    let v: f64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("invalid duration '{s}' (examples: 2s, 500ms, 1m)"))?;
+    if !v.is_finite() || v < 0.0 || v * mult_ms > 3_600_000.0 {
+        return Err(format!("duration '{s}' out of range (0 to 1h)"));
+    }
+    // Bounded above, so the cast cannot overflow.
+    Ok(std::time::Duration::from_millis(
+        (v * mult_ms).round() as u64
+    ))
+}
+
+/// Compact human duration: `850ms`, `12s`, `3m 05s`, `2h 07m`, `3d 04h`.
+pub fn format_duration_ms(ms: i64) -> String {
+    let ms = ms.max(0);
+    if ms < 1_000 {
+        return format!("{ms}ms");
+    }
+    let s = ms / 1_000;
+    if s < 60 {
+        format!("{s}s")
+    } else if s < 3_600 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else if s < 86_400 {
+        format!("{}h {:02}m", s / 3_600, (s % 3_600) / 60)
+    } else {
+        format!("{}d {:02}h", s / 86_400, (s % 86_400) / 3_600)
+    }
+}
+
+/// Name of a Linux signal number (`SIGKILL`), or `signal N`.
+pub fn signal_name(n: i32) -> String {
+    let name = match n {
+        1 => "SIGHUP",
+        2 => "SIGINT",
+        3 => "SIGQUIT",
+        4 => "SIGILL",
+        5 => "SIGTRAP",
+        6 => "SIGABRT",
+        7 => "SIGBUS",
+        8 => "SIGFPE",
+        9 => "SIGKILL",
+        10 => "SIGUSR1",
+        11 => "SIGSEGV",
+        12 => "SIGUSR2",
+        13 => "SIGPIPE",
+        14 => "SIGALRM",
+        15 => "SIGTERM",
+        24 => "SIGXCPU",
+        25 => "SIGXFSZ",
+        31 => "SIGSYS",
+        _ => return format!("signal {n}"),
+    };
+    name.to_string()
 }
 
 #[cfg(test)]
@@ -172,6 +353,39 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn tilde_and_durations() {
+        let h = Path::new("/home/u");
+        assert_eq!(super::tilde("/home/u/x", Some(h)), "~/x");
+        assert_eq!(super::tilde("/home/user2", Some(h)), "/home/user2");
+        assert_eq!(
+            parse_duration("2s").unwrap(),
+            std::time::Duration::from_secs(2)
+        );
+        assert_eq!(
+            parse_duration("500ms").unwrap(),
+            std::time::Duration::from_millis(500)
+        );
+        assert_eq!(
+            parse_duration("1.5").unwrap(),
+            std::time::Duration::from_millis(1500)
+        );
+        assert_eq!(
+            parse_duration("1m").unwrap(),
+            std::time::Duration::from_secs(60)
+        );
+        assert!(parse_duration("soon").is_err());
+        assert!(parse_duration("-1s").is_err());
+        assert!(parse_duration("2h").is_err());
+        assert_eq!(format_duration_ms(850), "850ms");
+        assert_eq!(format_duration_ms(12_400), "12s");
+        assert_eq!(format_duration_ms(185_000), "3m 05s");
+        assert_eq!(format_duration_ms(7_620_000), "2h 07m");
+        assert_eq!(format_duration_ms(273_600_000), "3d 04h");
+        assert_eq!(signal_name(9), "SIGKILL");
+        assert_eq!(signal_name(40), "signal 40");
     }
 
     #[test]

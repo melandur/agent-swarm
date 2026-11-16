@@ -54,6 +54,8 @@ pub struct View<'a> {
     pub collapsed: &'a HashSet<Option<String>>,
     pub filter: &'a str,
     pub status: Option<Status>,
+    /// Include archived sessions (shown in their groups).
+    pub archived: bool,
 }
 
 /// How a filter term may match.
@@ -120,7 +122,7 @@ pub fn build(sessions: &[Session], groups: &[Group], view: View<'_>) -> Vec<Row>
     let how = filter_mode(sessions, view.filter);
     let mut by_group: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
     for (i, s) in sessions.iter().enumerate() {
-        if s.archived_at.is_some()
+        if (s.archived_at.is_some() && !view.archived)
             || view.status.is_some_and(|st| s.status != st)
             || !matches(s, view.filter, how)
         {
@@ -256,6 +258,13 @@ pub(crate) mod tests {
             last_activity_at: None,
             archived_at: None,
             launch_gen: 0,
+            desired_running: false,
+            ended_gen: 0,
+            started_at: None,
+            launch_boot_id: None,
+            launch_server_start: None,
+            launch_unit: None,
+            launch_server_unit: None,
         }
     }
 
@@ -294,6 +303,7 @@ pub(crate) mod tests {
             collapsed,
             filter,
             status: None,
+            archived: false,
         }
     }
 
@@ -359,6 +369,7 @@ pub(crate) mod tests {
                 collapsed: &c,
                 filter: "",
                 status: Some(Status::Waiting),
+                archived: false,
             },
         );
         assert_eq!(render(&rows, &s), vec!["-play(1)", "  p1"]);
@@ -428,6 +439,21 @@ pub(crate) mod tests {
         s[0].archived_at = Some(1);
         let c = HashSet::new();
         assert!(build(&s, &[], view(&c, "")).is_empty());
+    }
+
+    #[test]
+    fn archived_sessions_show_with_the_toggle() {
+        let mut s = vec![
+            sess("a", "a", Some("g"), Status::Stopped),
+            sess("b", "b", Some("g"), Status::Idle),
+        ];
+        s[0].archived_at = Some(1);
+        let c = HashSet::new();
+        let v = View {
+            archived: true,
+            ..view(&c, "")
+        };
+        assert_eq!(render(&build(&s, &[], v), &s), vec!["-g(2)", "  a", "  b"]);
     }
 
     #[test]

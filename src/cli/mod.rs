@@ -103,8 +103,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let Some(cmd) = cli.command else {
         let ctx = load_ctx()?;
         startup_gc(&ctx);
-        return crate::tui::run(ctx).map(|_| ExitCode::SUCCESS);
+        let opts = crate::tui::TuiOptions { group: cli.group };
+        return crate::tui::run(ctx, opts).map(|signal| match signal {
+            // Like a shell: 128 + the signal that ended the TUI.
+            Some(sig) => ExitCode::from(u8::try_from(128 + sig).unwrap_or(1)),
+            None => ExitCode::SUCCESS,
+        });
     };
+    if cli.group.is_some() {
+        bail!(
+            "-g/--group before a subcommand only applies to the TUI; \
+             put it after the subcommand (e.g. `agent-swarm list -g <group>`)"
+        );
+    }
     match cmd {
         Cmd::Version => {
             if json {
@@ -246,8 +257,21 @@ fn dispatch(ctx: &Context, cmd: Cmd, json: bool) -> Result<ExitCode> {
                 .into_iter()
                 .filter(|s| !l.archived || s.archived_at.is_some())
                 .collect();
+            let deaths = ctx.db.last_deaths()?;
             if json {
-                print_json(&sessions)?;
+                let mut out = Vec::with_capacity(sessions.len());
+                for s in &sessions {
+                    let mut v = serde_json::to_value(s)?;
+                    if let Some(o) = v.as_object_mut() {
+                        o.insert("reason".into(), json!(output::reason(s, deaths.get(&s.id))));
+                        o.insert(
+                            "last_death".into(),
+                            json!(deaths.get(&s.id).map(|d| &d.summary)),
+                        );
+                    }
+                    out.push(v);
+                }
+                print_json(&out)?;
             } else if sessions.is_empty() {
                 if l.archived {
                     println!("no archived sessions");
@@ -255,7 +279,7 @@ fn dispatch(ctx: &Context, cmd: Cmd, json: bool) -> Result<ExitCode> {
                     println!("no sessions (add one with `agent-swarm add <path>`)");
                 }
             } else {
-                print!("{}", output::sessions_table(&sessions, now_ms()));
+                print!("{}", output::sessions_table(&sessions, &deaths, now_ms()));
             }
         }
         Cmd::Status(a) => {
@@ -305,6 +329,7 @@ fn dispatch(ctx: &Context, cmd: Cmd, json: bool) -> Result<ExitCode> {
         Cmd::Session(sc) => return cmd_session(ctx, sc, json),
         Cmd::Group(g) => cmd_group(ctx, g, json)?,
         Cmd::Inbox(i) => cmd_inbox(ctx, i, json)?,
+        Cmd::Recover(r) => return cmd_recover(ctx, &r, json),
         Cmd::Gc { dry_run } => {
             let r = gc::run(
                 ctx,
@@ -405,6 +430,12 @@ fn cmd_session(ctx: &Context, sc: SessionCmd, json: bool) -> Result<ExitCode> {
         } => {
             let s = ctx.resolve(&target)?;
             let text = ctx.capture_output(&s.id, lines, escapes)?;
+            if !json && !ctx.is_running(&s)? {
+                eprintln!(
+                    "agent-swarm: {} is not running; these are the last lines recorded when it ended",
+                    s.title
+                );
+            }
             if json {
                 print_json(&json!({
                     "id": s.id,
@@ -418,10 +449,16 @@ fn cmd_session(ctx: &Context, sc: SessionCmd, json: bool) -> Result<ExitCode> {
         SessionCmd::Show { target } => {
             let s = ctx.resolve(&target)?;
             let imported = ctx.db.imported_from(&s.id)?;
+            let deaths = ctx.deaths(&s.id, 5)?;
+            // On demand only (never in a status pass): ask the user journal
+            // whether an OOM killer ended the last launch.
+            let oom = deaths.first().and_then(oom_lookup);
             if json {
                 let mut v = serde_json::to_value(&s)?;
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("imported_from".into(), json!(imported));
+                    obj.insert("deaths".into(), json!(deaths));
+                    obj.insert("oom".into(), json!(oom));
                 }
                 print_json(&v)?;
             } else {
@@ -435,6 +472,10 @@ fn cmd_session(ctx: &Context, sc: SessionCmd, json: bool) -> Result<ExitCode> {
                 }
                 if let Some(src) = imported {
                     println!("{:<14} {src}", "imported from");
+                }
+                print!("{}", output::deaths_section(&deaths, now_ms(), true));
+                if let Some(o) = oom {
+                    println!("  journal: {o}");
                 }
             }
         }
@@ -463,7 +504,8 @@ fn cmd_session(ctx: &Context, sc: SessionCmd, json: bool) -> Result<ExitCode> {
             } else if kids.is_empty() {
                 println!("{} has no children", p.title);
             } else {
-                print!("{}", output::sessions_table(&kids, now_ms()));
+                let deaths = ctx.db.last_deaths()?;
+                print!("{}", output::sessions_table(&kids, &deaths, now_ms()));
             }
         }
         SessionCmd::Archive { target, stop } => {
@@ -489,6 +531,116 @@ fn cmd_session(ctx: &Context, sc: SessionCmd, json: bool) -> Result<ExitCode> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// For a launch killed by SIGKILL, or one whose tmux server vanished: what
+/// the user journal says about its unit (systemd-oomd, kernel OOM killer).
+fn oom_lookup(d: &crate::core::death::DeathRecord) -> Option<String> {
+    use crate::core::death::Cause;
+    let unit = match d.cause {
+        Cause::Signal if d.exit_signal == Some(9) => d.unit.as_deref(),
+        Cause::ServerGone | Cause::SessionGone => d.server_unit.as_deref(),
+        _ => None,
+    }?;
+    crate::core::systemd::journal_oom_lookup(unit, d.at())
+}
+
+fn cmd_recover(ctx: &Context, a: &args::RecoverArgs, json: bool) -> Result<ExitCode> {
+    use crate::core::recover::{self, Outcome, RecoverOptions};
+    let opts = RecoverOptions {
+        dry_run: a.dry_run,
+        group: a.group.clone(),
+        limit: a.limit,
+        spacing: a.spacing,
+        verify: a.verify,
+    };
+    if !a.dry_run && !a.yes {
+        // Show the plan first, then ask (never restart without consent).
+        let cands = recover::candidates(ctx, a.group.as_deref(), true)?;
+        let n = cands.iter().filter(|c| c.skip.is_none()).count();
+        let n = a.limit.map_or(n, |l| n.min(l));
+        if n == 0 {
+            if json {
+                print_json(&recover::RecoverReport::default())?;
+            } else {
+                println!("nothing to recover");
+                for c in cands.iter().filter(|c| c.skip.is_some()) {
+                    println!(
+                        "  left stopped  {}: {}",
+                        c.session.title,
+                        c.skip.as_deref().unwrap_or("")
+                    );
+                }
+            }
+            return Ok(ExitCode::SUCCESS);
+        }
+        if !std::io::stdin().is_terminal() {
+            bail!(
+                "recover would restart {n} session(s); pass --yes to do it (or --dry-run to see them)"
+            );
+        }
+        println!("These sessions were meant to be running:");
+        for c in &cands {
+            let why = c
+                .last_death
+                .as_ref()
+                .map(|d| d.summary.clone())
+                .unwrap_or_else(|| "-".into());
+            let mark = if c.skip.is_some() { "skip" } else { "    " };
+            println!(
+                "  {mark} {}  {why}",
+                crate::core::text::fit(&c.session.title, 30)
+            );
+        }
+        print!(
+            "Restart {n} session(s), one every {}? [y/N] ",
+            crate::core::util::format_duration_ms(
+                i64::try_from(a.spacing.as_millis()).unwrap_or(i64::MAX)
+            )
+        );
+        std::io::stdout().flush()?;
+        let mut answer = String::new();
+        std::io::stdin().read_line(&mut answer)?;
+        if !matches!(answer.trim(), "y" | "Y" | "yes") {
+            println!("nothing restarted");
+            return Ok(ExitCode::SUCCESS);
+        }
+    }
+    let mut progress = |it: &recover::RecoverItem| {
+        if !json {
+            let tag = match it.outcome {
+                Outcome::WouldRestart => "would restart",
+                Outcome::Up => "up",
+                Outcome::StartedUnconfirmed => "started?",
+                Outcome::Died => "died",
+                Outcome::Failed => "failed",
+                Outcome::Skipped => "left stopped",
+                Outcome::NotAttempted => "not attempted",
+            };
+            let detail = match (it.outcome, &it.previous_end) {
+                (Outcome::WouldRestart, Some(p)) => format!("{} (ended: {p})", it.detail),
+                _ => it.detail.clone(),
+            };
+            println!(
+                "{tag:<14} {}  {detail}",
+                crate::core::text::fit(&it.title, 30)
+            );
+        }
+    };
+    let report = recover::recover(ctx, &opts, &mut progress)?;
+    if json {
+        print_json(&report)?;
+    } else if report.items.is_empty() {
+        println!("nothing to recover");
+    } else {
+        println!("{}", recover::report_line(&report));
+    }
+    let bad = report.count(Outcome::Failed) + report.count(Outcome::Died);
+    Ok(if bad > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 fn cmd_group(ctx: &Context, g: GroupCmd, json: bool) -> Result<()> {
