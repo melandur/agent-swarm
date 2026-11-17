@@ -14,7 +14,7 @@ use ratatui::widgets::Paragraph;
 
 use super::{Spans, list_scroll, push_warning};
 use crate::core::model::Status;
-use crate::tui::app::{App, Level, Mode, STATUS_CYCLE};
+use crate::tui::app::{App, EnterAction, Level, Mode, STATUS_CYCLE};
 use crate::tui::input::TextInput;
 use crate::tui::keys::Cmd;
 use crate::tui::layout::Areas;
@@ -475,9 +475,15 @@ fn selection_hints(app: &App) -> Vec<(Cmd, &'static str)> {
             (&[Cmd::Delete], "delete group"),
         ],
         Some(Row::Session { .. }) => {
-            let live = app.selected_session().is_some_and(|s| s.status.is_live());
+            // labelled for what Enter does (offers hides it when refused)
+            let attach = app
+                .selected_session()
+                .is_some_and(|s| app.enter_action(s) == EnterAction::Attach);
             vec![
-                (&[Cmd::Attach], if live { "attach" } else { "start+attach" }),
+                (
+                    &[Cmd::Attach],
+                    if attach { "attach" } else { "start+attach" },
+                ),
                 (&[Cmd::Start], "start"),
                 (&[Cmd::Stop], "stop"),
                 (&[Cmd::Restart], "restart"),

@@ -623,6 +623,189 @@ fn enter_attaches_live_sessions_and_offers_to_start_stopped_ones() {
     assert!(h.app.flash.as_ref().unwrap().text.contains("not running"));
 }
 
+/// What a pane looks like in the status pass's snapshot.
+#[derive(Clone, Copy, Debug)]
+enum PaneState {
+    Live,
+    /// Its process exited; tmux keeps the pane (`remain-on-exit`).
+    Dead,
+    None,
+}
+
+/// One session "e" (status `status`) with its pane in state `pane`,
+/// selected.
+fn one_with_pane(status: Status, pane_state: PaneState) -> H {
+    let s = sess("e", "echo", None, status);
+    let mut snap = snapshot(&[], 0);
+    match pane_state {
+        PaneState::Live => {
+            snap.sessions
+                .insert(s.tmux_session.clone(), pane(&s.tmux_session, 0));
+        }
+        PaneState::Dead => {
+            let mut p = pane(&s.tmux_session, 0);
+            p.dead = true;
+            p.dead_status = Some(1);
+            snap.sessions.insert(s.tmux_session.clone(), p);
+        }
+        PaneState::None => {}
+    }
+    let mut h = H::new(vec![], vec![]);
+    h.status_with(vec![s], vec![], Some(snap));
+    assert_eq!(h.selected(), "echo");
+    h
+}
+
+/// Enter decides by the pane, as the core does (attach needs a live pane,
+/// start refuses one and reaps a dead one), never by the status word; the
+/// footer's `offers` and label follow the same answer.
+#[test]
+fn enter_goes_by_the_pane_not_the_status_word() {
+    use PaneState::{Dead, Live, None as NoPane};
+    // an error reported while the process still runs: attach directly, to
+    // see what went wrong (no dialog: starting it would be refused)
+    let mut h = one_with_pane(Status::Error, Live);
+    assert_eq!(h.app.enter_action(&h.app.sessions[0]), EnterAction::Attach);
+    assert!(h.app.offers(Cmd::Attach));
+    assert!(!h.app.offers(Cmd::Start));
+    assert!(h.app.offers(Cmd::Stop) && h.app.offers(Cmd::Restart));
+    assert_eq!(h.code(KeyCode::Enter), vec![Effect::Attach("e".into())]);
+    assert_eq!(h.app.mode, Mode::Normal);
+    // while an action is in flight too, like any live session
+    h.app.pending.insert("e".into(), "stopping".into());
+    assert_eq!(h.code(KeyCode::Enter), vec![Effect::Attach("e".into())]);
+
+    // the process exited and its pane was kept: nothing to attach to, so
+    // start (which reaps the dead pane) and attach, after asking
+    for pane_state in [Dead, NoPane] {
+        let mut h = one_with_pane(Status::Error, pane_state);
+        assert_eq!(
+            h.app.enter_action(&h.app.sessions[0]),
+            EnterAction::StartAttach,
+            "{pane_state:?}"
+        );
+        assert!(h.app.offers(Cmd::Attach) && h.app.offers(Cmd::Start));
+        assert!(!h.app.offers(Cmd::Stop) && !h.app.offers(Cmd::Restart));
+        assert!(h.code(KeyCode::Enter).is_empty(), "{pane_state:?}");
+        let Mode::Dialog(Dialog::Confirm(c)) = &h.app.mode else {
+            panic!(
+                "{pane_state:?}: expected the start dialog, got {:?}",
+                h.app.mode
+            );
+        };
+        assert_eq!(c.kind, ConfirmKind::StartAttach("e".into()));
+        assert_eq!(c.message, "'echo' is error. Start it and attach?");
+        let fx = h.key('y');
+        assert_eq!(runs(&fx), vec![&Action::StartThenAttach("e".into())]);
+    }
+
+    // the other statuses as before: live ones (with their pane) attach,
+    // a stopped one asks to start
+    for st in [
+        Status::Starting,
+        Status::Running,
+        Status::Waiting,
+        Status::Idle,
+    ] {
+        let mut h = one_with_pane(st, Live);
+        assert_eq!(
+            h.code(KeyCode::Enter),
+            vec![Effect::Attach("e".into())],
+            "{st}"
+        );
+        assert_eq!(h.app.mode, Mode::Normal, "{st}");
+        assert!(h.app.offers(Cmd::Attach), "{st}");
+    }
+    for pane_state in [Dead, NoPane] {
+        let mut h = one_with_pane(Status::Stopped, pane_state);
+        assert!(h.code(KeyCode::Enter).is_empty());
+        assert!(
+            matches!(
+                &h.app.mode,
+                Mode::Dialog(Dialog::Confirm(Confirm {
+                    kind: ConfirmKind::StartAttach(_),
+                    ..
+                }))
+            ),
+            "{pane_state:?}: {:?}",
+            h.app.mode
+        );
+    }
+    // a stopped row whose pane is live (a SessionEnd while the process
+    // is still exiting, a session not adopted yet): attach, like an error
+    let mut h = one_with_pane(Status::Stopped, Live);
+    assert_eq!(h.code(KeyCode::Enter), vec![Effect::Attach("e".into())]);
+}
+
+/// Where neither attach nor start would work, Enter says why and does
+/// nothing (and the footer does not offer it).
+#[test]
+fn enter_refuses_what_the_core_would_refuse() {
+    // a live status but no pane yet (a start in progress elsewhere):
+    // attach needs a pane, start refuses an open launch
+    let mut h = one_with_pane(Status::Starting, PaneState::None);
+    assert!(matches!(
+        h.app.enter_action(&h.app.sessions[0]),
+        EnterAction::Refused(_)
+    ));
+    assert!(!h.app.offers(Cmd::Attach) && !h.app.offers(Cmd::Start));
+    assert!(h.code(KeyCode::Enter).is_empty());
+    assert_eq!(h.app.mode, Mode::Normal);
+    let text = &h.app.flash.as_ref().unwrap().text;
+    assert_eq!(
+        text,
+        "echo is starting but has no live pane yet: nothing to attach to"
+    );
+
+    // archived: the core refuses to start it (attaching a live one is fine)
+    let mut s = sess("e", "echo", None, Status::Stopped);
+    s.archived_at = Some(WALL0 - 1_000);
+    let mut h = H::new(vec![s], vec![]);
+    h.key('A');
+    assert_eq!(h.selected(), "echo");
+    assert!(!h.app.offers(Cmd::Attach));
+    assert!(h.code(KeyCode::Enter).is_empty());
+    assert_eq!(h.app.mode, Mode::Normal);
+    let text = &h.app.flash.as_ref().unwrap().text;
+    assert!(
+        text.contains("archived") && text.contains("unarchive"),
+        "{text}"
+    );
+
+    // busy: the guard says so (unchanged)
+    let mut h = one_with_pane(Status::Error, PaneState::Dead);
+    h.app.pending.insert("e".into(), "starting".into());
+    assert!(!h.app.offers(Cmd::Attach));
+    assert!(h.code(KeyCode::Enter).is_empty());
+    assert_eq!(h.app.mode, Mode::Normal);
+    assert_eq!(
+        h.app.flash.as_ref().unwrap().text,
+        "echo is busy (starting…)"
+    );
+}
+
+/// The delete dialog warns that a live pane is killed, whatever the
+/// status says.
+#[test]
+fn delete_warns_about_a_live_pane_of_an_error_session() {
+    let mut h = one_with_pane(Status::Error, PaneState::Live);
+    h.key('d');
+    let Mode::Dialog(Dialog::Confirm(c)) = &h.app.mode else {
+        panic!("expected a confirm dialog, got {:?}", h.app.mode);
+    };
+    assert!(
+        c.message.contains("tmux session is killed"),
+        "{}",
+        c.message
+    );
+    let mut h = one_with_pane(Status::Error, PaneState::Dead);
+    h.key('d');
+    let Mode::Dialog(Dialog::Confirm(c)) = &h.app.mode else {
+        panic!("expected a confirm dialog, got {:?}", h.app.mode);
+    };
+    assert_eq!(c.message, "Delete 'echo'? Its data is removed.");
+}
+
 // ----- dialogs -----------------------------------------------------------------
 
 #[test]

@@ -1074,6 +1074,7 @@ fn selection_states() -> Vec<State> {
                 "日本語のタイトルはとても長いです本当に長い",
             )
         }),
+        // an error reported (by a hook) while its process still runs
         ("error, pane still live", || {
             let mut a = sample_app((220, 30));
             let p = pane("as-a4");
@@ -1083,6 +1084,28 @@ fn selection_states() -> Vec<State> {
                 .sessions
                 .insert("as-a4".into(), p);
             select(a, "日本語のタイトルはとても長いです本当に長い")
+        }),
+        // its process exited; the pane is kept (remain-on-exit) until the
+        // next pass reaps it
+        ("error, pane dead", || {
+            let mut a = sample_app((220, 30));
+            let mut p = pane("as-a4");
+            p.dead = true;
+            p.dead_status = Some(1);
+            a.snapshot
+                .as_mut()
+                .unwrap()
+                .sessions
+                .insert("as-a4".into(), p);
+            select(a, "日本語のタイトルはとても長いです本当に長い")
+        }),
+        // a launch whose tmux session is not there yet
+        ("starting, no pane yet", || {
+            let (mut s, g) = sample_sessions();
+            s[2].status = Status::Starting;
+            let mut a = app_with(s, g, (220, 30));
+            a.snapshot.as_mut().unwrap().sessions.remove("as-a3");
+            select(a, &s_title(2))
         }),
         ("archived", || {
             let (mut s, g) = sample_sessions();
@@ -1164,8 +1187,16 @@ fn footer_offers_what_the_selection_can_do() {
         ),
         ("stopped", session(&["⏎ start+attach", "s start"])),
         ("error", session(&["⏎ start+attach", "s start"])),
-        // a live pane is stopped (start and attach would be refused)
-        ("error, pane still live", session(&["x stop", "r restart"])),
+        // a live pane: attached to whatever the status says (start would
+        // be refused), stopped, restarted
+        (
+            "error, pane still live",
+            session(&["⏎ attach", "x stop", "r restart"]),
+        ),
+        // a dead pane is no process: attach would be refused, start reaps it
+        ("error, pane dead", session(&["⏎ start+attach", "s start"])),
+        // nothing to attach to yet, and a start would be refused
+        ("starting, no pane yet", session(&["x stop", "r restart"])),
         // archived: nothing can start it
         ("archived", session(&[])),
         // an action in flight: only what does not touch it
@@ -1247,10 +1278,12 @@ fn accepted(app: &mut App, cmd: Cmd) -> Result<(), String> {
     let fx = app.update(Msg::Key(k.event()), now());
     let after = state(app);
     let flash = app.flash.as_ref().map(|f| f.text.clone());
-    // The core's rules (see core::manager): start refuses a live pane and
-    // an archived session; attach needs a live one; stop and restart only
-    // do something to a running one (a restart of a stopped one is a
-    // start); ack only changes a finished turn.
+    // The core's rules (see core::manager): start refuses a live pane, an
+    // open launch (a live status) and an archived session; attach needs a
+    // live pane, whatever the status says (a dead one is refused); stop and
+    // restart only do something to a running one (a restart of a stopped
+    // one is a start); ack only changes a finished turn. Written out here
+    // from the core, not with the app's own predicates.
     let session = |id: &str| app.session(id).unwrap().clone();
     let live_pane = |s: &Session| app.pane(s).is_some_and(|p| !p.dead);
     let running = |s: &Session| s.status.is_live() || live_pane(s);
@@ -1271,7 +1304,7 @@ fn accepted(app: &mut App, cmd: Cmd) -> Result<(), String> {
                 }
                 _ => true,
             },
-            Effect::Attach(id) => session(id).status.is_live(),
+            Effect::Attach(id) => live_pane(&session(id)),
             _ => true,
         };
         if !ok {
@@ -1719,6 +1752,75 @@ fn stopped_sessions_explain_themselves_and_offer_actions() {
         ],
         "{s}"
     );
+}
+
+/// An error reported while the process still runs (a live pane) is shown
+/// as running: its live output, Enter attaches, nothing claims it would be
+/// recovered or resumed on start. Once its pane is dead (kept by
+/// remain-on-exit) it is an ended session again.
+#[test]
+fn an_error_with_a_live_pane_is_previewed_and_offered_as_running() {
+    let (mut s, g) = sample_sessions();
+    s[3].desired_running = true;
+    s[3].status_detail = Some("api error: overloaded".into());
+    s[3].tool_session_id = Some("3f2a9c1e-0000-4000-8000-000000000000".into());
+    s[3].tool_resumable = true;
+    let with_pane = |dead: bool| {
+        let mut app = app_with(s.clone(), g.clone(), (165, 40));
+        let mut p = pane("as-a4");
+        p.dead = dead;
+        app.snapshot
+            .as_mut()
+            .unwrap()
+            .sessions
+            .insert("as-a4".into(), p);
+        app.update(Msg::Tick, now());
+        assert_eq!(app.selected_session().unwrap().id, "a4");
+        app.update(
+            Msg::Preview(Box::new(PreviewUpdate {
+                id: "a4".into(),
+                result: Ok(crate::tui::ansi::parse("API Error: overloaded\n> _")),
+                activity: 0,
+                captured_at_ms: WALL0,
+                lines: 30,
+                recorded: false,
+            })),
+            now(),
+        );
+        app
+    };
+    let app = with_pane(false);
+    let s = screen(&draw(&app, 165, 40));
+    assert!(s.contains("api error: overloaded"), "{s}");
+    assert!(s.contains("Output ") && s.contains(" live "), "{s}");
+    assert!(s.contains("API Error: overloaded"), "{s}");
+    for gone in [
+        "Not running",
+        "Ended with an error",
+        "was running",
+        "resumes on start",
+    ] {
+        assert!(!s.contains(gone), "{gone}:\n{s}");
+    }
+    let footer = text(&draw(&app, 165, 40)).last().unwrap().clone();
+    for action in ["⏎  attach", "x  stop", "r  restart"] {
+        assert!(footer.contains(action), "{action}: {footer}");
+    }
+    assert!(
+        !footer.contains("start+attach") && !footer.contains("s  start"),
+        "{footer}"
+    );
+
+    let app = with_pane(true);
+    let s = screen(&draw(&app, 165, 40));
+    assert!(s.contains("pane dead"), "{s}");
+    assert!(s.contains("was running (v recovers)"), "{s}");
+    assert!(s.contains("resumes on start"), "{s}");
+    let footer = text(&draw(&app, 165, 40)).last().unwrap().clone();
+    for action in ["⏎  start+attach", "s  start"] {
+        assert!(footer.contains(action), "{action}: {footer}");
+    }
+    assert!(!footer.contains("stop"), "{footer}");
 }
 
 #[test]

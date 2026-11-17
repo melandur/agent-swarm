@@ -602,3 +602,78 @@ fn tui_reports_bad_keys_and_still_starts() {
     host.wait("keys screen closed", |s| !s.contains("Key bindings"));
     host.quit_and_check_restored();
 }
+
+/// An error reported while the process keeps running (a `StopFailure`
+/// hook: the pane stays live). Enter decides by the pane, as the core
+/// does: it attaches (no "Start it and attach?", which the core would
+/// refuse as already running), and the footer offers attach, not start.
+/// Once the process has exited, Enter offers to start it again, and the
+/// core takes that.
+#[test]
+fn tui_enter_attaches_an_error_session_whose_pane_is_live() {
+    let env = Env::new();
+    env.run(&["add", &dir(&env, "a"), "-t", "alpha", "-c", "claude"]);
+    env.run(&["session", "start", "alpha"]);
+    env.wait_status("alpha", "idle", secs(20));
+    let id = env.show("alpha")["id"].as_str().unwrap().to_string();
+    let o = env.hook("StopFailure", &id, r#"{"error":"overloaded"}"#);
+    assert!(o.status.success(), "{o:?}");
+    let shown = env.wait_status("alpha", "error", secs(10));
+    assert_eq!(shown["status_detail"], "api error: overloaded", "{shown:#}");
+    // the process still runs: its pane is live
+    let name = env.show("alpha")["tmux_session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(env.pane_format(&name, "#{pane_dead}"), "0");
+
+    let host = Host::start(&env, 200, 30);
+    let s = host.wait("alpha in error, attach offered", |s| {
+        Host::selected(s).contains("alpha") && footer(s).contains("⏎  attach")
+    });
+    let f = footer(&s);
+    assert!(
+        !f.contains("start+attach") && !f.contains(" s  start"),
+        "{s}"
+    );
+    assert!(f.contains(" x  stop") && f.contains(" r  restart"), "{s}");
+    assert!(s.contains("overloaded"), "{s}");
+    assert!(
+        !s.contains("Not running") && !s.contains("Ended with an error"),
+        "{s}"
+    );
+
+    // Enter attaches straight away
+    host.keys(&["Enter"]);
+    host.wait("attached", |s| {
+        !s.contains("agent-swarm") && s.contains("fake-claude ready")
+    });
+    host.text("seen-the-error");
+    host.keys(&["Enter"]);
+    host.wait_for("got: seen-the-error");
+    host.keys(&["C-q"]);
+    let s = host.wait("back in the TUI", |s| {
+        s.contains("agent-swarm") && footer(s).contains("quit")
+    });
+    assert!(!s.contains("Start it and attach?"), "{s}");
+    assert!(!s.contains("already running"), "{s}");
+
+    // the process dies: its end is recorded (error) and the pane reaped;
+    // now Enter offers to start it, and the core starts it
+    env.run(&["session", "send", "alpha", "crash"]);
+    host.wait("start offered", |s| {
+        Host::selected(s).contains("alpha") && footer(s).contains("⏎  start+attach")
+    });
+    assert_eq!(env.show("alpha")["status"], "error");
+    host.keys(&["Enter"]);
+    host.wait_for("Start it and attach?");
+    host.keys(&["y"]);
+    host.wait("attached to the new process", |s| {
+        !s.contains("agent-swarm") && s.contains("fake-claude ready")
+    });
+    host.keys(&["C-q"]);
+    host.wait("back in the TUI", |s| {
+        s.contains("agent-swarm") && footer(s).contains("⏎  attach")
+    });
+    host.quit_and_check_restored();
+}

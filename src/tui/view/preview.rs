@@ -181,7 +181,9 @@ fn render_session(app: &App, f: &mut Frame<'_>, p: PreviewAreas, s: &Session) {
 /// The fields in display order; rows that do not apply are left out.
 fn session_fields(app: &App, s: &Session, w: usize) -> Vec<Field> {
     let now = app.now.wall_ms;
-    let live = s.status.is_live();
+    // (a live pane counts whatever the status says: `recover` leaves it
+    // alone and starting it would be refused)
+    let live = app.running(s);
     let mut out = Vec::with_capacity(10);
 
     let mut st = Spans::default();

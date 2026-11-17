@@ -287,6 +287,19 @@ pub enum Effect {
 
 // ----- modes and dialogs ---------------------------------------------------
 
+/// What Enter does on a session row ([`App::enter_action`]): the one
+/// answer `enter`, [`App::offers`] and the footer's label all use.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EnterAction {
+    /// Its pane is live: attach, whatever the status word says.
+    Attach,
+    /// No live pane, and it can be started: ask, then start and attach.
+    StartAttach,
+    /// Neither: attach needs a live pane, and the start would be refused
+    /// (by the busy guard or the core). Why, for the status line.
+    Refused(String),
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmKind {
     Delete(String),
@@ -692,6 +705,62 @@ impl App {
         self.snapshot.as_ref()?.get(&s.tmux_session)
     }
 
+    /// Whether the session's tmux session has a live pane (as of the last
+    /// status pass): the fact the core decides by, not the status word.
+    /// Attach needs one (`Context::is_running`), start refuses one
+    /// ([`crate::core::Error::AlreadyRunning`]). An `error` reported by a
+    /// hook leaves its process running (live); a pane kept by
+    /// `remain-on-exit` after its process exited is dead (start reaps it).
+    pub fn pane_live(&self, s: &Session) -> bool {
+        self.pane(s).is_some_and(|p| !p.dead)
+    }
+
+    /// Something runs, or is meant to run: a live pane, or a live status
+    /// (a launch whose end the core has not recorded, e.g. one still
+    /// creating its tmux session). What stop and restart act on, what
+    /// start refuses and what `recover` leaves alone.
+    pub fn running(&self, s: &Session) -> bool {
+        s.status.is_live() || self.pane_live(s)
+    }
+
+    /// Starting `s` is taken by the reducer (no action in flight on it)
+    /// and not refused by the core (nothing running, not archived).
+    fn startable(&self, s: &Session) -> bool {
+        !self.running(s) && s.archived_at.is_none() && !self.pending.contains_key(&s.id)
+    }
+
+    /// Why an action on session `id` is not taken now: one is in flight.
+    fn busy_message(&self, id: &str) -> Option<String> {
+        let p = self.pending.get(id)?;
+        Some(format!("{} is busy ({p}…)", self.title_of(id)))
+    }
+
+    /// What Enter does on session `s`.
+    pub fn enter_action(&self, s: &Session) -> EnterAction {
+        if self.pane_live(s) {
+            return EnterAction::Attach;
+        }
+        if self.startable(s) {
+            return EnterAction::StartAttach;
+        }
+        EnterAction::Refused(if let Some(busy) = self.busy_message(&s.id) {
+            busy
+        } else if s.archived_at.is_some() {
+            format!(
+                "{} is archived: unarchive it to start it (agent-swarm session unarchive {})",
+                s.title,
+                s.short_id()
+            )
+        } else {
+            // A live status without a pane: its launch is still open (its
+            // tmux session not created yet, or not visible to this pass).
+            format!(
+                "{} is {} but has no live pane yet: nothing to attach to",
+                s.title, s.status
+            )
+        })
+    }
+
     /// Last activity of a session: the most recent of pane activity, stored
     /// activity and status change.
     pub fn activity_ms(&self, s: &Session) -> i64 {
@@ -745,12 +814,11 @@ impl App {
         let row = self.selected_row();
         let s = self.selected_session();
         let busy = s.is_some_and(|s| self.pending.contains_key(&s.id));
-        // Something to stop: a live status, or a pane still there (start
-        // refuses a live pane whatever the status says).
-        let running =
-            s.is_some_and(|s| s.status.is_live() || self.pane(s).is_some_and(|p| !p.dead));
+        // Something to stop: a live status, or a live pane (start refuses
+        // a live pane whatever the status says).
+        let running = s.is_some_and(|s| self.running(s));
         let archived = s.is_some_and(|s| s.archived_at.is_some());
-        let startable = s.is_some() && !running && !archived && !busy;
+        let startable = s.is_some_and(|s| self.startable(s));
         let group = match row {
             Some(Row::Group {
                 name, collapsed, ..
@@ -761,8 +829,10 @@ impl App {
         match cmd {
             Cmd::Attach => match row {
                 Some(Row::Group { .. }) => folds,
-                // live: attach; otherwise start first (asks)
-                Some(Row::Session { .. }) => s.is_some_and(|s| s.status.is_live()) || startable,
+                // a live pane: attach; otherwise start first (asks)
+                Some(Row::Session { .. }) => {
+                    s.is_some_and(|s| !matches!(self.enter_action(s), EnterAction::Refused(_)))
+                }
                 None => false,
             },
             Cmd::ToggleGroup => folds && group.is_some(),
@@ -1326,10 +1396,9 @@ impl App {
     /// flight, a second one (a double key press, `s` then Enter, …) would
     /// only fail or race it. Says so and returns true in that case.
     fn refuse_if_busy(&mut self, id: &str) -> bool {
-        let Some(p) = self.pending.get(id) else {
+        let Some(text) = self.busy_message(id) else {
             return false;
         };
-        let text = format!("{} is busy ({p}…)", self.title_of(id));
         self.flash(text, Level::Info);
         true
     }
@@ -1930,20 +1999,23 @@ impl App {
                 let Some(s) = self.sessions.get(index) else {
                     return;
                 };
-                if s.status.is_live() {
-                    fx.push(Effect::Attach(s.id.clone()));
-                } else {
-                    let id = s.id.clone();
-                    let message = format!("'{}' is {}. Start it and attach?", s.title, s.status);
-                    if self.refuse_if_busy(&id) {
-                        return;
+                // By the pane, not the status word: an error reported while
+                // the process still runs is attached to (to see what went
+                // wrong); starting it would be refused (already running).
+                match self.enter_action(s) {
+                    EnterAction::Attach => fx.push(Effect::Attach(s.id.clone())),
+                    EnterAction::StartAttach => {
+                        let id = s.id.clone();
+                        let message =
+                            format!("'{}' is {}. Start it and attach?", s.title, s.status);
+                        self.mode = Mode::Dialog(Dialog::Confirm(Confirm {
+                            kind: ConfirmKind::StartAttach(id),
+                            title: "Start session".into(),
+                            message,
+                            default_yes: true,
+                        }));
                     }
-                    self.mode = Mode::Dialog(Dialog::Confirm(Confirm {
-                        kind: ConfirmKind::StartAttach(id),
-                        title: "Start session".into(),
-                        message,
-                        default_yes: true,
-                    }));
+                    EnterAction::Refused(why) => self.flash(why, Level::Info),
                 }
             }
             None => {}
@@ -2012,10 +2084,16 @@ impl App {
             return;
         };
         let id = s.id.clone();
-        let live = s.status.is_live();
-        let message = if live {
+        // (the delete kills a live pane whatever the status says)
+        let message = if s.status.is_live() {
             format!(
                 "Delete '{}'? It is {}: its tmux session is killed and its data removed.",
+                s.title, s.status
+            )
+        } else if self.pane_live(s) {
+            format!(
+                "Delete '{}'? It is {} but its pane is still live: its tmux session is killed \
+                 and its data removed.",
                 s.title, s.status
             )
         } else {
