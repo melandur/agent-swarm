@@ -36,8 +36,60 @@ pub enum Row {
         total: usize,
         counts: Counts,
     },
-    /// A session: index into the session slice and nesting depth.
-    Session { index: usize, depth: usize },
+    /// A session: index into the session slice and nesting depth, plus
+    /// what its tree guides need (see [`Guides`]).
+    Session {
+        index: usize,
+        depth: usize,
+        guides: Guides,
+    },
+}
+
+/// Tree guides of a session row, derived from the row order: whether the
+/// row is the last of its siblings (`└─` rather than `├─`) and, per
+/// ancestor depth, whether a rail (`│`) runs through the row because a
+/// later sibling of that ancestor follows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Guides {
+    pub last: bool,
+    /// Bit `d` set: a rail at depth `d` (depths of 64 and more never have
+    /// one).
+    pub rails: u64,
+}
+
+impl Guides {
+    pub fn rail(self, depth: usize) -> bool {
+        depth < 64 && self.rails & (1 << depth) != 0
+    }
+}
+
+/// Guides for a depth-first ordered list of `(index, depth)` (one group's
+/// sessions): one backward pass, `later[d]` = a later row at depth `d`
+/// follows before the subtree it belongs to ends.
+fn guides(items: &[(usize, usize)]) -> Vec<Guides> {
+    let mut out = vec![Guides::default(); items.len()];
+    let mut later: Vec<bool> = Vec::new();
+    for (k, &(_, depth)) in items.iter().enumerate().rev() {
+        if later.len() <= depth {
+            later.resize(depth + 1, false);
+        }
+        let mut rails = 0u64;
+        for (d, &on) in later.iter().enumerate().take(depth.min(64)) {
+            if on {
+                rails |= 1 << d;
+            }
+        }
+        out[k] = Guides {
+            last: !later[depth],
+            rails,
+        };
+        later[depth] = true;
+        // Deeper rows seen so far belonged to this row's subtree.
+        for l in later.iter_mut().skip(depth + 1) {
+            *l = false;
+        }
+    }
+    out
 }
 
 /// Stable identity of a row, used to keep the selection when the list
@@ -174,8 +226,13 @@ pub fn build(sessions: &[Session], groups: &[Group], view: View<'_>) -> Vec<Row>
             });
         }
         if !collapsed {
-            for (index, depth) in tree(sessions, members) {
-                rows.push(Row::Session { index, depth });
+            let items = tree(sessions, members);
+            for (&(index, depth), guides) in items.iter().zip(guides(&items)) {
+                rows.push(Row::Session {
+                    index,
+                    depth,
+                    guides,
+                });
             }
         }
     }
@@ -294,7 +351,7 @@ pub(crate) mod tests {
                     if *collapsed { "+" } else { "-" },
                     name.as_deref().unwrap_or("~")
                 ),
-                Row::Session { index, depth } => {
+                Row::Session { index, depth, .. } => {
                     format!("{}{}", "  ".repeat(*depth + 1), sessions[*index].title)
                 }
             })
@@ -415,6 +472,91 @@ pub(crate) mod tests {
         // parent filtered out: the child becomes a root
         let rows = build(&s, &[], view(&c, "child1"));
         assert_eq!(render(&rows, &s), vec!["  child1"]);
+    }
+
+    /// Session rows as tree art: a rail `│` per ancestor depth that
+    /// continues, then `├` or `└` (last sibling), then the title.
+    fn tree_art(rows: &[Row], sessions: &[Session]) -> Vec<String> {
+        rows.iter()
+            .filter_map(|r| match r {
+                Row::Session {
+                    index,
+                    depth,
+                    guides,
+                } => {
+                    let mut s = String::new();
+                    for d in 0..*depth {
+                        s.push_str(if guides.rail(d) { "│ " } else { "  " });
+                    }
+                    s.push_str(if guides.last { "└ " } else { "├ " });
+                    s.push_str(&sessions[*index].title);
+                    Some(s)
+                }
+                Row::Group { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn tree_guides_mark_last_siblings_and_continuing_rails() {
+        let mut s = vec![
+            sess("p", "parent", Some("g"), Status::Idle),
+            sess("c1", "child1", Some("g"), Status::Idle),
+            sess("o", "other", Some("g"), Status::Idle),
+            sess("g", "grandchild", Some("g"), Status::Idle),
+            sess("c2", "child2", Some("g"), Status::Idle),
+            sess("l", "lastroot", Some("g"), Status::Idle),
+            sess("lc", "lastchild", Some("g"), Status::Idle),
+            sess("x", "alone", Some("h"), Status::Idle),
+        ];
+        s[1].parent_id = Some("p".into());
+        s[3].parent_id = Some("c1".into());
+        s[4].parent_id = Some("p".into());
+        s[6].parent_id = Some("l".into());
+        let c = HashSet::new();
+        let rows = build(&s, &[], view(&c, ""));
+        assert_eq!(
+            tree_art(&rows, &s),
+            vec![
+                "├ parent",
+                "│ ├ child1",
+                "│ │ └ grandchild",
+                "│ └ child2",
+                "├ other",
+                "└ lastroot",
+                "  └ lastchild",
+                // each group has its own tree
+                "└ alone",
+            ]
+        );
+        // filtered-out parents: their children become roots, and the
+        // guides follow the visible rows only
+        let rows = build(&s, &[], view(&c, "child"));
+        assert_eq!(
+            tree_art(&rows, &s),
+            vec!["├ child1", "│ └ grandchild", "├ child2", "└ lastchild"]
+        );
+        let rows = build(&s, &[], view(&c, "child1"));
+        assert_eq!(tree_art(&rows, &s), vec!["└ child1"]);
+    }
+
+    #[test]
+    fn deep_nesting_keeps_rails_bounded() {
+        let mut s: Vec<Session> = (0..80)
+            .map(|i| sess(&format!("s{i}"), &format!("t{i}"), None, Status::Idle))
+            .collect();
+        for (i, x) in s.iter_mut().enumerate().skip(1) {
+            x.parent_id = Some(format!("s{}", i - 1));
+        }
+        let c = HashSet::new();
+        let rows = build(&s, &[], view(&c, ""));
+        assert_eq!(rows.len(), 80);
+        for r in &rows {
+            if let Row::Session { guides, .. } = r {
+                assert!(guides.last);
+                assert!(!guides.rail(70));
+            }
+        }
     }
 
     #[test]

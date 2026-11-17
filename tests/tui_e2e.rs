@@ -147,6 +147,20 @@ impl Host {
             .to_string()
     }
 
+    /// The list column of a screen (left of the preview divider; the
+    /// whole screen when there is no preview).
+    fn list_column(screen: &str) -> String {
+        let col = screen
+            .lines()
+            .find_map(|l| l.chars().position(|c| c == '┬'))
+            .unwrap_or(usize::MAX);
+        screen
+            .lines()
+            .map(|l| l.chars().take(col).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     fn wait_selected(&self, title: &str) -> String {
         self.wait(&format!("{title} selected"), |s| {
             Host::selected(s).contains(title)
@@ -252,8 +266,9 @@ fn tui_lists_previews_filters_navigates_and_quits_cleanly() {
     assert!(s.contains("(ungrouped)"), "{s}");
     assert!(s.contains("▾ g1 (2)"), "{s}");
     assert!(Host::selected(&s).contains("gamma"), "{s}");
-    // gamma is stopped: the preview says so
-    assert!(s.contains("Enter start and attach"), "{s}");
+    // gamma is stopped: the preview says so and offers to start it
+    assert!(s.contains("Not running"), "{s}");
+    assert!(s.contains("start and attach"), "{s}");
 
     // down twice: the g1 header, then alpha (running, previewed live)
     host.keys(&["j"]);
@@ -263,10 +278,11 @@ fn tui_lists_previews_filters_navigates_and_quits_cleanly() {
     let s = host.wait_for("preview-marker-42");
     assert!(s.contains("○ idle") || s.contains("● running"), "{s}");
 
-    // collapse g1 from inside it, expand again
+    // collapse g1 from inside it, expand again (the list hides beta; the
+    // preview of the selected group still lists its members)
     host.keys(&["h"]);
     let s = host.wait_for("▸ g1 (2)");
-    assert!(!s.contains("beta"), "{s}");
+    assert!(!Host::list_column(&s).contains("beta"), "{s}");
     host.keys(&["l"]);
     host.wait_for("▾ g1 (2)");
 

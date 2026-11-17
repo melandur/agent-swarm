@@ -161,7 +161,7 @@ impl H {
             .rows
             .iter()
             .map(|r| match r {
-                Row::Session { index, depth } => {
+                Row::Session { index, depth, .. } => {
                     format!("{}{}", "-".repeat(*depth), self.app.sessions[*index].title)
                 }
                 Row::Group {

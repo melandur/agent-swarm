@@ -11,7 +11,7 @@ use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 
 use super::*;
-use crate::core::model::Group;
+use crate::core::model::{Group, Session};
 use crate::core::tmux::{PaneInfo, TmuxSnapshot};
 use crate::tui::app::{Msg, Now, PreviewUpdate, Settings, StatusUpdate};
 use crate::tui::rows::tests::{group, sess};
@@ -185,37 +185,62 @@ fn main_screen_shows_groups_sessions_preview_and_summary() {
     // the first session is selected and marked
     let sel = lines.iter().find(|l| l.contains('›')).unwrap();
     assert!(sel.contains("日本語"), "{sel}");
-    // child nested under its parent
-    let api = lines.iter().position(|l| l.contains("● api ")).unwrap();
+    // sessions hang off their group as a tree, the child one level deeper
+    let api = lines.iter().position(|l| l.contains("├─ ● api ")).unwrap();
     assert!(
-        lines[api + 1].contains("└ ◉ api-tests"),
+        lines[api + 1].contains("│  └─ ◐ api-tests"),
         "{}",
         lines[api + 1]
     );
-    // long title truncated with an ellipsis, border intact on every row
+    assert!(lines[api + 2].contains("└─ ○ a really long"), "{s}");
+    // long title truncated with an ellipsis, divider intact on every row
     assert!(s.contains("a really long session title"));
     assert!(s.contains('…'));
-    let list_right = app.areas().list.width - 1;
-    for y in 1..app.areas().list.height - 1 {
-        assert_eq!(buf[(list_right, y)].symbol(), "│", "row {y}:\n{s}");
+    let a = app.areas();
+    let d = a.divider.unwrap();
+    assert_eq!(buf[(d.x, a.titles.unwrap().y)].symbol(), "┬", "{s}");
+    for y in a.list_inner.y..a.list_inner.y + a.list_inner.height {
+        assert_eq!(buf[(d.x, y)].symbol(), "│", "row {y}:\n{s}");
     }
-    // summary with counts, pass time and tmux state
-    let last = lines.last().unwrap();
-    assert!(last.contains("◉ 1 waiting"), "{last}");
-    assert!(last.contains("✗ 1 error"), "{last}");
-    assert!(last.contains("pass 2.3ms"), "{last}");
-    assert!(last.contains("tmux ✓"), "{last}");
-    // hints line
-    assert!(lines[lines.len() - 2].contains("attach"));
+    // header: name, counts, pass time, tmux state, version
+    let top = &lines[0];
+    assert!(top.contains("agent-swarm"), "{top}");
+    assert!(top.contains("◐ 1 waiting"), "{top}");
+    assert!(top.contains("✕ 1 error"), "{top}");
+    assert!(top.contains("pass 2.3ms"), "{top}");
+    assert!(top.contains("tmux ✓"), "{top}");
+    assert!(
+        top.contains(concat!("v", env!("CARGO_PKG_VERSION"))),
+        "{top}"
+    );
+    // section titles, key hints in the footer
+    assert!(lines[2].contains("SESSIONS 5") && lines[2].contains("PREVIEW"));
+    let footer = lines.last().unwrap();
+    assert!(
+        footer.contains("attach") && footer.contains("help"),
+        "{footer}"
+    );
 
     // select "api" and check its preview header and body
     key(&mut app, KeyCode::Down); // work header
     key(&mut app, KeyCode::Down); // api
     let buf = draw(&app, 120, 30);
     let s = screen(&buf);
+    let lines = text(&buf);
     assert!(s.contains("● running"), "{s}");
     assert!(s.contains("~/code/api"), "{s}");
-    assert!(s.contains("account work"), "{s}");
+    let field = |label: &str| {
+        lines
+            .iter()
+            .find(|l| l.contains(&format!("│ {label} ")))
+            .unwrap_or_else(|| panic!("no {label} field:\n{s}"))
+            .clone()
+    };
+    assert!(field("Status").contains("● running · 1m ago"), "{s}");
+    assert!(field("Path").contains("~/code/api"), "{s}");
+    assert!(field("Account").contains("work"), "{s}");
+    assert!(field("Tool").contains("claude · claude 200×50"), "{s}");
+    assert!(s.contains("Output ─"), "{s}");
     assert!(s.contains("> working on it"), "{s}");
     assert!(s.contains("line two"), "{s}");
     // the captured colour survives
@@ -239,10 +264,11 @@ fn wide_titles_never_overflow_the_list() {
     for w in [72u16, 80, 100, 121, 200] {
         let app = sample_app((w, 24));
         let buf = draw(&app, w, 24);
-        let right = app.areas().list.width - 1;
-        for y in 1..app.areas().list.height - 1 {
+        let a = app.areas();
+        let d = a.divider.unwrap();
+        for y in a.list_inner.y..a.list_inner.y + a.list_inner.height {
             assert_eq!(
-                buf[(right, y)].symbol(),
+                buf[(d.x, y)].symbol(),
                 "│",
                 "width {w} row {y}:\n{}",
                 screen(&buf)
@@ -309,7 +335,9 @@ fn narrow_terminals_drop_the_preview() {
     let s = screen(&buf);
     assert!(app.areas().preview.is_none());
     assert!(s.contains("work"), "{s}");
-    assert_eq!(text(&buf)[0].chars().last(), Some('╮'), "{s}");
+    let titles = &text(&buf)[2];
+    assert!(titles.contains("SESSIONS"), "{s}");
+    assert!(!s.contains("PREVIEW") && !s.contains('┬'), "{s}");
 }
 
 #[test]
@@ -455,11 +483,19 @@ fn recover_banner_death_header_and_recorded_tail() {
     );
     let buf = draw(&app, 120, 30);
     let lines = text(&buf);
-    let hints = &lines[lines.len() - 2];
-    assert!(
-        hints.contains("1 session was running before the last server exit — press v to recover"),
-        "{hints}"
-    );
+    // the banner sits in the header's chips line; the footer keeps the hints
+    let banner = "1 session was running before the last server exit — press v to recover";
+    assert!(lines[1].contains(banner), "{}", lines[1]);
+    assert!(lines.last().unwrap().contains("attach"));
+    // without a chips line (short terminal) the footer carries it
+    app.update(Msg::Resize(120, 12), now());
+    let lines = text(&draw(&app, 120, 12));
+    assert!(lines.last().unwrap().contains(banner), "{lines:?}");
+    // narrow: a short form
+    app.update(Msg::Resize(60, 20), now());
+    let lines = text(&draw(&app, 60, 20));
+    assert!(lines[1].contains("⚠ 1 to recover (v)"), "{}", lines[1]);
+    app.update(Msg::Resize(120, 30), now());
     // select "docs" (stopped): the header explains how it ended
     while app.selected_session().is_none_or(|x| x.title != "docs") {
         key(&mut app, KeyCode::Down);
@@ -476,7 +512,11 @@ fn recover_banner_death_header_and_recorded_tail() {
         now(),
     );
     let s = screen(&draw(&app, 120, 30));
-    assert!(s.contains("stopped: tmux server exited"), "{s}");
+    assert!(
+        s.contains("Last exit     tmux server exited · 1m ago"),
+        "{s}"
+    );
+    assert!(s.contains("■ stopped"), "{s}");
     assert!(s.contains("was running (v recovers)"), "{s}");
     assert!(s.contains("last output before it ended"), "{s}");
     assert!(s.contains("final words"), "{s}");
@@ -526,4 +566,588 @@ fn child_dialog_names_the_parent() {
     key(&mut app, KeyCode::Char('c'));
     let s = screen(&draw(&app, 120, 30));
     assert!(s.contains("New child of '日本語"), "{s}");
+}
+
+/// Cells of row `y` whose symbol is in `needle`'s text, as (x, cell).
+fn cells_of<'b>(buf: &'b Buffer, y: u16, needle: &str) -> Vec<&'b ratatui::buffer::Cell> {
+    let line = &text(buf)[usize::from(y)];
+    let start = line
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle:?} not in {line:?}"));
+    let x0 = width(&line[..start]);
+    (0..width(needle))
+        .map(|i| &buf[(u16::try_from(x0 + i).unwrap(), y)])
+        .collect()
+}
+
+fn row_of(buf: &Buffer, needle: &str) -> u16 {
+    let y = text(buf)
+        .iter()
+        .position(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("{needle:?} not on screen:\n{}", screen(buf)));
+    u16::try_from(y).unwrap()
+}
+
+#[test]
+fn header_counts_and_status_filter_chips() {
+    let mut app = sample_app((120, 30));
+    let buf = draw(&app, 120, 30);
+    let lines = text(&buf);
+    let top = &lines[0];
+    // every status with its glyph, count and name, in the Tab order
+    for want in [
+        "◐ 1 waiting",
+        "● 1 running",
+        "○ 1 idle",
+        "✕ 1 error",
+        "■ 1 stopped",
+    ] {
+        assert!(top.contains(want), "{want}: {top}");
+    }
+    assert!(top.find("waiting") < top.find("running"), "{top}");
+    // the glyphs carry the status colour, the words the default one
+    assert_eq!(cells_of(&buf, 0, "◐ 1")[0].fg, Color::Yellow);
+    assert_eq!(cells_of(&buf, 0, "✕ 1")[0].fg, Color::Red);
+    assert_eq!(cells_of(&buf, 0, "● 1")[0].fg, Color::Green);
+    assert!(
+        cells_of(&buf, 0, "1 waiting")
+            .iter()
+            .all(|c| c.fg == Color::Reset)
+    );
+    // chips: "All" is active (reverse video), the others are not
+    let chips = &lines[1];
+    assert!(chips.contains(" All 5 "), "{chips}");
+    assert!(
+        cells_of(&buf, 1, " All 5 ")
+            .iter()
+            .all(|c| c.modifier.contains(Modifier::REVERSED))
+    );
+    for chip in ["◐ 1", "● 1", "○ 1", "✕ 1", "■ 1"] {
+        assert!(
+            cells_of(&buf, 1, chip)
+                .iter()
+                .all(|c| !c.modifier.contains(Modifier::REVERSED)),
+            "{chip}"
+        );
+    }
+    // Tab: the waiting chip becomes active and names its status
+    key(&mut app, KeyCode::Tab);
+    let buf = draw(&app, 120, 30);
+    let chips = &text(&buf)[1];
+    assert!(chips.contains(" ◐ waiting 1 "), "{chips}");
+    assert!(chips.contains("Esc clears"), "{chips}");
+    // reverse video in the default colours: the strongest contrast in any
+    // theme (a yellow chip would be faint on a light one)
+    let active = cells_of(&buf, 1, " ◐ waiting 1 ");
+    assert!(
+        active
+            .iter()
+            .all(|c| c.modifier.contains(Modifier::REVERSED | Modifier::BOLD))
+    );
+    assert!(active.iter().all(|c| c.fg == Color::Reset));
+    assert!(
+        cells_of(&buf, 1, " All 5 ")
+            .iter()
+            .all(|c| !c.modifier.contains(Modifier::REVERSED))
+    );
+    assert!(text(&buf)[2].contains("SESSIONS 1/5"), "{}", text(&buf)[2]);
+    // a short terminal has no chips line: the header shows the filter
+    app.update(Msg::Resize(120, 12), now());
+    let lines = text(&draw(&app, 120, 12));
+    assert!(lines[0].contains(" ◐ waiting "), "{}", lines[0]);
+    // a text filter shows next to the chips
+    key(&mut app, KeyCode::Esc);
+    app.update(Msg::Resize(120, 30), now());
+    key(&mut app, KeyCode::Char('/'));
+    for c in "api".chars() {
+        key(&mut app, KeyCode::Char(c));
+    }
+    key(&mut app, KeyCode::Enter);
+    let lines = text(&draw(&app, 120, 30));
+    assert!(lines[1].contains("/api"), "{}", lines[1]);
+    // narrow: compact counts, the health indicator stays
+    let app = sample_app((60, 20));
+    let top = &text(&draw(&app, 60, 20))[0];
+    assert!(top.contains("◐1 ●1 ○1 ✕1 ■1"), "{top}");
+    assert!(top.contains("tmux ✓"), "{top}");
+}
+
+#[test]
+fn tree_guides_follow_siblings_and_last_children() {
+    let mut s = vec![
+        sess("p", "parent", Some("g"), Status::Running),
+        sess("c1", "kid-one", Some("g"), Status::Idle),
+        sess("c2", "kid-two", Some("g"), Status::Waiting),
+        sess("gk", "grandkid", Some("g"), Status::Idle),
+        sess("o", "other-root", Some("g"), Status::Stopped),
+    ];
+    s[1].parent_id = Some("p".into());
+    s[2].parent_id = Some("p".into());
+    s[3].parent_id = Some("c2".into());
+    let app = app_with(s.clone(), vec![group("g")], (100, 30));
+    let list_w = usize::from(app.areas().list.width);
+    // the list column, without its selection gutter
+    let lines: Vec<String> = text(&draw(&app, 100, 30))
+        .iter()
+        .map(|l| l.chars().skip(1).take(list_w - 1).collect())
+        .collect();
+    let row = |t: &str| -> String {
+        lines
+            .iter()
+            .find(|l| l.contains(t))
+            .unwrap_or_else(|| panic!("{t}: {lines:?}"))
+            .clone()
+    };
+    assert!(row("▾ g (5)").starts_with("▾ g (5)"), "{lines:?}");
+    assert!(row("parent").starts_with("├─ ● parent"), "{lines:?}");
+    assert!(row("kid-one").starts_with("│  ├─ ○ kid-one"), "{lines:?}");
+    assert!(row("kid-two").starts_with("│  └─ ◐ kid-two"), "{lines:?}");
+    // under a last child, the parent's rail stays but its own is blank
+    assert!(
+        row("grandkid").starts_with("│     └─ ○ grandkid"),
+        "{lines:?}"
+    );
+    assert!(
+        row("other-root").starts_with("└─ ■ other-root"),
+        "{lines:?}"
+    );
+    // the guides are decoration: DarkGray, never the glyph's colour
+    let buf = draw(&app, 100, 30);
+    let y = row_of(&buf, "kid-one");
+    assert_eq!(buf[(1, y)].fg, Color::DarkGray);
+    assert_eq!(buf[(4, y)].fg, Color::DarkGray);
+    // without groups the roots sit flush left and children hang off them
+    for x in &mut s {
+        x.group = None;
+    }
+    let app = app_with(s, vec![], (100, 30));
+    let lines: Vec<String> = text(&draw(&app, 100, 30))
+        .iter()
+        .map(|l| l.chars().skip(1).collect())
+        .collect();
+    let has = |p: &str| lines.iter().any(|l| l.starts_with(p));
+    assert!(has("● parent"), "{lines:?}");
+    assert!(has("├─ ○ kid-one"), "{lines:?}");
+    assert!(has("└─ ◐ kid-two"), "{lines:?}");
+    assert!(has("   └─ ○ grandkid"), "{lines:?}");
+}
+
+#[test]
+fn collapsed_groups_keep_their_status_badges() {
+    let mut app = sample_app((100, 30));
+    key(&mut app, KeyCode::Down); // the work header
+    key(&mut app, KeyCode::Char(' '));
+    let buf = draw(&app, 100, 30);
+    let s = screen(&buf);
+    let y = row_of(&buf, "▸ work (3)");
+    let line = &text(&buf)[usize::from(y)];
+    assert!(line.contains("◐1 ●1"), "{line}");
+    let list_w = usize::from(app.areas().list.width);
+    let list: Vec<String> = text(&buf)
+        .iter()
+        .map(|l| l.chars().take(list_w).collect())
+        .collect();
+    assert!(
+        !list.iter().any(|l| l.contains("api")),
+        "members hidden:\n{s}"
+    );
+    // the preview lists the members of the collapsed group
+    assert!(s.contains("State         collapsed"), "{s}");
+    assert!(s.contains("◐ api-tests"), "{s}");
+    assert!(s.contains("expand"), "{s}");
+    // on a not-selected row the badges keep their colours
+    key(&mut app, KeyCode::Up);
+    let buf = draw(&app, 100, 30);
+    let y = row_of(&buf, "▸ work (3)");
+    assert_eq!(cells_of(&buf, y, "◐1")[0].fg, Color::Yellow);
+    assert_eq!(cells_of(&buf, y, "●1")[0].fg, Color::Green);
+}
+
+#[test]
+fn the_selection_is_a_bar_that_keeps_the_glyph_colour() {
+    let mut app = sample_app((100, 30));
+    key(&mut app, KeyCode::Down); // work header
+    key(&mut app, KeyCode::Down); // api (running)
+    let buf = draw(&app, 100, 30);
+    let a = app.areas();
+    let y = row_of(&buf, "├─ ● api ");
+    assert_eq!(buf[(0, y)].symbol(), "›");
+    let glyph_cell = cells_of(&buf, y, "●")[0];
+    assert_eq!(glyph_cell.fg, Color::Green, "glyph keeps its colour");
+    assert!(!glyph_cell.modifier.contains(Modifier::REVERSED));
+    // from the title to the list's right edge: reverse video, default colours
+    let title = cells_of(&buf, y, "api ");
+    assert!(
+        title
+            .iter()
+            .all(|c| c.modifier.contains(Modifier::REVERSED))
+    );
+    assert!(
+        title
+            .iter()
+            .all(|c| c.fg == Color::Reset && c.bg == Color::Reset)
+    );
+    let last = &buf[(a.list.width - 1, y)];
+    assert!(last.modifier.contains(Modifier::REVERSED));
+    // the tool name in the bar is not coloured (no coloured block)
+    assert!(
+        cells_of(&buf, y, "claude")
+            .iter()
+            .all(|c| c.fg == Color::Reset)
+    );
+    // no other list row is highlighted
+    for row in a.list_inner.y..a.list_inner.y + a.list_inner.height {
+        if row == y {
+            continue;
+        }
+        for x in 0..a.list.width {
+            assert!(
+                !buf[(x, row)].modifier.contains(Modifier::REVERSED),
+                "row {row}:\n{}",
+                screen(&buf)
+            );
+        }
+    }
+    // waiting and error titles are bold, others not
+    let y = row_of(&buf, "api-tests");
+    assert!(
+        cells_of(&buf, y, "api-tests")
+            .iter()
+            .all(|c| c.modifier.contains(Modifier::BOLD))
+    );
+    let y = row_of(&buf, "docs");
+    assert!(
+        cells_of(&buf, y, "docs")
+            .iter()
+            .all(|c| !c.modifier.contains(Modifier::BOLD))
+    );
+}
+
+/// Footer hints from most to least important.
+const HINT_PRIORITY: [&str; 16] = [
+    "help", "quit", "attach", "new", "filter", "start", "stop", "status", "waiting", "delete",
+    "restart", "rename", "move", "child", "ack", "archived",
+];
+
+#[test]
+fn footer_hints_degrade_by_importance() {
+    let mut previous = usize::MAX;
+    for w in [220u16, 170, 120, 100, 80, 60, 40, 24] {
+        let app = sample_app((w, 30));
+        let buf = draw(&app, w, 30);
+        let footer = text(&buf).last().unwrap().clone();
+        let words: Vec<&str> = footer.split_whitespace().collect();
+        let shown: Vec<bool> = HINT_PRIORITY.iter().map(|h| words.contains(h)).collect();
+        assert!(shown[0] && shown[1], "help and quit always: {footer:?}");
+        let n = shown.iter().filter(|s| **s).count();
+        assert!(
+            shown.iter().take(n).all(|s| *s),
+            "least important dropped first at {w}: {footer:?}"
+        );
+        assert!(n <= previous, "{w}: {footer:?}");
+        previous = n;
+        // key caps are chips: the key in reverse video
+        let y = buf.area.height - 1;
+        let q = cells_of(&buf, y, " q ");
+        assert!(q.iter().all(|c| c.modifier.contains(Modifier::REVERSED)));
+        // help and quit sit at the right edge
+        assert!(footer.trim_end().ends_with("quit"), "{footer:?}");
+        if w >= 220 {
+            assert_eq!(n, HINT_PRIORITY.len(), "{footer:?}");
+        }
+        if w <= 40 {
+            assert!(n < 6, "{footer:?}");
+        }
+    }
+    // a group row: Enter folds it
+    let mut app = sample_app((120, 30));
+    key(&mut app, KeyCode::Down);
+    let footer = text(&draw(&app, 120, 30)).last().unwrap().clone();
+    assert!(footer.contains("⏎  fold"), "{footer}");
+}
+
+#[test]
+fn no_color_keeps_states_distinguishable() {
+    let mut app = sample_app((120, 30));
+    app.settings.no_color = true;
+    let buf = draw(&app, 120, 30);
+    assert!(
+        buf.content
+            .iter()
+            .all(|c| c.fg == Color::Reset && c.bg == Color::Reset)
+    );
+    let s = screen(&buf);
+    // one glyph per status
+    for g in ["◐", "●", "○", "■", "✕"] {
+        assert!(s.contains(g), "{g}:\n{s}");
+    }
+    // attention: bold titles; the selection and chips: reverse video
+    let y = row_of(&buf, "api-tests");
+    assert!(
+        cells_of(&buf, y, "api-tests")[0]
+            .modifier
+            .contains(Modifier::BOLD)
+    );
+    let y = row_of(&buf, "›");
+    assert!(
+        cells_of(&buf, y, "日本語")[0]
+            .modifier
+            .contains(Modifier::REVERSED | Modifier::BOLD)
+    );
+    assert!(
+        cells_of(&buf, 1, " All 5 ")[0]
+            .modifier
+            .contains(Modifier::REVERSED)
+    );
+    let y = buf.area.height - 1;
+    assert!(
+        cells_of(&buf, y, " q ")[0]
+            .modifier
+            .contains(Modifier::REVERSED)
+    );
+    // section titles stay bold
+    assert!(
+        cells_of(&buf, 2, "SESSIONS")[0]
+            .modifier
+            .contains(Modifier::BOLD)
+    );
+}
+
+/// The chrome uses only palette colours that read on dark and on light
+/// backgrounds (no RGB, no 256-colour indices, no black/white/grey or
+/// bright variants) and never sets a background colour: whatever the
+/// terminal theme, the UI is drawn in its own colours.
+#[test]
+fn chrome_uses_only_theme_safe_palette_colours() {
+    let mut states = vec![sample_app((150, 40))];
+    let mut on_group = sample_app((150, 40));
+    key(&mut on_group, KeyCode::Down);
+    states.push(on_group);
+    let mut filtered = sample_app((150, 40));
+    key(&mut filtered, KeyCode::Tab);
+    key(&mut filtered, KeyCode::Tab);
+    states.push(filtered);
+    for code in [KeyCode::Char('?'), KeyCode::Char('n'), KeyCode::Char('d')] {
+        let mut a = sample_app((150, 40));
+        key(&mut a, code);
+        states.push(a);
+    }
+    let mut stopped = sample_app((150, 40));
+    while stopped.selected_session().is_none_or(|x| x.title != "docs") {
+        key(&mut stopped, KeyCode::Down);
+    }
+    states.push(stopped);
+    for app in &mut states {
+        for (w, h) in [(150u16, 40u16), (100, 30), (60, 20), (40, 10)] {
+            app.update(Msg::Resize(w, h), now());
+            let buf = draw(app, w, h);
+            let body = app.areas().preview.map(|p| p.body);
+            for y in 0..h {
+                for x in 0..w {
+                    if body.is_some_and(|b| b.contains(Position::new(x, y))) {
+                        continue; // the captured pane keeps its own colours
+                    }
+                    let c = &buf[(x, y)];
+                    assert!(
+                        theme::ALLOWED_FG.contains(&c.fg),
+                        "fg {:?} at {x},{y} ({w}x{h}):\n{}",
+                        c.fg,
+                        screen(&buf)
+                    );
+                    assert_eq!(c.bg, Color::Reset, "bg at {x},{y} ({w}x{h})");
+                }
+            }
+        }
+    }
+}
+
+/// Grep-style guard: no RGB or 256-colour index in the TUI sources (the
+/// ANSI parser that reproduces a captured pane's own colours aside).
+#[test]
+fn no_rgb_or_indexed_colours_in_the_tui_sources() {
+    let banned = [concat!("Color::", "Rgb"), concat!("Color::", "Indexed")];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tui");
+    let mut stack = vec![root];
+    let mut checked = 0;
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let name = path.file_name().unwrap().to_string_lossy().into_owned();
+            if !name.ends_with(".rs") || name == "ansi.rs" {
+                continue;
+            }
+            let src = std::fs::read_to_string(&path).unwrap();
+            for b in banned {
+                assert!(!src.contains(b), "{b} in {}", path.display());
+            }
+            checked += 1;
+        }
+    }
+    assert!(checked >= 10, "only {checked} files checked");
+}
+
+#[test]
+fn stopped_sessions_explain_themselves_and_offer_actions() {
+    let (mut s, g) = sample_sessions();
+    s[4].tool_session_id = Some("3f2a9c1e-0000-4000-8000-000000000000".into());
+    s[4].tool_resumable = true;
+    let mut app = app_with(s, g, (120, 40));
+    while app.selected_session().is_none_or(|x| x.title != "docs") {
+        key(&mut app, KeyCode::Down);
+    }
+    let buf = draw(&app, 120, 40);
+    let s = screen(&buf);
+    assert!(s.contains("docs  ■ stopped"), "{s}");
+    assert!(
+        s.contains("3f2a9c1e-0000-4000-8000-000000000000 · resumes on start"),
+        "{s}"
+    );
+    assert!(
+        s.contains("Not running · starting resumes conversation 3f2a9c1e"),
+        "{s}"
+    );
+    for action in [
+        "start and attach",
+        "start in the background",
+        "rename",
+        "delete",
+    ] {
+        assert!(s.contains(action), "{action}:\n{s}");
+    }
+    // ten fields at this height: all of them, in order
+    let p = app.areas().preview.unwrap();
+    let labels: Vec<String> = text(&buf)
+        [usize::from(p.header.y)..usize::from(p.header.y + p.header.height)]
+        .iter()
+        .map(|l| {
+            l.chars()
+                .skip(usize::from(p.header.x))
+                .collect::<String>()
+                .split("  ")
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        })
+        .filter(|l| !l.is_empty())
+        .collect();
+    assert_eq!(
+        labels[1..],
+        [
+            "Status",
+            "Path",
+            "Group",
+            "Tool",
+            "Account",
+            "Session",
+            "Conversation",
+            "Activity",
+            "Family"
+        ],
+        "{s}"
+    );
+}
+
+#[test]
+fn a_long_title_never_pushes_the_status_out_of_the_preview() {
+    let mut app = sample_app((100, 30));
+    while app
+        .selected_session()
+        .is_none_or(|x| !x.title.starts_with("a really long"))
+    {
+        key(&mut app, KeyCode::Down);
+    }
+    let buf = draw(&app, 100, 30);
+    let p = app.areas().preview.unwrap();
+    let title = &text(&buf)[usize::from(p.header.y)];
+    assert!(title.contains("a really long"), "{title}");
+    assert!(title.contains("…  ○ idle"), "{title}");
+}
+
+/// Draw-time benchmark, not a correctness test. Run with
+/// `cargo test --release --lib draw_benchmark -- --ignored --nocapture`.
+/// A 40-session list in 5 groups at 170x45 with a coloured 60-line preview;
+/// the selection alternates so every frame has a non-empty diff.
+#[test]
+#[ignore]
+fn draw_benchmark() {
+    let names = ["abbey", "archives", "data_store", "home", "mesh"];
+    let statuses = [
+        Status::Running,
+        Status::Waiting,
+        Status::Idle,
+        Status::Stopped,
+        Status::Error,
+        Status::Stopped,
+        Status::Idle,
+    ];
+    let mut sessions = Vec::new();
+    for i in 0..40usize {
+        let mut s = sess(
+            &format!("s{i:02}"),
+            &format!("session {i} 日本語 with a longer title"),
+            Some(names[i % names.len()]),
+            statuses[i % statuses.len()],
+        );
+        s.status_updated_at = WALL0 - 90_000 * i64::try_from(i).unwrap();
+        if i % 9 == 4 {
+            s.parent_id = Some("s00".into());
+        }
+        sessions.push(s);
+    }
+    let groups: Vec<Group> = names.iter().map(|n| group(n)).collect();
+    let mut app = app_with(sessions, groups, (170, 45));
+    let text: String = (0..60)
+        .map(|i| {
+            format!(
+                "\u{1b}[3{}mline {i} of output\u{1b}[0m and plain text\n",
+                i % 8
+            )
+        })
+        .collect();
+    app.update(
+        Msg::Preview(Box::new(PreviewUpdate {
+            id: "s00".into(),
+            result: Ok(crate::tui::ansi::parse(&text)),
+            activity: 0,
+            captured_at_ms: WALL0,
+            lines: 60,
+            recorded: false,
+        })),
+        now(),
+    );
+    let first = app
+        .rows
+        .iter()
+        .position(|r| matches!(r, Row::Session { .. }))
+        .unwrap();
+    let mut t = Terminal::new(TestBackend::new(170, 45)).unwrap();
+    let n = 3000u32;
+    let mut total = Duration::ZERO;
+    for i in 0..n {
+        app.selected = first + usize::try_from(i % 2).unwrap();
+        let start = Instant::now();
+        t.draw(|f| render(&app, f)).unwrap();
+        total += start.elapsed();
+    }
+    println!(
+        "draw_benchmark: {:.1} us per frame over {n} frames",
+        total.as_secs_f64() * 1e6 / f64::from(n)
+    );
+    // The same frame again and again: the render itself, no diff to flush.
+    app.selected = first;
+    let mut total = Duration::ZERO;
+    for _ in 0..n {
+        let start = Instant::now();
+        t.draw(|f| render(&app, f)).unwrap();
+        total += start.elapsed();
+    }
+    println!(
+        "draw_benchmark (unchanged frame): {:.1} us per frame",
+        total.as_secs_f64() * 1e6 / f64::from(n)
+    );
 }

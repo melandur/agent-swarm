@@ -2,17 +2,20 @@
 //! view, so both always agree.
 //!
 //! ```text
-//! ┌ sessions ──────────┐┌ preview ──────────────────────┐
-//! │ list_inner         ││ header (1 or 3 lines)         │
-//! │                    │├───────────────────────────────┤
-//! │                    ││ body (captured pane)          │
-//! └────────────────────┘└───────────────────────────────┘
-//!  hints / flash / filter input
-//!  summary
+//!  agent-swarm  ◐ 1 waiting · ● 2 running …      pass 1.2ms · tmux ✓ · v0.1.0   header
+//!   All 9   ◐ 1   ● 2   ○ 3   ✕ 1   ■ 2   /api                                  chips
+//!  SESSIONS 9 ─────────────────────┬─ PREVIEW ──────────────────────────────────  titles
+//! ›▾ work (3)                ◐1 ●1 │ api  ● running              claude  work     list_inner │ preview.header
+//!  ├─ ● api            claude   2m │ Status   ● running · 2m ago
+//!  │  └─ ◐ api-tests   claude   2m │ …
+//!                                  │ Output ──────────────────────────────────     preview.separator
+//!                                  │ captured pane                                preview.body
+//!  ⏎ attach  n new … │ / filter …                               ? help  q quit    footer
 //! ```
 //!
-//! Degrades step by step: no preview below 72 columns, no borders when
-//! tiny, one bottom line below 8 rows, none below 4.
+//! Degrades step by step: no preview below 72 columns, one header line
+//! below 16 rows, no footer below 8 rows, no header and no section titles
+//! below 4 rows. The preview header shrinks with the height (fewer fields).
 
 use ratatui::layout::Rect;
 
@@ -20,57 +23,72 @@ pub const PREVIEW_MIN_WIDTH: u16 = 72;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PreviewAreas {
+    /// The preview column (right of the divider, below the header).
     pub outer: Rect,
+    /// Title line and labelled fields.
     pub header: Rect,
-    /// The separator line between header and body (height 0 if none).
+    /// The "Output" rule between header and body (height 0 if none).
     pub separator: Rect,
+    /// The captured pane.
     pub body: Rect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Areas {
+    /// App name, counts per status, health indicators.
+    pub header: Option<Rect>,
+    /// Status filter chips and the text filter.
+    pub chips: Option<Rect>,
+    /// Section titles ("SESSIONS", "PREVIEW") on a thin rule.
+    pub titles: Option<Rect>,
+    /// The list column (from the section titles down).
     pub list: Rect,
+    /// The list rows.
     pub list_inner: Rect,
-    pub borders: bool,
+    /// The vertical rule between list and preview (from the titles down).
+    pub divider: Option<Rect>,
     pub preview: Option<PreviewAreas>,
     /// Key hints, transient messages, the filter input.
-    pub hints: Option<Rect>,
-    /// Counts per status, pass time, tmux indicator.
-    pub summary: Option<Rect>,
+    pub footer: Option<Rect>,
 }
 
-fn inner(r: Rect) -> Rect {
-    Rect {
-        x: r.x.saturating_add(1),
-        y: r.y.saturating_add(1),
-        width: r.width.saturating_sub(2),
-        height: r.height.saturating_sub(2),
+/// Rows of the preview header for a preview column of height `h`
+/// (title line, blank lines, fields).
+fn preview_header_height(h: u16) -> u16 {
+    match h {
+        30.. => 13,
+        22.. => 8,
+        14.. => 5,
+        7.. => 2,
+        _ => 1,
     }
 }
 
 pub fn compute(area: Rect) -> Areas {
-    let bottom_h = if area.height >= 8 {
-        2
-    } else if area.height >= 4 {
-        1
-    } else {
-        0
+    let header_h: u16 = match area.height {
+        16.. => 2,
+        4.. => 1,
+        _ => 0,
     };
-    let main = Rect {
-        height: area.height - bottom_h,
-        ..area
-    };
-    let hints = (bottom_h == 2).then(|| Rect {
-        y: main.y + main.height,
+    let footer_h: u16 = u16::from(area.height >= 8);
+    let header = (header_h >= 1).then_some(Rect { height: 1, ..area });
+    let chips = (header_h == 2).then(|| Rect {
+        y: area.y + 1,
         height: 1,
         ..area
     });
-    let summary = (bottom_h >= 1).then(|| Rect {
+    let footer = (footer_h == 1).then(|| Rect {
         y: area.y + area.height - 1,
         height: 1,
         ..area
     });
-    let borders = main.width >= 16 && main.height >= 4;
+    let main = Rect {
+        y: area.y + header_h,
+        height: area.height - header_h - footer_h,
+        ..area
+    };
+    let titles_h: u16 = u16::from(main.height >= 5 && main.width >= 16);
+    let titles = (titles_h == 1).then_some(Rect { height: 1, ..main });
     let show_preview = main.width >= PREVIEW_MIN_WIDTH && main.height >= 6;
     let list_w = if show_preview {
         (main.width * 2 / 5).clamp(32, 64)
@@ -81,22 +99,38 @@ pub fn compute(area: Rect) -> Areas {
         width: list_w,
         ..main
     };
-    let list_inner = if borders { inner(list) } else { list };
+    let list_inner = Rect {
+        y: list.y + titles_h,
+        height: list.height - titles_h,
+        ..list
+    };
+    let divider = show_preview.then(|| Rect {
+        x: main.x + list_w,
+        width: 1,
+        ..main
+    });
     let preview = show_preview.then(|| {
         let outer = Rect {
-            x: main.x + list_w,
-            width: main.width - list_w,
+            x: main.x + list_w + 1,
+            width: main.width - list_w - 1,
             ..main
         };
-        let pin = inner(outer);
-        let (header_h, sep_h) = if pin.height >= 10 { (3, 1) } else { (1, 0) };
+        // One column of padding on each side, below the section titles.
+        let pin = Rect {
+            x: outer.x + 1,
+            y: outer.y + titles_h,
+            width: outer.width.saturating_sub(2),
+            height: outer.height - titles_h,
+        };
+        let header_h = preview_header_height(pin.height).min(pin.height);
+        let sep_h = u16::from(pin.height >= 4).min(pin.height - header_h);
         let header = Rect {
-            height: header_h.min(pin.height),
+            height: header_h,
             ..pin
         };
         let separator = Rect {
             y: header.y + header.height,
-            height: sep_h.min(pin.height - header.height),
+            height: sep_h,
             ..pin
         };
         let body = Rect {
@@ -112,12 +146,14 @@ pub fn compute(area: Rect) -> Areas {
         }
     });
     Areas {
+        header,
+        chips,
+        titles,
         list,
         list_inner,
-        borders,
+        divider,
         preview,
-        hints,
-        summary,
+        footer,
     }
 }
 
@@ -134,25 +170,37 @@ mod tests {
                 && inner.y + inner.height <= outer.y + outer.height)
     }
 
+    fn overlap(a: Rect, b: Rect) -> bool {
+        !a.intersection(b).is_empty()
+    }
+
     #[test]
-    fn every_size_stays_in_bounds() {
+    fn every_size_stays_in_bounds_without_overlaps() {
         for w in 0..=130u16 {
             for h in 0..=40u16 {
                 let area = Rect::new(0, 0, w, h);
                 let a = compute(area);
                 assert!(within(a.list, area), "{w}x{h}");
                 assert!(within(a.list_inner, a.list), "{w}x{h}");
+                let bars = [a.header, a.chips, a.footer];
+                for r in bars.iter().flatten().chain(a.titles.iter()) {
+                    assert!(within(*r, area), "{w}x{h}");
+                    assert!(!overlap(*r, a.list_inner), "{w}x{h}");
+                }
+                for r in bars.iter().flatten() {
+                    assert!(!overlap(*r, a.list), "{w}x{h}");
+                }
                 if let Some(p) = a.preview {
+                    let d = a.divider.unwrap_or_else(|| panic!("divider expected"));
                     assert!(within(p.outer, area));
                     assert!(within(p.header, p.outer));
+                    assert!(within(p.separator, p.outer));
                     assert!(within(p.body, p.outer));
-                    assert_eq!(a.list.width + p.outer.width, w);
-                }
-                if let Some(hn) = a.hints {
-                    assert!(within(hn, area));
-                }
-                if let Some(s) = a.summary {
-                    assert!(within(s, area));
+                    assert!(!overlap(p.header, p.body));
+                    assert!(!overlap(d, a.list) && !overlap(d, p.outer));
+                    assert_eq!(a.list.width + d.width + p.outer.width, w);
+                } else {
+                    assert!(a.divider.is_none());
                 }
             }
         }
@@ -161,16 +209,29 @@ mod tests {
     #[test]
     fn typical_sizes() {
         let a = compute(Rect::new(0, 0, 120, 40));
-        assert!(a.borders);
+        assert!(a.header.is_some() && a.chips.is_some() && a.footer.is_some());
+        assert!(a.titles.is_some());
         assert_eq!(a.list.width, 48);
+        assert_eq!(a.list_inner.y, 3);
+        assert_eq!(a.list_inner.height, 40 - 2 - 1 - 1);
         let p = a.preview.unwrap_or_else(|| panic!("preview expected"));
-        assert_eq!(p.header.height, 3);
-        assert_eq!(p.body.height, 40 - 2 - 2 - 3 - 1);
-        assert!(a.hints.is_some() && a.summary.is_some());
+        // 36 rows of preview: title, blank, ten fields, blank; the rule
+        assert_eq!(p.header.height, 13);
+        assert_eq!(p.separator.height, 1);
+        assert_eq!(p.body.height, 36 - 13 - 1);
+        // fewer fields when shorter
+        let a = compute(Rect::new(0, 0, 100, 30));
+        let p = a.preview.unwrap_or_else(|| panic!("preview expected"));
+        assert_eq!(p.header.height, 8);
         let a = compute(Rect::new(0, 0, 60, 20));
-        assert!(a.preview.is_none());
+        assert!(a.preview.is_none() && a.divider.is_none());
         assert_eq!(a.list.width, 60);
+        let a = compute(Rect::new(0, 0, 80, 12));
+        assert!(a.chips.is_none() && a.header.is_some() && a.footer.is_some());
+        let a = compute(Rect::new(0, 0, 40, 6));
+        assert!(a.header.is_some() && a.footer.is_none());
         let a = compute(Rect::new(0, 0, 10, 3));
-        assert!(!a.borders && a.summary.is_none() && a.hints.is_none());
+        assert!(a.header.is_none() && a.footer.is_none() && a.titles.is_none());
+        assert_eq!(a.list_inner, Rect::new(0, 0, 10, 3));
     }
 }

@@ -5,6 +5,16 @@
 pub use crate::core::text::{fit, truncate, truncate_start, width};
 pub use crate::core::util::tilde;
 
+/// [`width`] with a fast path for printable ASCII (one cell per byte):
+/// the view measures every span it draws, and most are ASCII.
+pub fn cells(s: &str) -> usize {
+    if s.bytes().all(|b| (0x20..0x7f).contains(&b)) {
+        s.len()
+    } else {
+        width(s)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -20,6 +30,22 @@ mod tests {
         assert_eq!(width("a\u{1b}b"), 2);
         assert_eq!(width(""), 0);
         assert_eq!(width("e\u{301}"), 1); // combining accent
+    }
+
+    #[test]
+    fn cells_is_width() {
+        for s in [
+            "",
+            "plain ascii ~!@#",
+            "tab\tand\u{1b}[31mescape",
+            "\r\n",
+            "日本語",
+            "● running · 2m",
+            "e\u{301}",
+            "\u{7f}del",
+        ] {
+            assert_eq!(cells(s), width(s), "{s:?}");
+        }
     }
 
     /// The core implementation must agree with what ratatui draws.

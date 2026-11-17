@@ -4,7 +4,9 @@
 //!
 //! * [`app`] — the [`app::App`] state and its reducer
 //!   `update(msg, now) -> Vec<Effect>`. No IO; time is injected.
-//! * [`view`] — `render(&App, &mut Frame)`, a pure function of the state.
+//! * [`view`] — `render(&App, &mut Frame)`, a pure function of the state,
+//!   drawn with the [`theme`] styles only (ANSI palette and modifiers, so
+//!   the UI follows the terminal theme).
 //! * [`rows`] — grouping, filtering and parent/child nesting of the list.
 //! * [`layout`] — the screen layout shared by reducer and view.
 //! * [`runtime`] — terminal setup/teardown, the event loop and the worker
@@ -21,6 +23,7 @@ pub mod layout;
 pub mod rows;
 pub mod runtime;
 pub mod text;
+pub mod theme;
 pub mod view;
 
 use crate::core::Context;
