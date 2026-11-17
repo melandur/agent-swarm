@@ -89,6 +89,18 @@ pub fn run(json: bool, reset_perf: bool) -> Result<ExitCode> {
             add("keys", Level::Warn, format!("[keys] {p}"));
         }
     }
+    // The TUI's colours here (NO_COLOR, COLORTERM); a name that is no theme
+    // never stops the TUI (the default applies): a warning.
+    let theme = crate::tui::theme::choose_from_env(&config.tui.theme);
+    if let Some(p) = &theme.problem {
+        add("theme", Level::Warn, p.clone());
+    }
+    let level = if theme.fallback.is_some() {
+        Level::Info
+    } else {
+        Level::Ok
+    };
+    add("theme", level, theme.summary());
     crate::core::log::init(
         paths.log_file(),
         config.effective_log_level(),

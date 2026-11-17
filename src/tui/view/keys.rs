@@ -43,7 +43,7 @@ pub(super) fn render(app: &App, f: &mut Frame<'_>, area: Rect, v: &KeysView) {
     let want = problem_lines + rows.len() + 3 + 2;
     let h = u16::try_from(want).unwrap_or(u16::MAX).min(outer.height);
     let r = centered(outer, w, h);
-    let inner = popup(f, r, "Key bindings", theme::ACCENT);
+    let inner = popup(f, r, "Key bindings", theme::Popup::Plain);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -134,7 +134,7 @@ fn action_rows(app: &App, v: &KeysView, w: usize) -> (Vec<Line<'static>>, usize)
     for scope in Scope::ALL {
         let mut t = Spans::default();
         t.push(" ", theme::text());
-        t.push(scope.title(), theme::heading());
+        t.push(scope.title(), theme::section());
         t.push(" ", theme::text());
         t.push("─".repeat(w.saturating_sub(t.width + 1)), theme::muted());
         out.push(t.clip(w).line());
@@ -176,7 +176,7 @@ fn action_row(
     s.push(" ", bar(theme::text()));
     s.push(fit(cmd.label(), label_w), bar(theme::text()));
     s.push("  ", bar(theme::text()));
-    // The chips keep their style in the selection bar (a key cap on it).
+    // The chips stay key caps in the selection bar.
     let keys = app.keymap.keys(cmd);
     let keys_w = w.saturating_sub(s.width + id_w);
     let mut chips = Spans::default();
@@ -196,7 +196,14 @@ fn action_row(
         if chips.width > 0 {
             chips.push(" ", bar(theme::text()));
         }
-        chips.push(chip, theme::key_chip());
+        chips.push(
+            chip,
+            if selected {
+                theme::key_chip_in_bar()
+            } else {
+                theme::key_chip()
+            },
+        );
     }
     let chips = chips.clip(keys_w);
     let pad = keys_w.saturating_sub(chips.width);

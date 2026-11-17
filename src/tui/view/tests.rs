@@ -15,6 +15,7 @@ use crate::core::model::{Group, Session};
 use crate::core::tmux::{PaneInfo, TmuxSnapshot};
 use crate::tui::app::{Msg, Now, PreviewUpdate, Settings, StatusUpdate};
 use crate::tui::rows::tests::{group, sess};
+use crate::tui::theme::Theme;
 
 const WALL0: i64 = 1_800_000_000_000;
 
@@ -36,6 +37,9 @@ fn settings() -> Settings {
         detach_key: "C-q".into(),
         scope_group: None,
         no_color: false,
+        // the tests below assume the terminal theme; the agent-deck one
+        // has its own tests
+        theme: Theme::Terminal,
     }
 }
 
@@ -959,10 +963,10 @@ fn no_color_keeps_states_distinguishable() {
     );
 }
 
-/// The chrome uses only palette colours that read on dark and on light
-/// backgrounds (no RGB, no 256-colour indices, no black/white/grey or
-/// bright variants) and never sets a background colour: whatever the
-/// terminal theme, the UI is drawn in its own colours.
+/// In the terminal theme the chrome uses only palette colours that read on
+/// dark and on light backgrounds (no RGB, no 256-colour indices, no
+/// black/white/grey or bright variants) and never sets a background
+/// colour: whatever the terminal theme, the UI is drawn in its own colours.
 #[test]
 fn chrome_uses_only_theme_safe_palette_colours() {
     let mut states = vec![sample_app((150, 40))];
@@ -984,6 +988,7 @@ fn chrome_uses_only_theme_safe_palette_colours() {
     }
     states.push(stopped);
     for app in &mut states {
+        assert_eq!(app.settings.theme, Theme::Terminal);
         for (w, h) in [(150u16, 40u16), (100, 30), (60, 20), (40, 10)] {
             app.update(Msg::Resize(w, h), now());
             let buf = draw(app, w, h);
@@ -1008,12 +1013,18 @@ fn chrome_uses_only_theme_safe_palette_colours() {
 }
 
 /// Grep-style guard: no RGB or 256-colour index in the TUI sources (the
-/// ANSI parser that reproduces a captured pane's own colours aside).
+/// palette and the ANSI parser that reproduces a captured pane's own
+/// colours aside), and the views name no colour at all: they draw with the
+/// theme's styles (`Color::Reset` only to drop colours under `NO_COLOR`).
 #[test]
 fn no_rgb_or_indexed_colours_in_the_tui_sources() {
-    let banned = [concat!("Color::", "Rgb"), concat!("Color::", "Indexed")];
+    let banned = [
+        concat!("Color::", "Rgb"),
+        concat!("Color::", "Indexed"),
+        concat!("Color::", "from_"),
+    ];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tui");
-    let mut stack = vec![root];
+    let mut stack = vec![root.clone()];
     let mut checked = 0;
     while let Some(dir) = stack.pop() {
         for e in std::fs::read_dir(&dir).unwrap() {
@@ -1023,7 +1034,8 @@ fn no_rgb_or_indexed_colours_in_the_tui_sources() {
                 continue;
             }
             let name = path.file_name().unwrap().to_string_lossy().into_owned();
-            if !name.ends_with(".rs") || name == "ansi.rs" {
+            let in_theme = path.parent().is_some_and(|d| d.ends_with("theme"));
+            if !name.ends_with(".rs") || name == "ansi.rs" || name == "theme.rs" || in_theme {
                 continue;
             }
             let src = std::fs::read_to_string(&path).unwrap();
@@ -1034,6 +1046,13 @@ fn no_rgb_or_indexed_colours_in_the_tui_sources() {
         }
     }
     assert!(checked >= 10, "only {checked} files checked");
+    let views = ["view.rs", "view/bars.rs", "view/preview.rs", "view/keys.rs"];
+    for v in views {
+        let src = std::fs::read_to_string(root.join(v)).unwrap();
+        let named = src.matches("Color::").count();
+        let reset = src.matches("Color::Reset").count();
+        assert_eq!(named, reset, "{v} names a colour: use the theme");
+    }
 }
 
 #[test]
@@ -1666,6 +1685,334 @@ fn no_ratatui_word_wrap_in_the_tui_sources() {
         }
     }
     assert!(checked >= 10, "only {checked} files checked");
+}
+
+// ----- the agent-deck theme --------------------------------------------------
+
+/// `app`, drawn in the agent-deck theme.
+fn deck(mut app: App) -> App {
+    app.settings.theme = Theme::AgentDeck;
+    app
+}
+
+/// A live capture of session `id`'s pane.
+fn capture(app: &mut App, id: &str, text: &str) {
+    app.update(
+        Msg::Preview(Box::new(PreviewUpdate {
+            id: id.into(),
+            result: Ok(crate::tui::ansi::parse(text)),
+            activity: 0,
+            captured_at_ms: WALL0,
+            lines: 20,
+            recorded: false,
+        })),
+        now(),
+    );
+}
+
+/// What the agent-deck tests draw, by name: the main screen with a live
+/// session selected (its pane captured in colour), a group, a status
+/// filter, a stopped session, the keybinding screen and the dialogs.
+fn deck_states() -> Vec<(&'static str, App)> {
+    let state = |name: &'static str, keys: &[KeyCode]| {
+        let mut a = deck(sample_app((120, 35)));
+        capture(
+            &mut a,
+            "a1",
+            "\u{1b}[32m> working\u{1b}[0m on it\n\u{1b}[1;38;2;255;0;0mred\u{1b}[0m",
+        );
+        for k in keys {
+            key(&mut a, *k);
+        }
+        (name, a)
+    };
+    let mut states = vec![
+        state("main", &[KeyCode::Down, KeyCode::Down]),
+        state("group", &[KeyCode::Down]),
+        state("filter", &[KeyCode::Tab, KeyCode::Tab]),
+        state("keys", &[KeyCode::Char('?')]),
+        state(
+            "keys, a row down",
+            &[KeyCode::Char('?'), KeyCode::Down, KeyCode::Down],
+        ),
+        state("new", &[KeyCode::Char('n')]),
+        state("delete", &[KeyCode::Char('d')]),
+        state(
+            "rename",
+            &[KeyCode::Down, KeyCode::Down, KeyCode::Char('R')],
+        ),
+    ];
+    let (_, mut stopped) = state("stopped", &[]);
+    while stopped.selected_session().is_none_or(|x| x.title != "docs") {
+        key(&mut stopped, KeyCode::Down);
+    }
+    states.push(("stopped", stopped));
+    states
+}
+
+/// The first popup frame on screen.
+fn popup_rect(buf: &Buffer) -> Option<Rect> {
+    let (x0, y0) = find(buf, "╭")?;
+    let x1 = (x0 + 1..buf.area.width).find(|x| buf[(*x, y0)].symbol() == "╮")?;
+    let y1 = (y0 + 1..buf.area.height).find(|y| buf[(x0, *y)].symbol() == "╰")?;
+    Some(Rect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1))
+}
+
+/// The cells of the chrome: not the captured pane (outside a popup), not
+/// the cells a wide character covers (the terminal draws it over them).
+fn chrome_cells(app: &App, buf: &Buffer) -> Vec<(u16, u16)> {
+    let body = app.areas().preview.map(|p| p.body);
+    let popup = popup_rect(buf);
+    let mut out = Vec::new();
+    for y in 0..buf.area.height {
+        let mut skip = 0;
+        for x in 0..buf.area.width {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            skip = width(buf[(x, y)].symbol()).saturating_sub(1);
+            let at = Position::new(x, y);
+            if body.is_some_and(|b| b.contains(at)) && !popup.is_some_and(|p| p.contains(at)) {
+                continue;
+            }
+            out.push((x, y));
+        }
+    }
+    out
+}
+
+/// In the agent-deck theme every cell of the chrome, popups included, has
+/// its foreground and background from the palette (nothing is left to the
+/// terminal's colours); text reads on what it is drawn on (WCAG AA, 4.5),
+/// the status glyphs as graphics (3); popups are filled with the surface.
+#[test]
+fn agent_deck_draws_every_cell_from_its_palette() {
+    use crate::tui::theme::{AGENT_DECK, colours, contrast, tokyo_night};
+    let palette = colours(&AGENT_DECK);
+    let glyphs = ["◌", "●", "◐", "○", "■", "✕"];
+    let mut popups = 0;
+    for (name, mut app) in deck_states() {
+        for (w, h) in [(120u16, 35u16), (60, 20), (40, 12)] {
+            app.update(Msg::Resize(w, h), now());
+            let buf = draw(&app, w, h);
+            let popup = popup_rect(&buf);
+            popups += usize::from(popup.is_some());
+            let at = |x: u16, y: u16| format!("{name} {w}x{h} at {x},{y}:\n{}", screen(&buf));
+            for (x, y) in chrome_cells(&app, &buf) {
+                let c = &buf[(x, y)];
+                assert!(palette.contains(&c.fg), "fg {:?}, {}", c.fg, at(x, y));
+                assert!(palette.contains(&c.bg), "bg {:?}, {}", c.bg, at(x, y));
+                assert!(
+                    !c.modifier.intersects(Modifier::REVERSED | Modifier::DIM),
+                    "{:?}, {}",
+                    c.modifier,
+                    at(x, y)
+                );
+                let sym = c.symbol();
+                let ratio = contrast(c.fg, c.bg).unwrap();
+                if sym.chars().any(char::is_alphanumeric) {
+                    assert!(ratio >= 4.5, "{sym:?} {ratio:.2}, {}", at(x, y));
+                } else if glyphs.contains(&sym) {
+                    assert!(ratio >= 3.0, "{sym:?} {ratio:.2}, {}", at(x, y));
+                }
+                if popup.is_some_and(|p| p.contains(Position::new(x, y))) {
+                    assert_ne!(c.bg, tokyo_night::BG, "popup not filled, {}", at(x, y));
+                }
+            }
+            if let Some(p) = popup {
+                assert_eq!(buf[(p.x, p.y)].bg, tokyo_night::SURFACE);
+            }
+        }
+    }
+    assert!(popups >= 10, "{popups} popups drawn");
+}
+
+/// The roles, where agent-deck has them: the selection bar, key caps,
+/// chips, group names, tool names, the header.
+#[test]
+fn agent_deck_selection_chips_and_names() {
+    use crate::tui::theme::tokyo_night::*;
+    let mut app = deck(sample_app((120, 35)));
+    key(&mut app, KeyCode::Down); // work header
+    key(&mut app, KeyCode::Down); // api (running)
+    let buf = draw(&app, 120, 35);
+    let a = app.areas();
+    let y = row_of(&buf, "├─ ● api ");
+    // the marker, the guide and the glyph stay on the background
+    let (marker, guide) = (&buf[(0, y)], &buf[(1, y)]);
+    assert_eq!(marker.symbol(), "›");
+    assert_eq!((marker.fg, marker.bg), (ACCENT, BG));
+    assert!(marker.modifier.contains(Modifier::BOLD));
+    assert_eq!((guide.fg, guide.bg), (TEXT, BG));
+    let glyph_cell = cells_of(&buf, y, "●")[0];
+    assert_eq!((glyph_cell.fg, glyph_cell.bg), (GREEN, BG));
+    // the bar: dark text on the accent, up to the list's right edge, the
+    // tool name included
+    for c in cells_of(&buf, y, "api ")
+        .into_iter()
+        .chain(cells_of(&buf, y, "claude"))
+    {
+        assert_eq!((c.fg, c.bg), (BG, ACCENT));
+    }
+    assert_eq!(buf[(a.list.width - 1, y)].bg, ACCENT);
+    // elsewhere the tool in its colour, group names in cyan
+    let y2 = row_of(&buf, "api-tests");
+    assert!(cells_of(&buf, y2, "claude").iter().all(|c| c.fg == ORANGE));
+    let yg = row_of(&buf, "▾ work");
+    assert_eq!(cells_of(&buf, yg, "▾")[0].fg, TEXT);
+    let work = cells_of(&buf, yg, "work");
+    assert!(
+        work.iter()
+            .all(|c| c.fg == CYAN && c.modifier.contains(Modifier::BOLD))
+    );
+    // the header: the name in the accent, the counts in their colours
+    assert!(
+        cells_of(&buf, 0, "agent-swarm")
+            .iter()
+            .all(|c| c.fg == ACCENT)
+    );
+    assert!(cells_of(&buf, 0, "1 running").iter().all(|c| c.fg == GREEN));
+    assert!(cells_of(&buf, 0, "1 idle").iter().all(|c| c.fg == TEXT));
+    // the chips: "All" active in the accent, the others filled
+    assert!(
+        cells_of(&buf, 1, " All 5 ")
+            .iter()
+            .all(|c| (c.fg, c.bg) == (BG, ACCENT) && c.modifier.contains(Modifier::BOLD))
+    );
+    let run = cells_of(&buf, 1, " ● 1 ");
+    assert!(run.iter().all(|c| c.bg == SURFACE), "{run:?}");
+    assert_eq!(run[1].fg, GREEN);
+    // footer key caps
+    let q = cells_of(&buf, buf.area.height - 1, " q ");
+    assert!(q.iter().all(|c| (c.fg, c.bg) == (BG, ACCENT)));
+    // the preview: the title in the accent, the tool chip purple, the
+    // group chip cyan
+    let p = a.preview.unwrap();
+    let title = preview_cells(&buf, p.header.y, "api");
+    assert!(title.iter().all(|c| c.fg == ACCENT));
+    let tool = preview_cells(&buf, p.header.y, " claude ");
+    assert!(tool.iter().all(|c| (c.fg, c.bg) == (BG, PURPLE)));
+    let group = preview_cells(&buf, p.header.y, " work ");
+    assert!(group.iter().all(|c| (c.fg, c.bg) == (BG, CYAN)));
+    // a status filter: its chip active in the status colour
+    key(&mut app, KeyCode::Tab);
+    let buf = draw(&app, 120, 35);
+    let waiting = cells_of(&buf, 1, " ◐ waiting 1 ");
+    assert!(waiting.iter().all(|c| (c.fg, c.bg) == (BG, YELLOW)));
+    assert!(cells_of(&buf, 1, " All 5 ").iter().all(|c| c.bg == SURFACE));
+    // the keybinding screen: a purple frame on the surface, a key cap on
+    // the selection bar stands out from it
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('?'));
+    let buf = draw(&app, 120, 35);
+    let r = popup_rect(&buf).unwrap();
+    assert_eq!((buf[(r.x, r.y)].fg, buf[(r.x, r.y)].bg), (PURPLE, SURFACE));
+    let y = row_of(&buf, "› Move down");
+    let cap = cells_of(&buf, y, " j ");
+    assert!(cap.iter().all(|c| (c.fg, c.bg) == (ACCENT, SURFACE_DARK)));
+    assert!(
+        cells_of(&buf, y, "Move down")
+            .iter()
+            .all(|c| c.bg == ACCENT)
+    );
+    // a delete question: a red frame
+    key(&mut app, KeyCode::Esc);
+    key(&mut app, KeyCode::Char('d'));
+    let buf = draw(&app, 120, 35);
+    let r = popup_rect(&buf).unwrap();
+    assert_eq!(buf[(r.x, r.y)].fg, RED);
+}
+
+/// Cells of `needle` in the preview's part of row `y` (right of the divider).
+fn preview_cells<'b>(buf: &'b Buffer, y: u16, needle: &str) -> Vec<&'b ratatui::buffer::Cell> {
+    let line = &text(buf)[usize::from(y)];
+    let div = line.rfind('│').unwrap() + '│'.len_utf8();
+    let start = div
+        + line[div..]
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} not in {line:?}"));
+    let x0 = width(&line[..start]);
+    (0..width(needle))
+        .map(|i| &buf[(u16::try_from(x0 + i).unwrap(), y)])
+        .collect()
+}
+
+/// The captured pane keeps its own colours; its default colours are the
+/// theme's text and background (readable whatever the terminal's are).
+#[test]
+fn agent_deck_previews_keep_the_panes_colours() {
+    use crate::tui::theme::tokyo_night::{BG, TEXT};
+    let mut app = deck(sample_app((120, 35)));
+    key(&mut app, KeyCode::Down);
+    key(&mut app, KeyCode::Down); // api
+    capture(
+        &mut app,
+        "a1",
+        "\u{1b}[32mgreen\u{1b}[0m plain \u{1b}[38;2;1;2;3mrgb\u{1b}[0m \u{1b}[41mredbg\u{1b}[0m \
+         \u{1b}[7mrev\u{1b}[0m \u{1b}[1;35mbold\u{1b}[0m \u{1b}[38;5;208mx256\u{1b}[0m",
+    );
+    let buf = draw(&app, 120, 35);
+    let y = row_of(&buf, "green plain rgb");
+    let cell = |needle: &str| preview_cells(&buf, y, needle)[0].clone();
+    // (as the capture's escapes give them)
+    let parsed = |sgr: &str| {
+        crate::tui::ansi::parse(&format!("\u{1b}[{sgr}mx"))[0].spans[0]
+            .style
+            .fg
+            .unwrap()
+    };
+    assert_eq!((cell("green").fg, cell("green").bg), (Color::Green, BG));
+    assert_eq!((cell("plain").fg, cell("plain").bg), (TEXT, BG));
+    assert_eq!(cell("rgb").fg, parsed("38;2;1;2;3"));
+    assert_eq!(cell("redbg").bg, Color::Red);
+    let rev = cell("rev");
+    assert!(rev.modifier.contains(Modifier::REVERSED));
+    assert_eq!((rev.fg, rev.bg), (TEXT, BG));
+    let bold = cell("bold");
+    assert_eq!(bold.fg, Color::Magenta);
+    assert!(bold.modifier.contains(Modifier::BOLD));
+    assert_eq!(cell("x256").fg, parsed("38;5;208"));
+    // the rest of the pane: the theme's background
+    let body = app.areas().preview.unwrap().body;
+    for x in body.x..body.x + body.width {
+        assert_eq!(buf[(x, body.y + body.height - 1)].bg, BG);
+    }
+}
+
+/// The themes only change how things look, never what is on screen; and
+/// `NO_COLOR` draws exactly as the terminal theme does without colours.
+#[test]
+fn themes_change_only_the_colours_and_no_color_wins() {
+    let terminal = deck_states().into_iter().map(|(_, mut a)| {
+        a.settings.theme = Theme::Terminal;
+        a
+    });
+    for ((name, mut a), mut t) in deck_states().into_iter().zip(terminal) {
+        for (w, h) in [(120u16, 35u16), (60, 20)] {
+            a.update(Msg::Resize(w, h), now());
+            t.update(Msg::Resize(w, h), now());
+            a.settings.no_color = false;
+            t.settings.no_color = false;
+            assert_eq!(screen(&draw(&a, w, h)), screen(&draw(&t, w, h)), "{name}");
+            a.settings.no_color = true;
+            t.settings.no_color = true;
+            let plain = draw(&a, w, h);
+            assert_eq!(plain, draw(&t, w, h), "{name} {w}x{h}");
+            assert!(
+                plain
+                    .content
+                    .iter()
+                    .all(|c| c.fg == Color::Reset && c.bg == Color::Reset)
+            );
+            assert!(
+                plain
+                    .content
+                    .iter()
+                    .any(|c| c.modifier.contains(Modifier::REVERSED))
+            );
+        }
+    }
 }
 
 /// Draw-time benchmark, not a correctness test. Run with

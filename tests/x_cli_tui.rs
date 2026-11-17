@@ -259,6 +259,8 @@ impl Env {
             .env("NO_COLOR", "1")
             .env("SHELL", "/bin/sh")
             .env("LC_ALL", "C.UTF-8")
+            // the TUI's theme must not depend on the caller's terminal
+            .env_remove("COLORTERM")
             .env_remove("AGENT_SWARM_SESSION_ID")
             .env_remove("AGENT_SWARM_BIN")
             .env_remove("AGENT_SWARM_LOG")
@@ -1178,6 +1180,7 @@ fn json_output_of_every_command_has_a_stable_shape() {
             "status",
             "log",
             "inbox",
+            "tui",
             "accounts",
             "tools"
         ])
@@ -2949,6 +2952,7 @@ mod tui_model {
     };
     pub use agent_swarm::tui::keys::Cmd;
     pub use agent_swarm::tui::rows::{self, Row};
+    pub use agent_swarm::tui::theme::Theme;
     pub use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     pub use ratatui::Terminal;
     pub use ratatui::backend::TestBackend;
@@ -2989,6 +2993,7 @@ mod tui_model {
             detach_key: "C-q".into(),
             scope_group: scope,
             no_color,
+            theme: Theme::Terminal,
         }
     }
 
@@ -4047,9 +4052,11 @@ mod render_props {
             preview in ansi_heavy(),
             open in proptest::option::weighted(0.4, proptest::sample::select(vec!['?', 'n', 'c', 'd', 'R', 'm', '/', 'v', 'A', '\t'])),
             no_color in any::<bool>(),
+            theme in proptest::sample::select(Theme::ALL.to_vec()),
         ) {
             let mut app = app_with(&titles, (w, h), down, &preview, open);
             app.settings.no_color = no_color;
+            app.settings.theme = theme;
             let buf = draw(&app);
             if let Err(e) = check_buffer(&app, &buf) {
                 prop_assert!(false, "{}", e);
@@ -5125,6 +5132,46 @@ fn tui_no_color_draws_without_colour_escapes_but_keeps_reverse_video() {
         }
         host.quit_and_check_restored();
     }
+}
+
+/// 24-bit colour escapes (`38;2;r;g;b`, `48;2;r;g;b`) in `text`.
+fn has_rgb(text: &str) -> bool {
+    text.contains("38;2;") || text.contains("48;2;")
+}
+
+/// The agent-deck theme (the default) where the terminal advertises 24-bit
+/// colour: its own background, drawn in RGB, no reverse video. Without
+/// that, or with `[tui] theme = "terminal"`, the terminal's own palette.
+#[test]
+fn tui_theme_follows_the_config_and_the_terminal() {
+    let env = Env::new();
+    env.run(&["add", &env.dir("a"), "-t", "one", "-g", "g"]);
+    let draw = |colorterm: Option<&str>| {
+        let extra = [("NO_COLOR", None), ("COLORTERM", colorterm)];
+        let host = Host::tui_with(&env, 100, 24, &[], &extra);
+        host.wait("the list", |s| s.contains("one") && s.contains("tmux"));
+        let screen = host.capture_escapes();
+        host.quit_and_check_restored();
+        screen
+    };
+    let deck = draw(Some("truecolor"));
+    // Tokyo Night's background #1a1b26 and accent #7aa2f7
+    assert!(deck.contains("48;2;26;27;38"), "{deck:?}");
+    assert!(deck.contains("38;2;122;162;247"), "{deck:?}");
+    assert_eq!(colour_sgrs(&deck).1, 0, "reverse video in {deck:?}");
+    assert!(draw(Some("24bit")).contains("48;2;26;27;38"));
+    for colorterm in [None, Some("256color")] {
+        let screen = draw(colorterm);
+        assert!(!has_rgb(&screen), "{colorterm:?}: {screen:?}");
+        let (colours, reverse) = colour_sgrs(&screen);
+        assert!(colours > 0 && reverse > 0, "{colorterm:?}: {screen:?}");
+    }
+    let mut cfg = std::fs::read_to_string(env.config_file()).unwrap();
+    cfg.push_str("\n[tui]\ntheme = \"terminal\"\n");
+    env.write_config(&cfg);
+    let screen = draw(Some("truecolor"));
+    assert!(!has_rgb(&screen), "{screen:?}");
+    assert!(colour_sgrs(&screen).1 > 0, "{screen:?}");
 }
 
 // =============================================================================

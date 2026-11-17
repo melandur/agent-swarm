@@ -1915,6 +1915,7 @@ fn default_config_json() -> Value {
         "status": {"interval_ms": 1000},
         "log": {"level": "info", "max_size_mb": 10, "max_files": 1},
         "inbox": {"wake_parents": false},
+        "tui": {"theme": "agent-deck"},
         "accounts": {},
         "tools": {}
     })
@@ -1977,6 +1978,9 @@ max_files = 4
 [inbox]
 wake_parents = true
 
+[tui]
+theme = "terminal"
+
 [accounts.work]
 claude_config_dir = "~/.claude-work"
 env = {{ TOKEN_NAME = "x", "WITH SPACE" = "a\"b" }}
@@ -2012,6 +2016,7 @@ command = ""
         "status": {"interval_ms": 250},
         "log": {"level": "debug", "max_size_mb": 3, "max_files": 4},
         "inbox": {"wake_parents": true},
+        "tui": {"theme": "terminal"},
         "accounts": {
             "personal": {"env": {}},
             "work": {"claude_config_dir": "~/.claude-work", "env": {"TOKEN_NAME": "x", "WITH SPACE": "a\"b"}}
@@ -2045,7 +2050,7 @@ fn the_readme_configuration_example_parses_and_documents_every_key() {
     assert_eq!(cfg.accounts.len(), 2);
     let defaults = serde_json::to_value(Config::default()).unwrap();
     let mut keys = vec!["default_tool".to_string(), "default_account".to_string()];
-    for table in ["tmux", "status", "log", "inbox"] {
+    for table in ["tmux", "status", "log", "inbox", "tui"] {
         keys.extend(defaults[table].as_object().unwrap().keys().cloned());
     }
     for key in keys {
@@ -2057,6 +2062,79 @@ fn the_readme_configuration_example_parses_and_documents_every_key() {
     // the template written by `config init` parses too
     let t = Config::parse(TEMPLATE).unwrap();
     assert_eq!(t.tmux, Config::default().tmux);
+}
+
+/// `doctor` names the TUI's theme and why it is not the configured one; a
+/// `[tui] theme` that names no theme is a warning (the default applies),
+/// never a config error.
+#[test]
+fn doctor_shows_the_tui_theme_and_warns_about_an_unknown_one() {
+    let env = Env::bare();
+    let base = format!(
+        "default_tool = \"shell\"\n[tmux]\nsocket_name = \"{}\"\nbinary = \"{}\"\n",
+        env.socket,
+        env.fake_tmux().display()
+    );
+    let theme = |extra: &str, vars: &[(&str, Option<&str>)]| -> Vec<(String, String)> {
+        env.write_config(&format!("{base}{extra}"));
+        let mut c = env.cmd();
+        c.args(["--json", "doctor"]);
+        for (k, v) in vars {
+            match v {
+                Some(v) => c.env(k, v),
+                None => c.env_remove(k),
+            };
+        }
+        let o = run(c, None);
+        let d: Value = serde_json::from_slice(&o.stdout).unwrap();
+        d["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["name"] == "theme")
+            .map(|c| (c["level"].to_string(), c["message"].to_string()))
+            .collect()
+    };
+    let check = |level: &str, msg: &str| (format!("{level:?}"), format!("{msg:?}"));
+    let deck = "agent-deck: Tokyo Night in 24-bit colour, on its own background";
+    let truecolor = [("NO_COLOR", None), ("COLORTERM", Some("truecolor"))];
+    assert_eq!(theme("", &truecolor), [check("ok", deck)]);
+    // NO_COLOR (these tests set it) and terminals without 24-bit colour
+    assert_eq!(
+        theme("", &[]),
+        [check(
+            "info",
+            "terminal instead of agent-deck: NO_COLOR is set"
+        )]
+    );
+    assert_eq!(
+        theme("", &[("NO_COLOR", None), ("COLORTERM", Some("256color"))]),
+        [check(
+            "info",
+            "terminal instead of agent-deck: the terminal does not advertise 24-bit colour \
+             (COLORTERM is not truecolor or 24bit)"
+        )]
+    );
+    assert_eq!(
+        theme("[tui]\ntheme = \"terminal\"\n", &truecolor),
+        [check(
+            "ok",
+            "terminal: the terminal's own palette and background"
+        )]
+    );
+    assert_eq!(
+        theme("[tui]\ntheme = \"neon\"\n", &truecolor),
+        [
+            check(
+                "warn",
+                "[tui] theme: unknown theme 'neon' (expected agent-deck or terminal); \
+                 using 'agent-deck'"
+            ),
+            check("ok", deck)
+        ]
+    );
+    // the config itself is fine
+    assert!(env.ok(&["config", "show"]).contains("theme = \"neon\""));
 }
 
 #[test]

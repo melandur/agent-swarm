@@ -23,6 +23,7 @@ use crate::tui::input::TextInput;
 use crate::tui::keys::{self, Cmd, Key, Keymap, Scope, ScreenCmd};
 use crate::tui::layout;
 use crate::tui::rows::{self, Row, RowKey};
+use crate::tui::theme::{self, Theme};
 
 /// Delay between the selection settling and the first capture.
 pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(100);
@@ -81,10 +82,17 @@ pub struct Settings {
     pub scope_group: Option<String>,
     /// `NO_COLOR` is set: draw without colours (modifiers stay).
     pub no_color: bool,
+    /// The colours, from `[tui] theme` and the terminal (see
+    /// [`theme::choose`]).
+    pub theme: Theme,
 }
 
 impl Settings {
     pub fn from_config(config: &Config) -> Settings {
+        let theme = theme::choose_from_env(&config.tui.theme);
+        if let Some(p) = &theme.problem {
+            log::warn!("{p}");
+        }
         let mut tools = vec!["claude".to_string(), "shell".to_string()];
         tools.extend(
             config
@@ -105,6 +113,7 @@ impl Settings {
             detach_key: config.tmux.detach_key.clone(),
             scope_group: None,
             no_color: crate::core::util::no_color(),
+            theme: theme.theme,
         }
     }
 

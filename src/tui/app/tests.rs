@@ -26,6 +26,7 @@ fn settings() -> Settings {
         detach_key: "C-q".into(),
         scope_group: None,
         no_color: false,
+        theme: Theme::Terminal,
     }
 }
 

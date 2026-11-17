@@ -4,7 +4,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::Modifier;
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
@@ -62,12 +62,15 @@ fn brand(app: &App, with_filters: bool) -> Spans<'static> {
     s.push("agent-swarm", theme::heading());
     if let Some(g) = &app.settings.scope_group {
         s.push(" · ", theme::muted());
-        s.push(truncate(g, 24).into_owned(), Style::new().fg(Color::Cyan));
+        s.push(truncate(g, 24).into_owned(), theme::scope());
     }
     if with_filters {
         if let Some(st) = app.status_filter {
             s.push("  ", theme::text());
-            s.push(format!(" {} {st} ", glyph(st)), active_chip());
+            s.push(
+                format!(" {} {st} ", glyph(st)),
+                theme::active_chip(Some(st)),
+            );
         }
         if !app.filter.trim().is_empty() && !matches!(app.mode, Mode::Filter(_)) {
             s.push("  ", theme::text());
@@ -97,9 +100,9 @@ fn count_spans(app: &App, counts: &Counts, full: bool) -> Spans<'static> {
         }
         if full {
             s.push(glyph(st), status_style(st));
-            s.push(format!(" {n} {st}"), theme::text());
+            s.push(format!(" {n} {st}"), theme::status_label(st));
         } else {
-            s.push(format!("{}{n}", glyph(st)), status_style(st));
+            s.push(format!("{}{n}", glyph(st)), theme::status_count(st));
         }
     }
     if s.width == 0 {
@@ -231,16 +234,24 @@ fn chips_line(app: &App, counts: &Counts, w: usize) -> Line<'static> {
             s.push(" ", theme::text());
         }
         match st {
-            None if active => s.push(format!(" All {n} "), active_chip()),
-            None => s.push(format!(" All {n} "), theme::text()),
-            Some(st) if active => s.push(format!(" {} {st} {n} ", glyph(st)), active_chip()),
+            None if active => s.push(format!(" All {n} "), theme::active_chip(None)),
+            None => s.push(format!(" All {n} "), theme::filter_chip(theme::text())),
+            Some(st) if active => s.push(
+                format!(" {} {st} {n} ", glyph(st)),
+                theme::active_chip(Some(st)),
+            ),
             Some(st) => {
-                let (gs, ns) = if n == 0 {
-                    (theme::muted(), theme::muted())
+                let (lead, gs, ns) = if n == 0 {
+                    (theme::text(), theme::faint(), theme::faint())
                 } else {
-                    (status_style(st), theme::text())
+                    let chip = theme::filter_chip;
+                    (
+                        chip(theme::text()),
+                        chip(status_style(st)),
+                        chip(theme::text()),
+                    )
                 };
-                s.push(" ", theme::text());
+                s.push(" ", lead);
                 s.push(glyph(st), gs);
                 s.push(format!(" {n} "), ns);
             }
@@ -281,12 +292,6 @@ fn chips_line(app: &App, counts: &Counts, w: usize) -> Line<'static> {
         push_warning(&mut s, &text);
     }
     s.clip(w).line()
-}
-
-/// The active filter chip: reverse video in the default colours, the
-/// strongest contrast in any theme.
-fn active_chip() -> Style {
-    theme::chip(Color::Reset).add_modifier(Modifier::BOLD)
 }
 
 /// The recover banner in at most `room` cells: the sentence, or a short

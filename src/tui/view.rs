@@ -1,8 +1,8 @@
 //! Rendering: a pure function of [`App`] into a ratatui [`Frame`].
 //!
 //! The chrome is drawn with the styles of [`crate::tui::theme`] only (the
-//! terminal's ANSI palette and modifiers); the pane preview keeps the
-//! colours of the captured pane. Submodules: `bars` (header, filter
+//! palette of the configured theme); the pane preview keeps the colours of
+//! the captured pane. Submodules: `bars` (header, filter
 //! chips, section titles, footer), `preview` and `keys` (the keybinding
 //! screen). Every key a hint shows comes from the app's keymap: an unbound
 //! action's hint is left out.
@@ -27,7 +27,7 @@ use crate::tui::keys::Cmd;
 use crate::tui::layout::{self, Areas};
 use crate::tui::rows::{Counts, Guides, Row, status_index};
 use crate::tui::text::{cells, fit, truncate, width};
-use crate::tui::theme::{self, glyph, status_style};
+use crate::tui::theme::{self, Popup, Theme, glyph, status_style};
 
 pub use bars::recover_banner;
 
@@ -36,7 +36,15 @@ const MAX_GUIDE_DEPTH: usize = 6;
 
 /// Draw the whole UI.
 pub fn render(app: &App, f: &mut Frame<'_>) {
+    // NO_COLOR draws with the terminal theme (reverse video, nothing
+    // filled), then drops its colours.
+    let _palette = theme::apply(if app.settings.no_color {
+        Theme::Terminal
+    } else {
+        app.settings.theme
+    });
     let area = f.area();
+    f.buffer_mut().set_style(area, theme::base());
     let a = layout::compute(area);
     bars::render_header(app, f, &a);
     bars::render_titles(app, f, &a);
@@ -171,7 +179,7 @@ fn badges(counts: &Counts, only: &[Status]) -> Spans<'static> {
             if out.width > 0 {
                 out.push(" ", theme::text());
             }
-            out.push(format!("{}{n}", glyph(*st)), status_style(*st));
+            out.push(format!("{}{n}", glyph(*st)), theme::status_count(*st));
         }
     }
     out
@@ -187,11 +195,12 @@ const BADGES: [Status; 4] = [
 ];
 
 /// A status as glyph and word: the glyph in the status colour, the word in
-/// the default colour (coloured words are hard to read on light themes),
-/// bold when the status wants the user.
+/// the theme's colour for it (the default colour in the terminal theme:
+/// coloured words are hard to read on light themes), bold when the status
+/// wants the user.
 fn push_status(out: &mut Spans<'static>, st: Status) {
     out.push(glyph(st), status_style(st));
-    out.push(format!(" {st}"), word_style(st));
+    out.push(format!(" {st}"), theme::status_word(st));
 }
 
 /// Words about a status: default colour, bold when it wants the user.
@@ -481,17 +490,17 @@ fn row_line<'a>(app: &'a App, row: &'a Row, selected: bool, ctx: &RowCtx) -> Lin
             total,
             counts,
         } => {
-            head.push(if *collapsed { "▸ " } else { "▾ " }, theme::heading());
+            head.push(if *collapsed { "▸ " } else { "▾ " }, theme::expander());
             let right = badges(counts, &BADGES);
             let count = format!(" ({total})");
             let fixed = head.width + width(&count) + 1;
             let show_right = right.width > 0 && w >= fixed + right.width + 1 + 4;
             let name_w = w.saturating_sub(fixed + if show_right { right.width + 1 } else { 0 });
             let (label, style) = match name {
-                Some(n) => (n.as_str(), theme::heading()),
+                Some(n) => (n.as_str(), theme::section()),
                 None => (
                     "(ungrouped)",
-                    theme::heading().add_modifier(Modifier::ITALIC),
+                    theme::section().add_modifier(Modifier::ITALIC),
                 ),
             };
             let label = truncate(label, name_w);
@@ -514,7 +523,7 @@ fn row_line<'a>(app: &'a App, row: &'a Row, selected: bool, ctx: &RowCtx) -> Lin
             };
             let guide = guide_text(*depth, *guides, ctx);
             if !guide.is_empty() {
-                head.push(guide, theme::muted());
+                head.push(guide, theme::guide());
             } else if ctx.guide_w == 0 && *depth > 0 {
                 // Too narrow for guides: a plain indent per level.
                 head.pad((*depth).min(3));
@@ -531,7 +540,7 @@ fn row_line<'a>(app: &'a App, row: &'a Row, selected: bool, ctx: &RowCtx) -> Lin
                 None if w >= 24 => {
                     if w >= 40 {
                         let tool = s.tool.as_str();
-                        right.push(fit(tool, 6), Style::new().fg(theme::tool_color(tool)));
+                        right.push(fit(tool, 6), theme::tool(tool));
                         right.push(" ", theme::text());
                     }
                     let age = format_age(app.activity_ms(s), app.now.wall_ms);
@@ -613,7 +622,7 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
     }
 }
 
-fn popup(f: &mut Frame<'_>, r: Rect, title: &str, accent: Color) -> Rect {
+fn popup(f: &mut Frame<'_>, r: Rect, title: &str, kind: Popup) -> Rect {
     // A wide character just left of the popup reaches into it: blank it.
     // Its second half would cover the left border on screen (ratatui's
     // diff never sends the cell a wide character covers).
@@ -631,11 +640,9 @@ fn popup(f: &mut Frame<'_>, r: Rect, title: &str, accent: Color) -> Rect {
     f.render_widget(Clear, r);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
-        .border_style(Style::new().fg(accent))
-        .title(Line::styled(
-            format!(" {title} "),
-            Style::new().add_modifier(Modifier::BOLD),
-        ));
+        .style(theme::popup())
+        .border_style(theme::popup_border(kind))
+        .title(Line::styled(format!(" {title} "), theme::popup_title(kind)));
     let inner = block.inner(r);
     f.render_widget(block, r);
     inner
@@ -670,15 +677,15 @@ fn render_confirm(f: &mut Frame<'_>, area: Rect, c: &Confirm) {
     );
     let h = u16::try_from(msg.len() + 4).unwrap_or(u16::MAX);
     let r = centered(area, w, h);
-    let accent = if matches!(
+    let kind = if matches!(
         c.kind,
         crate::tui::app::ConfirmKind::Delete(_) | crate::tui::app::ConfirmKind::DeleteGroup(_)
     ) {
-        Color::Red
+        Popup::Danger
     } else {
-        Color::Yellow
+        Popup::Confirm
     };
-    let inner = popup(f, r, &c.title, accent);
+    let inner = popup(f, r, &c.title, kind);
     if inner.height == 0 {
         return;
     }
@@ -734,7 +741,7 @@ fn render_new(app: &App, f: &mut Frame<'_>, area: Rect, form: &NewForm) {
         ),
         None => "New session".to_string(),
     };
-    let inner = popup(f, r, &title, Color::Green);
+    let inner = popup(f, r, &title, Popup::Create);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
@@ -841,7 +848,7 @@ fn render_new(app: &App, f: &mut Frame<'_>, area: Rect, form: &NewForm) {
 fn error_lines(error: Option<&String>, w: u16) -> Vec<Line<'static>> {
     error.map_or_else(Vec::new, |e| {
         wrap(
-            &[Line::styled(e.clone(), Style::new().fg(Color::Red))],
+            &[Line::styled(e.clone(), theme::error_text())],
             usize::from(w.saturating_sub(2)).max(1),
         )
     })
@@ -854,7 +861,7 @@ fn render_prompt(f: &mut Frame<'_>, area: Rect, p: &Prompt, title: &str, label: 
     let r = centered(area, w, 6u16.saturating_add(extra));
     let full_title = format!("{title} '{}'", p.session_title);
     let t = truncate(&full_title, usize::from(w.saturating_sub(6))).into_owned();
-    let inner = popup(f, r, &t, theme::ACCENT);
+    let inner = popup(f, r, &t, Popup::Plain);
     if inner.width == 0 || inner.height == 0 {
         return;
     }

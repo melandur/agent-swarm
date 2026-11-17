@@ -29,6 +29,7 @@ pub struct Config {
     pub status: StatusConfig,
     pub log: LogConfig,
     pub inbox: InboxConfig,
+    pub tui: TuiConfig,
     pub accounts: BTreeMap<String, AccountConfig>,
     pub tools: BTreeMap<String, ToolConfig>,
     /// `[keys]`: TUI action → key or list of keys (`""`/`[]` unbinds).
@@ -116,6 +117,16 @@ pub struct InboxConfig {
     pub wake_parents: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TuiConfig {
+    /// The TUI's colours: "agent-deck" (agent-deck's Tokyo Night, the
+    /// default) or "terminal" (the terminal's own palette). Kept as
+    /// written: a name that is no theme is reported by `doctor` and the
+    /// default applies (see `tui::theme::choose`).
+    pub theme: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct AccountConfig {
@@ -145,6 +156,7 @@ impl Default for Config {
             status: StatusConfig::default(),
             log: LogConfig::default(),
             inbox: InboxConfig::default(),
+            tui: TuiConfig::default(),
             accounts: BTreeMap::new(),
             tools: BTreeMap::new(),
             keys: BTreeMap::new(),
@@ -186,6 +198,14 @@ impl Default for LogConfig {
     }
 }
 
+impl Default for TuiConfig {
+    fn default() -> Self {
+        TuiConfig {
+            theme: "agent-deck".into(),
+        }
+    }
+}
+
 /// A commented starter config written by `agent-swarm config init`.
 pub const TEMPLATE: &str = r#"# agent-swarm configuration. Every key is optional.
 
@@ -217,6 +237,12 @@ max_files = 1
 # Type "[agent-swarm from:<child id>] done status=ok summary=..." into an idle
 # parent Claude session when a child reports (done, urgent, stopped, error).
 wake_parents = false
+
+[tui]
+# Colours: "agent-deck" (agent-deck's Tokyo Night in 24-bit colour, on its own
+# background) or "terminal" (the terminal's own palette and background).
+# NO_COLOR, or a terminal without COLORTERM=truecolor, gets "terminal".
+theme = "agent-deck"
 
 # [accounts.personal]
 # claude_config_dir = "~/.claude"
@@ -635,6 +661,23 @@ mod tests {
         assert_eq!(c.status.interval_ms, 1000);
         assert_eq!(c.log.level, "info");
         assert!(!c.inbox.wake_parents);
+        assert_eq!(c.tui.theme, "agent-deck");
+    }
+
+    #[test]
+    fn tui_theme_is_kept_as_written_and_never_rejected() {
+        for name in ["terminal", "agent-deck", "neon", ""] {
+            let c = Config::parse(&format!("[tui]\ntheme = \"{name}\"\n")).unwrap();
+            assert_eq!(c.tui.theme, name);
+        }
+        // the table itself is as strict as the others
+        let err = Config::parse("[tui]\nthemes = \"terminal\"\n").unwrap_err();
+        assert!(err.contains("unknown field"), "{err}");
+        let err = Config::parse("[tui]\ntheme = 1\n").unwrap_err();
+        assert!(
+            err.contains("theme") || err.contains("invalid type"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -642,6 +685,7 @@ mod tests {
         let c = Config::parse(TEMPLATE).unwrap();
         assert_eq!(c.tools["claude"].command, "claude");
         assert_eq!(c.default_tool, "claude");
+        assert_eq!(c.tui, TuiConfig::default());
     }
 
     #[test]

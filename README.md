@@ -169,6 +169,9 @@ max_files = 1                  # rotated files kept (disk use <= (max_files+1) *
 [inbox]
 wake_parents = false           # type child events into idle parent Claude sessions
 
+[tui]
+theme = "agent-deck"           # agent-deck | terminal: the TUI's colours
+
 [accounts.personal]
 claude_config_dir = "~/.claude"
 [accounts.work]
@@ -223,6 +226,8 @@ Notes:
 * `[log] max_files`: any value works; rotation only renames the rotated
   files that exist.
 * `[inbox] wake_parents`: see [Parent notifications](#parent-notifications).
+* `[tui] theme`: see [Colours](#colours). A name that is no theme is not
+  an error: `doctor` warns about it and the default (`agent-deck`) applies.
 * `[keys]`: see [Keys](#keys). Unlike the rest of the file, problems there
   (an unknown action, a key that does not parse, two actions on one key)
   are never errors: they are reported by `doctor` and in the TUI, which
@@ -516,18 +521,20 @@ default to it, `recover` is limited to it).
   they are fixed. On a narrow terminal the least useful parts go first;
   health always stays.
 * **Status filter chips** (second line): `All` and one chip per status with
-  its count; the active one is drawn in reverse video. The text filter
-  (`/api`), the key that clears the filters and `+archived` follow, and the
-  recover banner sits at the right (below 16 rows there is no chips line:
-  the header shows the active filter, the footer the banner).
+  its count; the active one is filled (reverse video in the `terminal`
+  theme). The text filter (`/api`), the key that clears the filters and
+  `+archived` follow, and the recover banner sits at the right (below 16
+  rows there is no chips line: the header shows the active filter, the
+  footer the banner).
 * **Sessions** (left): groups with their counts and status badges (`▾`
   expanded, `▸` collapsed, remembered in the database), sessions hanging off
   them as a tree (`├─`, `└─`, children under their parent). A row shows the
   status glyph, the title (bold when the session waits or failed), why it
   waits or how it died, the tool and the age of its last activity. The
-  selection is a reverse-video bar with a `›` in the gutter; archived
-  sessions are italic. The title says how many sessions are listed
-  (`3/9` while filtering) and how many rows are scrolled off (`↑2 ↓5`).
+  selection is a bar (reverse video in the `terminal` theme) with a `›` in
+  the gutter; archived sessions are italic. The title says how many
+  sessions are listed (`3/9` while filtering) and how many rows are
+  scrolled off (`↑2 ↓5`).
 * **Preview** (right, from 72 columns): the selected session's title, status
   and chips for its tool and group, then labelled fields (Status, Last exit,
   Path, Group, Tool, Account, Session, Conversation, Activity, Family; fewer
@@ -676,13 +683,44 @@ still applies until the TUI exits and the error is shown.
 * **Signals.** SIGTERM, SIGHUP and SIGINT quit the TUI cleanly: raw mode
   off, main screen back, cursor shown; the exit status is 128 + the signal.
   A second signal restores the terminal and exits at once.
-* **Colours.** Only the terminal's own palette is used (no RGB), so the UI
-  follows the terminal theme, and nothing relies on colour alone (glyphs
-  per status, bold, reverse video). **`NO_COLOR`** (set and non-empty)
-  draws without colours, previews included; selection (reverse video) and
-  status glyphs remain.
+* **Colours:** agent-deck's by default, see [Colours](#colours).
 * A panic restores the terminal before the message is printed; a crashed
   worker thread is reported in the UI instead of killing it.
+
+### Colours
+
+`[tui] theme` in `config.toml` picks the TUI's colours:
+
+* **`agent-deck`** (the default): agent-deck's dark theme, Tokyo Night in
+  24-bit colour, with agent-deck's roles. The TUI paints its own
+  background (`#1a1b26`; popups on `#24283b`): accent blue (`#7aa2f7`) for
+  the app name, section titles, the preview's title, key chips, the active
+  filter chip and the selection bar (dark text on it); cyan group names;
+  status colours on the glyphs and status words (green running, yellow
+  waiting and starting, red error, grey idle and stopped); filter chips
+  with sessions on the surface colour, the active one filled in its status
+  colour; tool names orange for Claude; purple tool and cyan group chips
+  in the preview; purple frames for prompts and the keybinding screen,
+  yellow for questions, red for deleting; rules and separators in
+  `#414868`. Text is drawn with a WCAG contrast of at least 4.5 on what it
+  is on, so where agent-deck writes in its dim greys (versions, hints,
+  stopped) agent-swarm uses `#a9b1d6`.
+* **`terminal`**: only the terminal's own palette (no RGB, no 256-colour
+  indices) and its own background, so the UI follows the terminal theme;
+  only colours that read on dark and light backgrounds; the selection and
+  chips in reverse video.
+
+The TUI falls back to `terminal` when **`NO_COLOR`** is set (and non-empty)
+or the terminal does not advertise 24-bit colour (`COLORTERM` is not
+`truecolor` or `24bit`; inside tmux, make sure `COLORTERM` reaches the
+pane). `agent-swarm doctor` shows the theme in use, and why it is not the
+configured one. `NO_COLOR` then draws without any colour, previews
+included; the selection (reverse video) and the status glyphs remain.
+
+Pane previews keep the colours of the captured pane; in `agent-deck` its
+default colours are the theme's text and background. In every theme
+nothing relies on colour alone: one glyph per status, bold for sessions
+that want you, the `›` marker on the selection.
 
 ## Death records
 

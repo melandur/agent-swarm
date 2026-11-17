@@ -4,7 +4,7 @@
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
@@ -129,11 +129,11 @@ fn title_line(
     t
 }
 
-fn chip(s: &mut Spans<'static>, text: &str, color: Color) {
+fn chip(s: &mut Spans<'static>, text: &str, style: Style) {
     if s.width > 0 {
         s.push(" ", theme::text());
     }
-    s.push(format!(" {text} "), theme::chip(color));
+    s.push(format!(" {text} "), style);
 }
 
 /// The "Output" rule (or another section name) with a note on the right.
@@ -176,10 +176,10 @@ fn render_session(app: &App, f: &mut Frame<'_>, p: PreviewAreas, s: &Session) {
     chip(
         &mut chips,
         s.tool.as_str(),
-        theme::tool_color(s.tool.as_str()),
+        theme::tool_chip(s.tool.as_str()),
     );
     if let Some(g) = &s.group {
-        chip(&mut chips, &truncate(g, 20), Color::Cyan);
+        chip(&mut chips, &truncate(g, 20), theme::group_chip());
     }
     let title = title_line(&s.title, theme::heading(), status, chips, w);
     let lines = header_lines(title, session_fields(app, s, w), p.header);
@@ -252,7 +252,7 @@ fn session_fields(app: &App, s: &Session, w: usize) -> Vec<Field> {
     ));
 
     let tool = s.tool.as_str();
-    let mut t = one(tool.to_string(), Style::new().fg(theme::tool_color(tool)));
+    let mut t = one(tool.to_string(), theme::tool(tool));
     match app.pane(s) {
         Some(p) if p.dead => {
             dot(&mut t);
@@ -381,9 +381,9 @@ fn render_session_body(app: &App, f: &mut Frame<'_>, p: PreviewAreas, s: &Sessio
         }
         Some(e) => {
             let p = match &e.error {
-                Some(PreviewError::NotRunning) => msg("not running", status_style(Status::Stopped)),
+                Some(PreviewError::NotRunning) => msg("not running", theme::faint()),
                 Some(PreviewError::Failed(m)) => {
-                    msg(&format!("preview failed: {m}"), Style::new().fg(Color::Red))
+                    msg(&format!("preview failed: {m}"), theme::error_text())
                 }
                 None => msg("", theme::text()),
             };
@@ -462,10 +462,10 @@ fn render_group(
 ) {
     let w = usize::from(p.header.width);
     let (label, style) = match name {
-        Some(n) => (n, theme::heading()),
+        Some(n) => (n, theme::section()),
         None => (
             "(ungrouped)",
-            theme::heading().add_modifier(Modifier::ITALIC),
+            theme::section().add_modifier(Modifier::ITALIC),
         ),
     };
     let arrow = if collapsed { "▸ " } else { "▾ " };
@@ -485,8 +485,8 @@ fn render_group(
         let n = counts[status_index(st)];
         if n > 0 {
             dot(&mut sessions);
-            sessions.push(format!("{} {n}", glyph(st)), status_style(st));
-            sessions.push(format!(" {st}"), theme::text());
+            sessions.push(format!("{} {n}", glyph(st)), theme::status_count(st));
+            sessions.push(format!(" {st}"), theme::status_label(st));
         }
     }
     let fields = vec![
@@ -531,7 +531,7 @@ fn render_group(
         l.push(glyph(s.status), status_style(s.status));
         l.push(" ", theme::text());
         let mut right = Spans::default();
-        right.push(s.status.to_string(), super::word_style(s.status));
+        right.push(s.status.to_string(), theme::status_word(s.status));
         right.push(" · ", theme::muted());
         right.push(
             format_age(app.activity_ms(s), app.now.wall_ms),
