@@ -186,6 +186,11 @@ command = ""                   # empty: tmux's default shell
 command = "aider"
 args = ["--no-auto-commits"]
 env = {}
+
+[keys]                         # TUI keys, see "Keys" under The TUI
+restart = "ctrl+r"             # a key...
+down = ["j", "down"]           # ...or a list of keys
+ack = ""                       # "" or [] unbinds: no key, no hint
 ```
 
 Notes:
@@ -218,6 +223,10 @@ Notes:
 * `[log] max_files`: any value works; rotation only renames the rotated
   files that exist.
 * `[inbox] wake_parents`: see [Parent notifications](#parent-notifications).
+* `[keys]`: see [Keys](#keys). Unlike the rest of the file, problems there
+  (an unknown action, a key that does not parse, two actions on one key)
+  are never errors: they are reported by `doctor` and in the TUI, which
+  starts anyway.
 
 ## CLI reference
 
@@ -259,7 +268,7 @@ Running `agent-swarm` without a subcommand opens the [TUI](#the-tui);
 | `inbox drain [s]` / `inbox peek [s]` | Child→parent events (default: the current session's inbox). `drain` deletes them. |
 | `recover [--dry-run] [-y\|--yes] [-g group] [-n\|--limit n] [--spacing 2s]` | Restart the sessions that were meant to be running but are not (after a reboot, a server exit, a crash). See [Recovering](#recovering-after-a-reboot-or-server-exit). Without `--yes` it shows the list and asks (and refuses when stdin is not a terminal). Exit 1 if a restart failed or died again. |
 | `gc [--dry-run]` | Remove orphaned runtime dirs, orphaned `as-*` tmux sessions on our socket, leftover paste buffers, and old event-log rows. A `<data>/runtime` that is a symlink is left alone. |
-| `doctor [--reset-perf]` | tmux and version, server, claude binary, config validity, DB integrity, orphans, how a new tmux server would be started (`launch_as`), which cgroup the running server is in and its `ManagedOOMPreference` (and the `user.oomd_*` xattr when `getfattr` is installed), panes sharing the server's cgroup, one timed **dry** status pass (reports pending changes, writes nothing), sessions waiting to be recovered, deaths in the last 24 h and 7 days grouped by cause, timing aggregates. Read-only: it opens the database read-only (an older schema is read as is, not migrated; an empty file reads as an empty store), never creates it, leaves no `-wal`/`-shm` files next to a cleanly closed store (its read-only connection cannot delete them; afterwards it opens the store once more, reads its header and closes it, which removes them the way SQLite's last connection does, unless another process has the store open) and never persists its own timings (only `--reset-perf` writes). A `[tmux] binary` that does not answer `-V` with `tmux <version>` (in time) fails the tmux check. Exit 1 if a check fails. |
+| `doctor [--reset-perf]` | tmux and version, server, claude binary, config validity, problems in `[keys]` (warnings), DB integrity, orphans, how a new tmux server would be started (`launch_as`), which cgroup the running server is in and its `ManagedOOMPreference` (and the `user.oomd_*` xattr when `getfattr` is installed), panes sharing the server's cgroup, one timed **dry** status pass (reports pending changes, writes nothing), sessions waiting to be recovered, deaths in the last 24 h and 7 days grouped by cause, timing aggregates. Read-only: it opens the database read-only (an older schema is read as is, not migrated; an empty file reads as an empty store), never creates it, leaves no `-wal`/`-shm` files next to a cleanly closed store (its read-only connection cannot delete them; afterwards it opens the store once more, reads its header and closes it, which removes them the way SQLite's last connection does, unless another process has the store open) and never persists its own timings (only `--reset-perf` writes). A `[tmux] binary` that does not answer `-V` with `tmux <version>` (in time) fails the tmux check. Exit 1 if a check fails. |
 | `import agent-deck [--from dir\|state.db] [--profile default] [--deck-config f] [--dry-run] [--include-archived] [--accounts-only] [--busy-timeout-ms 3000]` | Import agent-deck sessions. See [Migrating from agent-deck](#migrating-from-agent-deck). |
 | `config path \| show \| init [--force]` | Config helpers. |
 | `version`, `completion <shell>` | |
@@ -469,55 +478,186 @@ unchanged.
 
 ## The TUI
 
-`agent-swarm` without a subcommand opens a full-screen terminal UI (ratatui):
-the session list on the left (grouped, children nested under their parent),
-a live preview of the selected session on the right, key hints and a status
-summary at the bottom. `agent-swarm -g <group>` shows only that group (new
-sessions default to it, `recover` is limited to it).
+`agent-swarm` without a subcommand opens a full-screen terminal UI
+(ratatui). `agent-swarm -g <group>` shows only that group (new sessions
+default to it, `recover` is limited to it).
 
-| Keys | Action |
-|---|---|
-| `j` `k` `↓` `↑`, `^n` `^p` | move |
-| `g` `G` `Home` `End`, `PgUp` `PgDn` `^u` `^d` | top / bottom, page up / down |
-| `h` `l` `←` `→`, `Space` | collapse / expand / toggle a group (remembered in the database) |
-| `Enter` | attach (detach with `[tmux] detach_key`, default `C-q`); on a stopped session it offers to start it first |
-| `n` | new session (dialog: path, title, group, tool, account, start now) |
-| `c` | new session as a **child** of the selected one (same dialog, titled "New child of ...") |
-| `s` `x` `r` | start / stop / restart |
-| `d` `Delete` | delete the session or the (empty or not) group, asks first |
-| `R` | rename |
-| `m` | move to a group (`Tab` completes names; empty = ungrouped) |
-| `a` | acknowledge a finished turn (`waiting` → `idle`) |
-| `w` | jump to the next waiting session (expands its group) |
-| `v` | recover: restart the sessions that were running before the last server exit (asks first) |
-| `A` | show / hide archived sessions (shown dimmed in their groups) |
-| `/` | incremental filter on title, group, path, tool (substring; fuzzy on titles when nothing matches) |
-| `Tab` `S-Tab` | cycle the status filter |
-| `Esc` | clear filters |
-| `?` | help |
-| `q` `^c` | quit |
+```
+ agent-swarm  ◐ 1 waiting · ● 2 running · ○ 3 idle        pass 2.3ms · tmux ✓ · v0.1.0
+  All 6   ◐ 1   ● 2   ○ 3   ✕ 0   ■ 0   /api   Esc clears
+ SESSIONS 6 ───────────────────────┬─ PREVIEW ─────────────────────────────────────────
+›▾ work (3)                  ◐1 ●1 │ api  ● running                      claude   work
+ ├─ ● api              claude   2m │
+ │  └─ ◐ api-tests     claude   5s │ Status        ● running · 2m ago
+ └─ ○ docs             shell    1h │ Path          ~/code/api
+ ▾ personal (3)                    │ …
+                                   │ Output ─────────────────────────────────── live ─
+                                   │ (the captured pane, with its colours)
+  ⏎  attach   n  new   s  start  │   /  filter   ⇥  status            ?  keys   q  quit
+```
 
-Behaviour:
+* **Header.** The app name (and the `-g` group), the sessions per status,
+  and on the right the time of the last status pass, the health of tmux
+  (`tmux ✓`, `tmux: no server`, `tmux ✗ <error>`) and the database, and the
+  version. `⚠ [keys]` marks problems in the [`[keys]`](#keys) table until
+  they are fixed. On a narrow terminal the least useful parts go first;
+  health always stays.
+* **Status filter chips** (second line): `All` and one chip per status with
+  its count; the active one is drawn in reverse video. The text filter
+  (`/api`), the key that clears the filters and `+archived` follow, and the
+  recover banner sits at the right (below 16 rows there is no chips line:
+  the header shows the active filter, the footer the banner).
+* **Sessions** (left): groups with their counts and status badges (`▾`
+  expanded, `▸` collapsed, remembered in the database), sessions hanging off
+  them as a tree (`├─`, `└─`, children under their parent). A row shows the
+  status glyph, the title (bold when the session waits or failed), why it
+  waits or how it died, the tool and the age of its last activity. The
+  selection is a reverse-video bar with a `›` in the gutter; archived
+  sessions are italic. The title says how many sessions are listed
+  (`3/9` while filtering) and how many rows are scrolled off (`↑2 ↓5`).
+* **Preview** (right, from 72 columns): the selected session's title, status
+  and chips for its tool and group, then labelled fields (Status, Last exit,
+  Path, Group, Tool, Account, Session, Conversation, Activity, Family; fewer
+  on short terminals), then the `Output` rule and the live pane with its
+  colours. An ended session shows how its last launch ended and the last
+  lines recorded when it ended, or what can be done with it (the keys to
+  start, rename, ... it). A selected group lists its members.
+* **Footer:** key chips for the main actions in three groups (session
+  actions │ filters │ keys and quit, at the right edge). The least
+  important chips go first as the terminal gets narrower (`keys` and `quit`
+  always stay). Messages (`started api`, errors, recover progress) replace
+  the chips for a few seconds; the filter input replaces them while typing
+  a filter.
+* Smaller terminals drop the preview (below 72 columns), the chips line
+  (below 16 rows), the footer (below 8 rows) and the header (below 4 rows).
+
+### Keys
+
+Every key does one *action*, and every key a hint shows (footer chips, the
+preview's action lists, the recover banner, "Press n to create one.")
+comes from the same table, so a rebound key shows up everywhere and an
+unbound action disappears everywhere. The defaults:
+
+| Action | Default keys | What it does |
+|---|---|---|
+| `down` / `up` | `j` `down` `ctrl+n` / `k` `up` `ctrl+p` | move |
+| `top` / `bottom` | `g` `home` / `G` `end` | first / last row |
+| `page_down` / `page_up` | `pagedown` / `pageup` | a page |
+| `half_page_down` / `half_page_up` | `ctrl+d` / `ctrl+u` | half a page |
+| `collapse` / `expand` / `toggle_group` | `h` `left` / `l` `right` / `space` | fold groups (remembered in the database) |
+| `attach` | `enter` | attach (detach with `[tmux] detach_key`, default `C-q`); on a stopped session it offers to start it first; on a group it folds |
+| `new` | `n` | new session (dialog: path, title, group, tool, account, start now) |
+| `new_child` | `c` | new session as a **child** of the selected one |
+| `start` / `stop` / `restart` | `s` / `x` / `r` | |
+| `delete` | `d` `delete` | delete the session or the (empty or not) group, asks first |
+| `rename` | `R` | |
+| `move` | `m` | move to a group (`Tab` completes names; empty = ungrouped) |
+| `ack` | `a` | acknowledge a finished turn (`waiting` → `idle`) |
+| `next_waiting` | `w` | jump to the next waiting session (expands its group) |
+| `recover` | `v` | restart the sessions that were running before the last server exit (asks first) |
+| `toggle_archived` | `A` | show / hide archived sessions (shown dimmed in their groups) |
+| `filter` | `/` | incremental filter on title, group, path, tool (substring; fuzzy on titles when nothing matches) |
+| `next_status` / `prev_status` | `tab` / `shift+tab` | cycle the status filter |
+| `clear_filters` | `esc` | clear the filters |
+| `keys` | `?` | the keybinding screen (below) |
+| `quit` | `q` | quit |
+| `filter_down` / `filter_up` | `down` `tab` `ctrl+n` / `up` `shift+tab` `ctrl+p` | while typing a filter: move |
+| `filter_keep` / `filter_clear` | `enter` / `esc` | while typing a filter: keep it / clear it |
+
+`ctrl+c` always quits, from every screen and dialog, and cannot be bound.
+Dialogs, text fields and the keybinding screen have fixed keys (`Enter`,
+`Esc`, `Tab`, arrows, `y`/`n`), so they always work.
+
+**Rebinding in the config.** A `[keys]` table in `config.toml` sets keys by
+action name, `action = "key"` or `action = ["key1", "key2"]`:
+
+```toml
+[keys]
+restart = "ctrl+r"
+new = ["n", "N"]
+down = ["j", "down", "ctrl+j"]
+ack = ""            # unbound
+```
+
+* **Key syntax:** a single character, case-sensitive (`"j"`, `"G"`, `"?"`,
+  `"+"`), or a key name, any case: `enter`, `esc`, `tab`, `backspace`,
+  `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, `up`, `down`,
+  `left`, `right`, `space`, `f1` … `f24`. Modifiers go in front: `ctrl+r`,
+  `alt+x`, `ctrl+alt+f5`, `shift+tab`. `shift+` only combines with letters
+  (`shift+g` is `G`) and key names (`shift+up`); write other shifted
+  characters as themselves (`"!"`, not `"shift+1"`). Terminals cannot tell
+  `ctrl+r` from `ctrl+shift+r`, so ctrl with a letter ignores its case.
+* **Unbinding:** `""` or `[]`. The action has no key, does nothing from the
+  keyboard, and its hints are gone (no gap is left in the footer). It is
+  still listed on the keybinding screen, where it can be bound again.
+* Actions not in the table keep their defaults.
+* **Problems are not fatal.** An unknown action name (with a suggestion for
+  a typo), a key that does not parse, `ctrl+c`, or a plain character for a
+  `filter_*` action (it would be typed into the filter) is reported by
+  `agent-swarm doctor` (a warning), in the TUI's status line at start, by
+  `⚠ [keys]` in its header and on the keybinding screen. An entry without a
+  single usable key keeps the action's defaults: a typo never hides an
+  action.
+* **Conflicts** (one key for two actions of the same screen; the main
+  screen and the filter input are separate) are resolved the same way every
+  time, and reported: `keys` and `filter_clear` always keep their keys, then
+  an action set in `[keys]` beats one using its defaults, then the action
+  listed first in the table above wins. The loser only loses that key.
+* `keys` (the keybinding screen) and `filter_clear` (leaving the filter
+  input) can be rebound but never unbound: an empty entry keeps their
+  defaults. So the keybinding screen and a way out of the filter are always
+  there.
+
+**The keybinding screen** (`?`) lists every action of the main screen and
+of the filter input with its keys (`unbound` when it has none, `*` next to
+the name when it differs from the default), and the problems with
+`[keys]`. Its own keys are fixed: `↑`/`↓` (`k`/`j`), `PgUp`/`PgDn`,
+`Home`/`End` select an action;
+
+* `Enter` waits for a key and makes it the action's only key, `a` adds the
+  next key to the action's keys. `Esc` cancels the capture (so `Esc` itself
+  can only be bound in the file, or by resetting an action whose default it
+  is). A key another action has asks first: `Enter`/`y` moves it (the other
+  action keeps the rest of its keys, or is unbound when it had no other),
+  `Esc`/`n` keeps it there. A key that cannot be used is refused with the
+  reason (`ctrl+c`, a plain character for the filter input, the only key of
+  `keys` or `filter_clear`).
+* `Backspace`/`Delete` unbinds the action; `r` resets it to its defaults
+  (refused while one of them belongs to another action); `R` resets every
+  action (asks first).
+* `Esc`, `q` or the `keys` key close it.
+
+Changes apply at once (the footer behind the screen shows them) and are
+saved to the `[keys]` table of `config.toml` right away: only the entries
+that changed are written (a reset removes the entry), the rest of the file
+(comments, order, spacing, `[accounts.*]`, …) stays exactly as it was. The
+file is written atomically (temp file + rename) with its permissions kept;
+a symlinked `config.toml` stays a symlink (its target is written). A
+missing file or `[keys]` table is created. If saving fails, the change
+still applies until the TUI exits and the error is shown.
+
+### Behaviour
 
 * **Never blocks.** tmux and the database are only used by worker threads:
   a status pass every `[status] interval_ms`, preview captures (debounced
   100 ms after the selection settles, refreshed every 500 ms while the pane
   produces output), and actions (start, stop, recover, ...) run one at a
-  time. The screen is redrawn only when something visible changed.
-* **Preview.** Live sessions show the captured pane (with colours). Ended
-  sessions show in the header how the last launch ended (cause, how long it
-  ran, "fast" when under 15 s) and in the body the last lines recorded when
-  it ended; sessions meant to be running say "was running (v recovers)".
+  time. The screen is redrawn only when something visible changed. (Saving
+  `[keys]` is the one small file write the UI thread does.)
 * **Recover banner.** When sessions that were meant to be running are down,
-  the hint line shows "⚠ N sessions were running before the last server
-  exit — press v to recover" (or "... meant to be running but died ..." when
-  no server exit was involved). Nothing restarts until you press `v` and
-  confirm. Opening the TUI never starts anything by itself.
+  the chips line (or the footer) shows "⚠ N sessions were running before
+  the last server exit — press v to recover" (or "... meant to be running
+  but died ..." when no server exit was involved), and the preview of such
+  a session says "was running (v recovers)". Nothing restarts until you
+  press `v` and confirm. Opening the TUI never starts anything by itself.
 * **Signals.** SIGTERM, SIGHUP and SIGINT quit the TUI cleanly: raw mode
   off, main screen back, cursor shown; the exit status is 128 + the signal.
   A second signal restores the terminal and exits at once.
-* **`NO_COLOR`** (set and non-empty) draws without colours, previews
-  included; selection (reverse video) and status glyphs remain.
+* **Colours.** Only the terminal's own palette is used (no RGB), so the UI
+  follows the terminal theme, and nothing relies on colour alone (glyphs
+  per status, bold, reverse video). **`NO_COLOR`** (set and non-empty)
+  draws without colours, previews included; selection (reverse video) and
+  status glyphs remain.
 * A panic restores the terminal before the message is printed; a crashed
   worker thread is reported in the UI instead of killing it.
 
@@ -883,7 +1023,8 @@ systemd tests skip themselves when `systemd-run --user` (or `getfattr`) is
 not available, and their transient scopes belong to the private test socket
 and disappear with its server. `tests/tui_e2e.rs` runs the TUI inside a tmux
 pane on a second private socket (keys via `send-keys`, assertions on
-`capture-pane`), including signals and the recover banner. `tests/import.rs` builds a synthetic agent-deck
+`capture-pane`), including signals, the recover banner, keys from
+`[keys]` and the keybinding screen saving them. `tests/import.rs` builds a synthetic agent-deck
 database with agent-deck's schema (duplicate titles, parent links, archived
 rows, unknown tools, locked database); no real agent-deck data is used. Each test uses
 private config, data and cache dirs, a private `HOME`, and its own tmux socket
@@ -903,8 +1044,10 @@ src/core/            library: paths, config, db, model, tmux, status, launch,
                      OOM preferences, journal), text (display widths),
                      agent_deck (import), procscan (open conversations)
 src/cli/             clap front end (args, output, doctor)
-src/tui/             terminal UI: app (pure reducer), view, rows, layout,
-                     runtime (terminal, threads, signals), ansi, input, text
+src/tui/             terminal UI: app (pure reducer), keys (the action table,
+                     key syntax, [keys]), view (bars, preview, the
+                     keybinding screen), theme, rows, layout, runtime
+                     (terminal, threads, signals), ansi, input, text
 tests/               integration tests (+ an ignored status-pass benchmark)
 ```
 

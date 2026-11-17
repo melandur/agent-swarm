@@ -10,7 +10,7 @@
 //!  │  └─ ◐ api-tests   claude   2m │ …
 //!                                  │ Output ──────────────────────────────────     preview.separator
 //!                                  │ captured pane                                preview.body
-//!  ⏎ attach  n new … │ / filter …                               ? help  q quit    footer
+//!  ⏎ attach  n new … │ / filter …                               ? keys  q quit    footer
 //! ```
 //!
 //! Degrades step by step: no preview below 72 columns, one header line

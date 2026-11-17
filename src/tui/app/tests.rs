@@ -10,6 +10,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use super::*;
 use crate::core::model::Session;
 use crate::core::tmux::{PaneInfo, TmuxSnapshot};
+use crate::tui::keys::Keymap;
 use crate::tui::rows::tests::{group, sess};
 
 const WALL0: i64 = 1_800_000_000_000;
@@ -787,14 +788,458 @@ fn move_dialog_completes_group_names_by_prefix() {
     );
 }
 
+// ----- key bindings ------------------------------------------------------------
+
+fn key_of(s: &str) -> Key {
+    Key::parse(s).unwrap()
+}
+
+/// A keymap from a `[keys]` table in TOML.
+fn keymap(text: &str) -> Keymap {
+    let t: std::collections::BTreeMap<String, toml::Value> = toml::from_str(text).unwrap();
+    Keymap::from_config(&t)
+}
+
+fn saves(fx: &[Effect]) -> Vec<Vec<KeyEdit>> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::SaveKeys(v) => Some(v.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn edit(id: &str, keys: Option<&[&str]>) -> KeyEdit {
+    (
+        id.to_string(),
+        keys.map(|k| k.iter().map(|s| s.to_string()).collect()),
+    )
+}
+
+impl H {
+    fn press(&mut self, key: &str) -> Vec<Effect> {
+        self.send(key_of(key).event())
+    }
+
+    /// Open the keybinding screen with `cmd` selected.
+    fn keys_at(&mut self, cmd: Cmd) {
+        self.key('?');
+        assert!(
+            matches!(self.app.mode, Mode::Keys(_)),
+            "{:?}",
+            self.app.mode
+        );
+        for _ in 0..cmd as usize {
+            self.key('j');
+        }
+        assert_eq!(self.view().cmd(), cmd);
+    }
+
+    fn view(&self) -> KeysView {
+        match &self.app.mode {
+            Mode::Keys(v) => v.clone(),
+            m => panic!("not on the keybinding screen: {m:?}"),
+        }
+    }
+
+    fn notice(&self) -> String {
+        self.view().notice.map(|n| n.0).unwrap_or_default()
+    }
+
+    /// The runtime's answer to a save.
+    fn saved(&mut self, fx: &[Effect], result: Result<String, String>) -> Vec<Effect> {
+        let edits = saves(fx).pop().expect("a SaveKeys effect");
+        self.app.update(Msg::KeysSaved { edits, result }, self.now)
+    }
+}
+
 #[test]
-fn help_overlay_swallows_the_next_key() {
+fn rebound_keys_trigger_their_action_and_the_old_keys_do_not() {
+    let mut h = H::new(three(), vec![]);
+    h.app.set_keymap(keymap(
+        r#"
+restart = "ctrl+r"
+ack = ""
+down = "ctrl+j"
+"#,
+    ));
+    assert!(h.app.flash.is_none(), "no problems, no notice");
+    assert_eq!(runs(&h.press("ctrl+r")), vec![&Action::Restart("a".into())]);
+    assert!(h.app.pending.contains_key("a"));
+    h.app.pending.clear();
+    // the old key and the unbound action do nothing (no flash either)
+    assert!(h.press("r").is_empty());
+    assert!(h.press("a").is_empty());
+    assert!(h.app.pending.is_empty());
+    assert!(h.app.flash.is_none());
+    // navigation follows the keymap too
+    h.key('j');
+    assert_eq!(h.selected(), "alpha");
+    h.press("ctrl+j");
+    assert_eq!(h.selected(), "beta");
+    // the rest keeps its defaults
+    assert_eq!(h.key('q'), vec![Effect::Quit]);
+}
+
+#[test]
+fn problems_in_keys_are_announced_at_startup() {
+    let mut h = H::new(three(), vec![]);
+    h.app.set_keymap(keymap(
+        r#"
+qiut = "q"
+stop = "bogus"
+"#,
+    ));
+    let fl = h.app.flash.clone().unwrap();
+    assert_eq!(fl.level, Level::Error);
+    assert!(
+        fl.text
+            .starts_with("config [keys]: 'qiut' is not an action"),
+        "{}",
+        fl.text
+    );
+    assert!(fl.text.contains("more; ? lists them"), "{}", fl.text);
+    // still usable: the defaults stand in
+    assert_eq!(runs(&h.key('x')), vec![&Action::Stop("a".into())]);
+    // and the keybinding screen lists them
+    h.key('?');
+    assert!(!h.app.keymap.problems().is_empty());
+}
+
+#[test]
+fn the_keys_screen_opens_and_always_closes() {
     let mut h = H::new(three(), vec![]);
     h.key('?');
-    assert_eq!(h.app.mode, Mode::Help);
-    assert!(h.key('x').is_empty());
-    assert_eq!(h.app.mode, Mode::Normal);
+    assert_eq!(h.view(), KeysView::default());
+    // navigation is the screen's own (j moves, does not reach the list)
+    h.key('j');
+    h.key('j');
+    assert_eq!(h.view().selected, 2);
+    assert_eq!(h.selected(), "alpha");
+    h.code(KeyCode::End);
+    assert_eq!(h.view().selected, keys::ACTIONS.len() - 1);
+    h.key('k');
+    h.code(KeyCode::Home);
+    assert_eq!(h.view().selected, 0);
+    // Esc, q and the key that opened it close it; nothing else happened
+    for close in ["esc", "q", "?"] {
+        if !matches!(h.app.mode, Mode::Keys(_)) {
+            h.key('?');
+        }
+        let fx = h.press(close);
+        assert!(fx.is_empty(), "{close}: {fx:?}");
+        assert_eq!(h.app.mode, Mode::Normal, "{close}");
+    }
     assert!(h.app.pending.is_empty());
+    // a rebound `keys` opens it, the old key no longer does
+    h.app.set_keymap(keymap(r#"keys = "f1""#));
+    assert!(h.key('?').is_empty());
+    assert_eq!(h.app.mode, Mode::Normal);
+    h.press("f1");
+    assert!(matches!(h.app.mode, Mode::Keys(_)));
+    h.press("f1");
+    assert_eq!(h.app.mode, Mode::Normal);
+    // ^c quits from it, even while capturing
+    h.press("f1");
+    h.code(KeyCode::Enter);
+    assert_eq!(h.ctrl('c'), vec![Effect::Quit]);
+}
+
+#[test]
+fn capturing_a_key_rebinds_saves_and_applies_at_once() {
+    let mut h = H::new(three(), vec![]);
+    h.keys_at(Cmd::Restart);
+    assert!(h.code(KeyCode::Enter).is_empty());
+    assert_eq!(h.view().state, KeysState::Capture { add: false });
+    let fx = h.press("ctrl+r");
+    assert_eq!(saves(&fx), vec![vec![edit("restart", Some(&["ctrl+r"]))]]);
+    assert_eq!(h.view().state, KeysState::Browse);
+    assert_eq!(h.notice(), "Restart: ^r");
+    assert_eq!(h.app.keymap.keys(Cmd::Restart), [key_of("ctrl+r")]);
+    // saved: the notice says where
+    h.saved(&fx, Ok("~/.config/agent-swarm/config.toml".into()));
+    assert_eq!(
+        h.notice(),
+        "Restart: ^r · saved to ~/.config/agent-swarm/config.toml"
+    );
+    // a: add a key to the action's keys
+    h.key('a');
+    assert_eq!(h.view().state, KeysState::Capture { add: true });
+    let fx = h.press("f5");
+    // only what changed since the last save is written
+    assert_eq!(
+        saves(&fx),
+        vec![vec![edit("restart", Some(&["ctrl+r", "f5"]))]]
+    );
+    // a key it has already: nothing to do
+    h.key('a');
+    assert!(saves(&h.press("f5")).is_empty());
+    assert!(h.notice().contains("already does this"), "{}", h.notice());
+    // in effect at once
+    h.code(KeyCode::Esc);
+    assert_eq!(h.app.mode, Mode::Normal);
+    assert_eq!(runs(&h.press("f5")), vec![&Action::Restart("a".into())]);
+    h.app.pending.clear();
+    assert!(runs(&h.key('r')).is_empty());
+}
+
+#[test]
+fn esc_cancels_a_capture_then_closes_the_screen() {
+    let mut h = H::new(three(), vec![]);
+    h.keys_at(Cmd::Stop);
+    h.code(KeyCode::Enter);
+    let fx = h.code(KeyCode::Esc);
+    assert!(fx.is_empty(), "{fx:?}");
+    assert_eq!(h.view().state, KeysState::Browse);
+    assert!(h.notice().contains("cancelled"), "{}", h.notice());
+    assert_eq!(h.app.keymap, Keymap::default());
+    h.code(KeyCode::Esc);
+    assert_eq!(h.app.mode, Mode::Normal);
+    // q is captured like any key (it does not close the screen there)
+    h.keys_at(Cmd::Stop);
+    h.code(KeyCode::Enter);
+    h.key('q');
+    let v = h.view();
+    assert!(matches!(
+        v.state,
+        KeysState::Conflict {
+            owner: Cmd::Quit,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_taken_key_asks_and_moves_only_when_confirmed() {
+    let mut h = H::new(three(), vec![]);
+    h.keys_at(Cmd::Restart);
+    h.code(KeyCode::Enter);
+    let fx = h.key('x');
+    assert!(saves(&fx).is_empty(), "nothing changes before the answer");
+    assert_eq!(
+        h.view().state,
+        KeysState::Conflict {
+            key: key_of("x"),
+            add: false,
+            owner: Cmd::Stop
+        }
+    );
+    // other keys keep asking; Esc (or n) keeps the key where it was
+    h.key('z');
+    assert!(matches!(h.view().state, KeysState::Conflict { .. }));
+    h.code(KeyCode::Esc);
+    assert_eq!(h.view().state, KeysState::Browse);
+    assert!(h.notice().contains("stays with Stop"), "{}", h.notice());
+    assert_eq!(h.app.keymap, Keymap::default());
+    h.code(KeyCode::Enter);
+    h.key('x');
+    h.key('n');
+    assert_eq!(h.app.keymap, Keymap::default());
+    // Enter (or y) moves it
+    h.code(KeyCode::Enter);
+    h.key('x');
+    let fx = h.code(KeyCode::Enter);
+    assert_eq!(
+        saves(&fx),
+        vec![vec![edit("stop", Some(&[])), edit("restart", Some(&["x"])),]]
+    );
+    assert_eq!(
+        h.notice(),
+        "x moved from Stop to Restart (Stop is unbound now)"
+    );
+    assert!(h.app.keymap.keys(Cmd::Stop).is_empty());
+    assert!(
+        h.app.keymap.problems().is_empty(),
+        "resolved, not a conflict"
+    );
+    h.code(KeyCode::Esc);
+    assert_eq!(runs(&h.key('x')), vec![&Action::Restart("a".into())]);
+}
+
+#[test]
+fn the_keys_action_can_be_rebound_but_never_unbound() {
+    let mut h = H::new(three(), vec![]);
+    h.keys_at(Cmd::Keys);
+    for k in [KeyCode::Backspace, KeyCode::Delete] {
+        assert!(saves(&h.code(k)).is_empty());
+        assert!(h.notice().contains("cannot be unbound"), "{}", h.notice());
+        assert_eq!(h.app.keymap.keys(Cmd::Keys), [key_of("?")]);
+    }
+    // its only key cannot be taken by another action either
+    h.code(KeyCode::Home);
+    for _ in 0..Cmd::Quit as usize {
+        h.key('j');
+    }
+    h.code(KeyCode::Enter);
+    assert!(saves(&h.key('?')).is_empty());
+    assert!(h.notice().contains("only key of"), "{}", h.notice());
+    assert_eq!(h.view().state, KeysState::Browse);
+    // the filter input's way out neither
+    h.code(KeyCode::End);
+    assert_eq!(h.view().cmd(), Cmd::FilterClear);
+    h.code(KeyCode::Backspace);
+    assert_eq!(h.app.keymap.keys(Cmd::FilterClear), [key_of("esc")]);
+    // rebinding works; the new key closes the screen and opens it again
+    h.code(KeyCode::Home);
+    for _ in 0..Cmd::Keys as usize {
+        h.key('j');
+    }
+    h.code(KeyCode::Enter);
+    let fx = h.press("f1");
+    assert_eq!(saves(&fx), vec![vec![edit("keys", Some(&["f1"]))]]);
+    h.press("f1");
+    assert_eq!(h.app.mode, Mode::Normal);
+    assert!(h.key('?').is_empty());
+    assert_eq!(h.app.mode, Mode::Normal);
+    h.press("f1");
+    assert!(matches!(h.app.mode, Mode::Keys(_)));
+}
+
+#[test]
+fn unbinding_hides_the_action_and_saves_an_empty_entry() {
+    let mut h = H::new(three(), vec![]);
+    h.keys_at(Cmd::Ack);
+    let fx = h.code(KeyCode::Backspace);
+    assert_eq!(saves(&fx), vec![vec![edit("ack", Some(&[]))]]);
+    assert!(h.app.keymap.keys(Cmd::Ack).is_empty());
+    assert!(h.app.keymap.label(Cmd::Ack).is_none());
+    assert!(
+        saves(&h.code(KeyCode::Delete)).is_empty(),
+        "already unbound"
+    );
+    h.code(KeyCode::Esc);
+    assert!(runs(&h.key('a')).is_empty());
+}
+
+#[test]
+fn reset_one_and_reset_all() {
+    let mut h = H::new(three(), vec![]);
+    h.keys_at(Cmd::Stop);
+    h.code(KeyCode::Enter);
+    h.key('X');
+    assert_eq!(h.app.keymap.keys(Cmd::Stop), [key_of("X")]);
+    // r: back to the default, the entry goes
+    let fx = h.key('r');
+    assert_eq!(saves(&fx), vec![vec![edit("stop", None)]]);
+    assert_eq!(h.app.keymap.keys(Cmd::Stop), [key_of("x")]);
+    assert_eq!(h.notice(), "Stop: back to x");
+    assert!(saves(&h.key('r')).is_empty(), "already the default");
+    // a default another action uses now: refused, not a silent conflict
+    h.key('k'); // Start
+    h.code(KeyCode::Enter);
+    h.key('x');
+    h.code(KeyCode::Enter); // Start takes x from Stop
+    h.key('j'); // Stop
+    assert!(saves(&h.key('r')).is_empty());
+    assert!(h.notice().contains("cannot reset 'Stop'"), "{}", h.notice());
+    assert!(h.app.keymap.problems().is_empty());
+    // R asks; n keeps everything
+    h.key('R');
+    assert_eq!(h.view().state, KeysState::ResetAll);
+    assert!(saves(&h.key('n')).is_empty());
+    assert_eq!(h.app.keymap.keys(Cmd::Start), [key_of("x")]);
+    // R, y: every action back to its default
+    h.key('R');
+    let fx = h.key('y');
+    let all = saves(&fx).pop().unwrap();
+    assert!(all.iter().all(|(_, v)| v.is_none()), "{all:?}");
+    assert!(all.iter().any(|(id, _)| id == "start"));
+    assert!(all.iter().any(|(id, _)| id == "stop"));
+    assert_eq!(h.app.keymap, Keymap::default());
+    assert!(h.notice().contains("every key is back to its default"));
+    h.key('R');
+    h.code(KeyCode::Enter);
+    assert!(
+        h.notice().contains("already has its default"),
+        "{}",
+        h.notice()
+    );
+}
+
+#[test]
+fn printable_keys_are_refused_for_the_filter_input() {
+    let mut h = H::new(three(), vec![]);
+    h.keys_at(Cmd::FilterDown);
+    h.code(KeyCode::Enter);
+    assert!(saves(&h.key('j')).is_empty());
+    assert!(
+        h.notice().contains("typed into the filter"),
+        "{}",
+        h.notice()
+    );
+    h.code(KeyCode::Enter);
+    let fx = h.press("ctrl+j");
+    assert_eq!(
+        saves(&fx),
+        vec![vec![edit("filter_down", Some(&["ctrl+j"]))]]
+    );
+    // the filter input uses it; j is typed
+    h.code(KeyCode::Esc);
+    h.key('/');
+    h.key('j');
+    assert_eq!(h.app.filter, "j");
+    h.code(KeyCode::Backspace);
+    h.press("ctrl+j");
+    assert_eq!(h.selected(), "beta");
+    assert_eq!(h.app.filter, "");
+}
+
+#[test]
+fn a_failed_save_is_reported_and_retried_with_the_next_change() {
+    let mut h = H::new(three(), vec![]);
+    h.keys_at(Cmd::Stop);
+    h.code(KeyCode::Enter);
+    let fx = h.key('X');
+    h.saved(&fx, Err("permission denied".into()));
+    assert_eq!(h.notice(), "keys not saved: permission denied");
+    assert_eq!(h.view().notice.unwrap().1, Level::Error);
+    // the change stays in effect, and goes out with the next save
+    assert_eq!(h.app.keymap.keys(Cmd::Stop), [key_of("X")]);
+    h.key('j'); // Restart
+    h.code(KeyCode::Enter);
+    let fx = h.key('Y');
+    assert_eq!(
+        saves(&fx),
+        vec![vec![
+            edit("stop", Some(&["X"])),
+            edit("restart", Some(&["Y"]))
+        ]]
+    );
+    h.saved(&fx, Ok("config.toml".into()));
+    h.key('k');
+    h.code(KeyCode::Enter);
+    let fx = h.key('Z');
+    assert_eq!(saves(&fx), vec![vec![edit("stop", Some(&["Z"]))]]);
+    // a result arriving after the screen closed is a flash
+    h.code(KeyCode::Esc);
+    h.saved(&fx, Err("disk full".into()));
+    assert!(h.app.flash.as_ref().unwrap().text.contains("disk full"));
+}
+
+#[test]
+fn the_filter_input_follows_its_keymap() {
+    let mut h = H::new(three(), vec![]);
+    h.app.set_keymap(keymap(
+        r#"
+filter_keep = "f2"
+filter_clear = "f3"
+"#,
+    ));
+    h.key('/');
+    h.typ("gam");
+    assert_eq!(h.titles(), vec!["gamma"]);
+    // Enter and Esc are no longer the filter's: nothing happens
+    h.code(KeyCode::Enter);
+    h.code(KeyCode::Esc);
+    assert!(matches!(h.app.mode, Mode::Filter(_)));
+    assert_eq!(h.app.filter, "gam");
+    h.press("f2");
+    assert_eq!(h.app.mode, Mode::Normal);
+    assert_eq!(h.app.filter, "gam");
+    h.key('/');
+    h.press("f3");
+    assert_eq!(h.app.mode, Mode::Normal);
+    assert_eq!(h.app.filter, "");
 }
 
 #[test]

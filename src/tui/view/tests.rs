@@ -217,7 +217,7 @@ fn main_screen_shows_groups_sessions_preview_and_summary() {
     assert!(lines[2].contains("SESSIONS 5") && lines[2].contains("PREVIEW"));
     let footer = lines.last().unwrap();
     assert!(
-        footer.contains("attach") && footer.contains("help"),
+        footer.contains("attach") && footer.contains(" ?  keys"),
         "{footer}"
     );
 
@@ -345,11 +345,10 @@ fn dialogs_and_overlays_render() {
     let mut app = sample_app((100, 30));
     key(&mut app, KeyCode::Char('?'));
     let s = screen(&draw(&app, 100, 30));
-    assert!(s.contains("keys"), "{s}");
-    assert!(
-        s.contains("attach (offers to start a stopped session)"),
-        "{s}"
-    );
+    assert!(s.contains("Key bindings"), "{s}");
+    assert!(s.contains("MAIN SCREEN"), "{s}");
+    assert!(s.contains("Attach (fold a group)"), "{s}");
+    assert!(s.contains("Esc  close"), "{s}");
     key(&mut app, KeyCode::Esc);
 
     key(&mut app, KeyCode::Char('n'));
@@ -825,7 +824,7 @@ fn the_selection_is_a_bar_that_keeps_the_glyph_colour() {
 
 /// Footer hints from most to least important.
 const HINT_PRIORITY: [&str; 16] = [
-    "help", "quit", "attach", "new", "filter", "start", "stop", "status", "waiting", "delete",
+    "keys", "quit", "attach", "new", "filter", "start", "stop", "status", "waiting", "delete",
     "restart", "rename", "move", "child", "ack", "archived",
 ];
 
@@ -838,7 +837,7 @@ fn footer_hints_degrade_by_importance() {
         let footer = text(&buf).last().unwrap().clone();
         let words: Vec<&str> = footer.split_whitespace().collect();
         let shown: Vec<bool> = HINT_PRIORITY.iter().map(|h| words.contains(h)).collect();
-        assert!(shown[0] && shown[1], "help and quit always: {footer:?}");
+        assert!(shown[0] && shown[1], "keys and quit always: {footer:?}");
         let n = shown.iter().filter(|s| **s).count();
         assert!(
             shown.iter().take(n).all(|s| *s),
@@ -850,7 +849,7 @@ fn footer_hints_degrade_by_importance() {
         let y = buf.area.height - 1;
         let q = cells_of(&buf, y, " q ");
         assert!(q.iter().all(|c| c.modifier.contains(Modifier::REVERSED)));
-        // help and quit sit at the right edge
+        // keys and quit sit at the right edge
         assert!(footer.trim_end().ends_with("quit"), "{footer:?}");
         if w >= 220 {
             assert_eq!(n, HINT_PRIORITY.len(), "{footer:?}");
@@ -1097,50 +1096,76 @@ fn archived_sessions_count_while_they_are_listed() {
     assert!(lines[2].contains("SESSIONS 0/4 "), "{}", lines[2]);
 }
 
-/// Every key that does something in the list is explained on the help
-/// screen (the footer drops its least important hints, `a ack` and
-/// `A archived` first, on all but very wide terminals; `? help` stays),
-/// and every key the help names does something. The keys are found by
-/// pressing each one in a few states, not from a list.
-#[test]
-fn the_help_lists_every_key() {
-    let none = KeyModifiers::NONE;
-    let mut keys: Vec<(KeyEvent, String)> = (' '..='~')
-        .map(|c| {
-            let name = if c == ' ' {
-                "Space".to_string()
-            } else {
-                c.to_string()
-            };
-            (KeyEvent::new(KeyCode::Char(c), none), name)
+/// The rows inside the first popup frame on screen (between its borders).
+fn popup_rows(buf: &Buffer) -> Vec<String> {
+    let (x0, y0) = find(buf, "╭").expect("a popup");
+    let x1 = (x0 + 1..buf.area.width)
+        .find(|x| buf[(*x, y0)].symbol() == "╮")
+        .expect("its right corner");
+    (y0 + 1..buf.area.height)
+        .take_while(|y| buf[(x0, *y)].symbol() == "│")
+        .map(|y| {
+            let mut line = String::new();
+            let mut skip = 0;
+            for x in x0 + 1..x1 {
+                if skip > 0 {
+                    skip -= 1;
+                    continue;
+                }
+                let sym = buf[(x, y)].symbol();
+                skip = width(sym).saturating_sub(1);
+                line.push_str(sym);
+            }
+            line
         })
+        .collect()
+}
+
+/// The keybinding screen's row of an action (found by its id at the end).
+fn keys_row<'a>(rows: &'a [String], id: &str) -> &'a String {
+    rows.iter()
+        .find(|l| {
+            let t = l.trim_end();
+            t.ends_with(&format!(" {id}")) || t.ends_with(&format!("* {id}"))
+        })
+        .unwrap_or_else(|| panic!("no row for {id}:\n{}", rows.join("\n")))
+}
+
+/// Every key that does something on the main screen is the key of an
+/// action (and so on the keybinding screen), and every key of an action
+/// does something. The keys are found by pressing each one in a few
+/// states, not from a list. The keybinding screen shows every action with
+/// each of its keys.
+#[test]
+fn every_working_key_is_on_the_keys_screen() {
+    use crate::tui::keys::{ACTIONS, Key, Keymap, Scope};
+    let none = KeyModifiers::NONE;
+    let mut keys: Vec<KeyEvent> = (' '..='~')
+        .map(|c| KeyEvent::new(KeyCode::Char(c), none))
         .collect();
     for c in 'a'..='z' {
-        keys.push((
-            KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
-            format!("^{c}"),
-        ));
+        keys.push(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL));
     }
-    for (code, name) in [
-        (KeyCode::Enter, "Enter"),
-        (KeyCode::Esc, "Esc"),
-        (KeyCode::Tab, "Tab"),
-        (KeyCode::BackTab, "S-Tab"),
-        (KeyCode::Up, "↑"),
-        (KeyCode::Down, "↓"),
-        (KeyCode::Left, "←"),
-        (KeyCode::Right, "→"),
-        (KeyCode::Home, "Home"),
-        (KeyCode::End, "End"),
-        (KeyCode::PageUp, "PgUp"),
-        (KeyCode::PageDown, "PgDn"),
-        (KeyCode::Delete, "Del"),
-        (KeyCode::Backspace, "Backspace"),
-        (KeyCode::Insert, "Insert"),
-        (KeyCode::F(1), "F1"),
-        (KeyCode::F(5), "F5"),
+    for code in [
+        KeyCode::Enter,
+        KeyCode::Esc,
+        KeyCode::Tab,
+        KeyCode::BackTab,
+        KeyCode::Up,
+        KeyCode::Down,
+        KeyCode::Left,
+        KeyCode::Right,
+        KeyCode::Home,
+        KeyCode::End,
+        KeyCode::PageUp,
+        KeyCode::PageDown,
+        KeyCode::Delete,
+        KeyCode::Backspace,
+        KeyCode::Insert,
+        KeyCode::F(1),
+        KeyCode::F(5),
     ] {
-        keys.push((KeyEvent::new(code, none), name.to_string()));
+        keys.push(KeyEvent::new(code, none));
     }
     // states: a session in the middle of the list, an expanded and a
     // collapsed group header, a status filter on
@@ -1190,52 +1215,264 @@ fn the_help_lists_every_key() {
             a.flash.as_ref().map(|f| f.text.clone()),
         )
     };
-    let bound: Vec<&str> = keys
+    let working: Vec<Key> = keys
         .iter()
-        .filter(|(k, _)| {
+        .filter(|k| {
             states.iter().any(|make| {
                 let mut a = make();
                 let before = seen(&a);
-                let fx = a.update(Msg::Key(*k), now());
+                let fx = a.update(Msg::Key(**k), now());
                 !fx.is_empty() || seen(&a) != before
             })
         })
-        .map(|(_, name)| name.as_str())
+        .map(Key::from_event)
         .collect();
-    // the help's key column: the first 16 cells inside the popup's left
-    // border, right-aligned, then two blank cells
-    let mut app = sample_app((120, 40));
-    key(&mut app, KeyCode::Char('?'));
-    let buf = draw(&app, 120, 40);
-    let (x0, y0) = find(&buf, "╭").unwrap();
-    let cells = |y: u16, from: u16, n: u16| -> String {
-        (from..from + n).map(|x| buf[(x, y)].symbol()).collect()
-    };
-    let named: Vec<String> = (y0 + 1..buf.area.height)
-        .take_while(|y| buf[(x0, *y)].symbol() == "│")
-        .filter(|y| cells(*y, x0 + 17, 2) == "  ")
-        .flat_map(|y| {
-            cells(y, x0 + 1, 16)
-                .split_whitespace()
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    assert!(named.len() > 20, "{named:?}");
-    for k in &bound {
+    let km = Keymap::default();
+    for k in &working {
         assert!(
-            named.iter().any(|n| n == k),
-            "{k:?} is not on the help screen: {named:?}"
+            k.is_reserved() || km.lookup(Scope::List, *k).is_some(),
+            "{} does something but is no action's key",
+            k.config_string()
         );
     }
-    for n in &named {
-        assert!(
-            bound.contains(&n.as_str()),
-            "the help names {n:?}, which does nothing"
-        );
+    let mut checked = 0;
+    for d in ACTIONS.iter().filter(|d| d.scope == Scope::List) {
+        for k in km.keys(d.cmd) {
+            assert!(
+                working.contains(k),
+                "{} ({}) does nothing",
+                k.config_string(),
+                d.id
+            );
+            checked += 1;
+        }
     }
+    assert!(checked > 30, "{checked}");
     for k in ["a", "A", "v", "c", "w", "/", "?"] {
-        assert!(bound.contains(&k), "{k} {bound:?}");
+        assert!(working.contains(&Key::parse(k).unwrap()), "{k}");
+    }
+    // the keybinding screen: one row per action with all of its keys
+    let mut app = sample_app((120, 60));
+    key(&mut app, KeyCode::Char('?'));
+    let rows = popup_rows(&draw(&app, 120, 60));
+    for d in &ACTIONS {
+        let row = keys_row(&rows, d.id);
+        assert!(row.contains(d.label), "{}: {row}", d.id);
+        for k in km.keys(d.cmd) {
+            assert!(
+                row.contains(&format!(" {} ", k.label())),
+                "{}: {} missing in {row}",
+                d.id,
+                k.label()
+            );
+        }
+    }
+    for title in ["MAIN SCREEN", "WHILE TYPING A FILTER"] {
+        assert!(rows.iter().any(|r| r.contains(title)), "{title}");
+    }
+}
+
+/// The view with a keymap from `[keys]` TOML.
+fn with_keys(mut app: App, text: &str) -> App {
+    let t: std::collections::BTreeMap<String, toml::Value> = toml::from_str(text).unwrap();
+    app.set_keymap(crate::tui::keys::Keymap::from_config(&t));
+    app.flash = None;
+    app
+}
+
+#[test]
+fn rebound_keys_show_in_the_chips_and_unbound_ones_leave_no_hole() {
+    let keys = r#"
+new = "N"
+restart = "ctrl+r"
+keys = "f1"
+ack = ""
+new_child = ""
+"#;
+    let app = with_keys(sample_app((220, 30)), keys);
+    let buf = draw(&app, 220, 30);
+    let footer = text(&buf).last().unwrap().clone();
+    assert!(footer.contains(" N  new"), "{footer}");
+    assert!(footer.contains(" ^r  restart"), "{footer}");
+    assert!(footer.contains(" F1  keys"), "{footer}");
+    assert!(
+        !footer.contains(" n  new") && !footer.contains(" ?  keys"),
+        "{footer}"
+    );
+    let words: Vec<&str> = footer.split_whitespace().collect();
+    assert!(
+        !words.contains(&"ack") && !words.contains(&"child"),
+        "{footer}"
+    );
+    // no gap where the hidden chips were
+    assert!(footer.contains(" N  new   s  start"), "{footer}");
+    assert!(footer.contains(" m  move  │   /  filter"), "{footer}");
+    // the chip is a key cap (reverse video)
+    let y = buf.area.height - 1;
+    assert!(
+        cells_of(&buf, y, " ^r ")
+            .iter()
+            .all(|c| c.modifier.contains(Modifier::REVERSED))
+    );
+    // the same with the defaults, for comparison
+    let footer = text(&draw(&sample_app((220, 30)), 220, 30))
+        .last()
+        .unwrap()
+        .clone();
+    assert!(
+        footer.contains(" m  move   a  ack  │   /  filter"),
+        "{footer}"
+    );
+
+    // the preview's action list follows: rebound keys, no row for unbound ones
+    let mut app = with_keys(sample_app((120, 40)), keys);
+    let buf = draw(&app, 120, 40);
+    let lines = text(&buf);
+    let at = |t: &str| {
+        lines
+            .iter()
+            .position(|l| l.contains(t))
+            .unwrap_or_else(|| panic!("{t}:\n{}", screen(&buf)))
+    };
+    assert!(lines[at("start and attach")].contains(" ⏎ "));
+    assert_eq!(at("rename"), at("start in the background") + 1, "no hole");
+    assert!(!screen(&buf).contains("new child session"));
+    // a group's actions too
+    key(&mut app, KeyCode::Down);
+    let s = screen(&draw(&app, 120, 40));
+    assert!(s.contains(" N  new session here"), "{s}");
+    // the keys screen shows the unbound ones (marked as changed)
+    let mut app = with_keys(sample_app((120, 60)), keys);
+    key(&mut app, KeyCode::F(1));
+    let rows = popup_rows(&draw(&app, 120, 60));
+    let ack = keys_row(&rows, "ack");
+    assert!(ack.contains("unbound") && ack.contains("* ack"), "{ack}");
+    assert!(keys_row(&rows, "restart").contains(" ^r "));
+    assert!(!keys_row(&rows, "stop").contains('*'));
+}
+
+#[test]
+fn hints_in_sentences_follow_the_keymap() {
+    use crate::core::recover::RecoverSummary;
+    // the empty list names the new key, or nothing
+    let s = screen(&draw(
+        &with_keys(app_with(vec![], vec![], (100, 20)), "new = \"N\""),
+        100,
+        20,
+    ));
+    assert!(s.contains("Press N to create one."), "{s}");
+    let s = screen(&draw(
+        &with_keys(app_with(vec![], vec![], (100, 20)), "new = \"\""),
+        100,
+        20,
+    ));
+    assert!(
+        s.contains("No sessions yet.") && !s.contains("Press"),
+        "{s}"
+    );
+    // the filter chips: the clear key, or nothing
+    let mut app = with_keys(sample_app((120, 30)), "clear_filters = \"f4\"");
+    key(&mut app, KeyCode::Tab);
+    assert!(text(&draw(&app, 120, 30))[1].contains("F4 clears"));
+    let mut app = with_keys(sample_app((120, 30)), "clear_filters = \"\"");
+    key(&mut app, KeyCode::Tab);
+    assert!(!text(&draw(&app, 120, 30))[1].contains("clears"));
+    // the filter input's own hint
+    let mut app = with_keys(sample_app((120, 30)), "filter_keep = \"f2\"");
+    key(&mut app, KeyCode::Char('/'));
+    let footer = text(&draw(&app, 120, 30)).last().unwrap().clone();
+    assert!(footer.contains("F2 keep · Esc clear"), "{footer}");
+    // the recover banner and the preview's "was running"
+    let banner = |keys: &str| {
+        let mut app = with_keys(sample_app((150, 30)), keys);
+        let (mut s, g) = sample_sessions();
+        s[4].desired_running = true;
+        app.update(
+            Msg::Status(Box::new(StatusUpdate {
+                sessions: Some(s),
+                groups: Some(g),
+                elapsed: Duration::from_millis(1),
+                recover: Some(RecoverSummary {
+                    count: 1,
+                    after_server_exit: true,
+                }),
+                ..StatusUpdate::default()
+            })),
+            now(),
+        );
+        while app.selected_session().is_none_or(|x| x.title != "docs") {
+            key(&mut app, KeyCode::Down);
+        }
+        screen(&draw(&app, 150, 30))
+    };
+    let s = banner("recover = \"F9\"");
+    assert!(s.contains("— press F9 to recover"), "{s}");
+    assert!(s.contains("was running (F9 recovers)"), "{s}");
+    let s = banner("recover = \"\"");
+    assert!(
+        s.contains("running before the last server exit") && !s.contains("press"),
+        "{s}"
+    );
+    assert!(s.contains("was running") && !s.contains("recovers)"), "{s}");
+}
+
+#[test]
+fn the_keys_screen_lists_problems_and_renders_at_every_size() {
+    let keys = "qiut = \"q\"\nstop = \"bogus\"\nack = \"\"\n";
+    let mut app = with_keys(sample_app((120, 40)), keys);
+    // marked in the header while they last
+    let top = &text(&draw(&app, 120, 40))[0];
+    assert!(top.contains("tmux ✓ · ⚠ [keys]"), "{top}");
+    let top = &text(&draw(&sample_app((120, 40)), 120, 40))[0];
+    assert!(!top.contains("[keys]"), "{top}");
+    let top = &text(&draw(&app, 40, 10))[0];
+    assert!(top.contains("⚠ [keys]"), "kept when narrow: {top}");
+    key(&mut app, KeyCode::Char('?'));
+    let rows = popup_rows(&draw(&app, 120, 40));
+    assert!(
+        rows[0].contains("⚠ 3 problems in [keys] of the config file:"),
+        "{rows:?}"
+    );
+    assert!(rows[1].contains("'qiut' is not an action (did you mean 'quit'?)"));
+    assert!(rows[2].contains("stop: 'bogus' is not a key"), "{rows:?}");
+    // every state of the screen, at every size: no panic, the frame intact
+    let mut states = Vec::new();
+    for steps in [
+        vec![],
+        vec![KeyCode::Enter],
+        vec![KeyCode::Char('a')],
+        vec![KeyCode::Enter, KeyCode::Char('k')],
+        vec![KeyCode::Char('R')],
+        vec![KeyCode::Backspace],
+        vec![KeyCode::End, KeyCode::Backspace],
+    ] {
+        for keys in ["", keys] {
+            let mut a = with_keys(sample_app((80, 24)), keys);
+            key(&mut a, KeyCode::Char('?'));
+            for k in &steps {
+                key(&mut a, *k);
+            }
+            assert!(matches!(a.mode, Mode::Keys(_)));
+            states.push(a);
+        }
+    }
+    for app in &mut states {
+        for w in [1u16, 2, 5, 12, 20, 33, 40, 59, 60, 61, 70, 89, 90, 91, 120] {
+            for h in [1u16, 2, 3, 4, 5, 6, 8, 11, 12, 13, 20, 35, 60] {
+                app.update(Msg::Resize(w, h), now());
+                let buf = draw(app, w, h);
+                if w >= 3 {
+                    assert!(buf.content.iter().any(|c| c.symbol() != " "), "{w}x{h}");
+                }
+                if w >= 4 && h >= 4 {
+                    let rows = popup_rows(&buf);
+                    let inner = usize::from(w.min(90) - 2);
+                    for r in &rows {
+                        assert!(width(r) <= inner, "{w}x{h}: {r:?}");
+                    }
+                }
+            }
+        }
     }
 }
 

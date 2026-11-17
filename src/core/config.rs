@@ -31,6 +31,12 @@ pub struct Config {
     pub inbox: InboxConfig,
     pub accounts: BTreeMap<String, AccountConfig>,
     pub tools: BTreeMap<String, ToolConfig>,
+    /// `[keys]`: TUI action → key or list of keys (`""`/`[]` unbinds).
+    /// Kept as raw values: the TUI's keymap reads them leniently (an
+    /// unknown action or a bad key is reported, never fatal), see
+    /// `tui::keys`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub keys: BTreeMap<String, toml::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -141,6 +147,7 @@ impl Default for Config {
             inbox: InboxConfig::default(),
             accounts: BTreeMap::new(),
             tools: BTreeMap::new(),
+            keys: BTreeMap::new(),
         }
     }
 }
@@ -226,6 +233,13 @@ args = []
 # [tools.aider]
 # command = "aider"
 # args = ["--no-auto-commits"]
+
+# TUI keys (`?` in the TUI shows them and rebinds them). A key, a list of
+# keys, or "" to unbind (the action's hint disappears too).
+# [keys]
+# restart = "ctrl+r"
+# down = ["j", "down"]
+# ack = ""
 "#;
 
 impl Config {
@@ -399,6 +413,190 @@ impl Config {
             .as_deref()
             .map(|d| util::expand_tilde(d, home))
     }
+}
+
+/// One change to the `[keys]` table: the action's name and its new value
+/// (`None` removes the entry, so the default applies; an empty list writes
+/// `""`, unbound).
+pub type KeyEdit = (String, Option<Vec<String>>);
+
+/// Apply `edits` to the `[keys]` table of the config file and write it back
+/// atomically (temp file + rename) with the file's mode kept. Everything
+/// else in the file stays exactly as it was, comments and order included
+/// (only the edited entries change). A missing file or table is created; a
+/// symlinked config file is written through to its target. A file that no
+/// longer parses is left alone (an error).
+pub fn save_keys(path: &Path, edits: &[KeyEdit]) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let err = |message: String| Error::Config {
+        path: path.to_path_buf(),
+        message,
+    };
+    // Write through a symlink (dotfile managers link config.toml).
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let (text, mode) = match std::fs::read_to_string(&target) {
+        Ok(t) => {
+            let mode = std::fs::metadata(&target)
+                .map(|m| m.permissions().mode() & 0o7777)
+                .unwrap_or(0o600);
+            (t, mode)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), 0o600),
+        Err(e) => return Err(err(e.to_string())),
+    };
+    let new = edit_keys(&text, edits).map_err(err)?;
+    if new == text {
+        return Ok(());
+    }
+    util::write_atomic_mode(&target, new.as_bytes(), mode)
+        .map_err(|e| Error::io(format!("writing {}", target.display()), e))
+}
+
+/// [`save_keys`] on text: the file with the edits applied.
+pub fn edit_keys(text: &str, edits: &[KeyEdit]) -> std::result::Result<String, String> {
+    use toml_edit::{DocumentMut, Item, Table, Value};
+    let mut doc: DocumentMut = text
+        .parse()
+        .map_err(|e: toml_edit::TomlError| e.to_string().trim_end().to_string())?;
+    if !doc.contains_key("keys") {
+        if edits.iter().all(|(_, v)| v.is_none()) {
+            return Ok(text.to_string()); // nothing to remove
+        }
+        // Appended at the very end: after the last table and after the
+        // comments that follow it (they stay where they were).
+        let mut t = Table::new();
+        t.set_position(Some(max_table_position(doc.as_table()) + 1));
+        let trailing = doc.trailing().as_str().unwrap_or("").to_string();
+        let mut prefix = trailing;
+        if doc.as_table().is_empty() && prefix.trim().is_empty() {
+            prefix.clear();
+        } else if !prefix.ends_with("\n\n") {
+            prefix.push('\n');
+        }
+        t.decor_mut().set_prefix(prefix);
+        doc.set_trailing("");
+        doc.insert("keys", Item::Table(t));
+    }
+    // Where an entry that goes takes its comments (see below).
+    let keys_pos = doc
+        .get("keys")
+        .and_then(Item::as_table)
+        .and_then(Table::position);
+    let mut orphans = String::new();
+    {
+        let keys = doc
+            .get_mut("keys")
+            .and_then(Item::as_table_like_mut)
+            .ok_or_else(|| "[keys] is not a table".to_string())?;
+        for (name, value) in edits {
+            match value {
+                None => {
+                    let names: Vec<String> = keys.iter().map(|(k, _)| k.to_string()).collect();
+                    let Some(i) = names.iter().position(|n| n == name) else {
+                        continue;
+                    };
+                    // Comment lines above a removed entry are kept: they go
+                    // to the next entry, or after the table.
+                    let comment = keys
+                        .key(name)
+                        .and_then(|k| k.leaf_decor().prefix())
+                        .and_then(|p| p.as_str())
+                        .filter(|p| p.contains('#'))
+                        .map(str::to_string);
+                    keys.remove(name);
+                    if let Some(c) = comment {
+                        match names.get(i + 1).and_then(|n| keys.key_mut(n)) {
+                            Some(mut next) => {
+                                let old = next
+                                    .leaf_decor()
+                                    .prefix()
+                                    .and_then(|p| p.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                next.leaf_decor_mut().set_prefix(format!("{c}{old}"));
+                            }
+                            None => orphans.push_str(&c),
+                        }
+                    }
+                }
+                Some(list) => {
+                    let mut new = match list.as_slice() {
+                        [] => Value::from(""),
+                        [one] => Value::from(one.as_str()),
+                        many => Value::Array(many.iter().map(String::as_str).collect()),
+                    };
+                    match keys.get_mut(name) {
+                        Some(item) => {
+                            // Keep the spacing and a trailing comment.
+                            if let Some(old) = item.as_value() {
+                                *new.decor_mut() = old.decor().clone();
+                            }
+                            *item = Item::Value(new);
+                        }
+                        None => {
+                            keys.insert(name, Item::Value(new));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !orphans.is_empty() {
+        // Comments of a last entry: before whatever follows the table.
+        match keys_pos.and_then(|p| next_table_mut(doc.as_table_mut(), p)) {
+            Some(t) => {
+                let old = t.decor().prefix().and_then(|p| p.as_str()).unwrap_or("");
+                let p = format!("{orphans}{old}");
+                t.decor_mut().set_prefix(p);
+            }
+            None => {
+                let old = doc.trailing().as_str().unwrap_or("").to_string();
+                doc.set_trailing(format!("{orphans}{old}"));
+            }
+        }
+    }
+    Ok(doc.to_string())
+}
+
+/// The largest position of any table in `t` (0 without tables).
+fn max_table_position(t: &toml_edit::Table) -> isize {
+    t.iter()
+        .filter_map(|(_, item)| item.as_table())
+        .map(|sub| sub.position().unwrap_or(0).max(max_table_position(sub)))
+        .max()
+        .unwrap_or(0)
+}
+
+/// The table (at any depth) that comes first after position `pos`.
+fn next_table_mut(t: &mut toml_edit::Table, pos: isize) -> Option<&mut toml_edit::Table> {
+    fn best(
+        t: &toml_edit::Table,
+        pos: isize,
+        path: &mut Vec<String>,
+        out: &mut Option<(isize, Vec<String>)>,
+    ) {
+        for (k, item) in t.iter() {
+            let Some(sub) = item.as_table() else {
+                continue;
+            };
+            path.push(k.to_string());
+            if let Some(p) = sub.position().filter(|p| *p > pos) {
+                if out.as_ref().is_none_or(|(b, _)| p < *b) {
+                    *out = Some((p, path.clone()));
+                }
+            }
+            best(sub, pos, path, out);
+            path.pop();
+        }
+    }
+    let mut found = None;
+    best(t, pos, &mut Vec::new(), &mut found);
+    let (_, path) = found?;
+    let mut cur = t;
+    for k in &path {
+        cur = cur.get_mut(k)?.as_table_mut()?;
+    }
+    Some(cur)
 }
 
 /// Socket names become file names under the tmux socket dir; keep them
@@ -579,6 +777,197 @@ args = ["--x"]
         c.save(&p).unwrap();
         let back = Config::load(&p).unwrap();
         assert_eq!(back, c);
+    }
+
+    fn edit(name: &str, v: Option<&[&str]>) -> KeyEdit {
+        (
+            name.to_string(),
+            v.map(|v| v.iter().map(|s| s.to_string()).collect()),
+        )
+    }
+
+    /// A user's file: comments everywhere, odd spacing, accounts, tools.
+    const USER_FILE: &str = r#"# my agent-swarm config
+default_tool = "shell"   # trailing comment
+default_account = "work"
+
+[tmux]
+socket_name = "mine"
+  history_limit=1234     # odd spacing
+
+# accounts follow
+[accounts.work]
+claude_config_dir = "~/.claude-work"
+env = { A = "1",  B = "two" }
+
+[accounts.personal]
+claude_config_dir = "~/.claude"
+
+[keys]
+# vim-ish
+down = ["j", "down"]   # keep the arrow
+restart = 'ctrl+r'
+# no ack hint
+ack = ""
+
+[tools.aider]
+command = "aider"
+args = ["--no-auto-commits"]
+# a closing comment
+"#;
+
+    #[test]
+    fn keys_keeps_raw_values_and_shows_only_when_set() {
+        let c = Config::parse(USER_FILE).unwrap();
+        assert_eq!(c.keys.len(), 3);
+        assert_eq!(c.keys["restart"].as_str(), Some("ctrl+r"));
+        // lenient: values of any type parse (the TUI reports them)
+        let c = Config::parse("[keys]\nnope = 5\nquit = true\n").unwrap();
+        assert_eq!(c.keys.len(), 2);
+        let shown = toml::to_string(&Config::default()).unwrap();
+        assert!(!shown.contains("keys"), "{shown}");
+    }
+
+    #[test]
+    fn editing_keys_touches_nothing_outside_the_edited_entries() {
+        let out = edit_keys(
+            USER_FILE,
+            &[
+                edit("restart", Some(&["ctrl+t"])),
+                edit("down", Some(&["j", "ctrl+n", "down"])),
+                edit("quit", Some(&["Q"])),
+                edit("stop", Some(&[])),
+            ],
+        )
+        .unwrap();
+        let want = USER_FILE
+            .replace("restart = 'ctrl+r'", "restart = \"ctrl+t\"")
+            .replace(
+                "down = [\"j\", \"down\"]   # keep the arrow",
+                "down = [\"j\", \"ctrl+n\", \"down\"]   # keep the arrow",
+            )
+            .replace("ack = \"\"\n", "ack = \"\"\nquit = \"Q\"\nstop = \"\"\n");
+        assert_eq!(out, want);
+        let c = Config::parse(&out).unwrap();
+        assert_eq!(c.keys["quit"].as_str(), Some("Q"));
+        assert_eq!(c.keys["stop"].as_str(), Some(""));
+        // the same edit again changes nothing
+        let again = edit_keys(&out, &[edit("restart", Some(&["ctrl+t"]))]).unwrap();
+        assert_eq!(again, out);
+    }
+
+    #[test]
+    fn resetting_keys_removes_entries_and_keeps_their_comments() {
+        let out = edit_keys(USER_FILE, &[edit("down", None), edit("ack", None)]).unwrap();
+        // as if the entry lines were deleted: the comments above them stay
+        let want = USER_FILE
+            .replace("down = [\"j\", \"down\"]   # keep the arrow\n", "")
+            .replace("ack = \"\"\n", "");
+        assert_eq!(out, want);
+        // removing what is not there is a no-op
+        assert_eq!(
+            edit_keys(USER_FILE, &[edit("quit", None)]).unwrap(),
+            USER_FILE
+        );
+        assert_eq!(
+            edit_keys("a = 1\n", &[edit("quit", None)]).unwrap(),
+            "a = 1\n"
+        );
+        // the last entry of the last table: its comment stays at the end
+        let text = "x = 1\n\n[keys]\nquit = \"Q\"\n# about stop\nstop = \"S\"\n";
+        let out = edit_keys(text, &[edit("stop", None)]).unwrap();
+        assert_eq!(out, "x = 1\n\n[keys]\nquit = \"Q\"\n# about stop\n");
+    }
+
+    #[test]
+    fn a_file_without_keys_gains_the_table_at_its_end() {
+        let base = USER_FILE.replace(
+            "[keys]\n# vim-ish\ndown = [\"j\", \"down\"]   # keep the arrow\nrestart = 'ctrl+r'\n# no ack hint\nack = \"\"\n\n",
+            "",
+        );
+        assert!(!base.contains("[keys]"));
+        let out = edit_keys(&base, &[edit("stop", Some(&["ctrl+x", "X"]))]).unwrap();
+        assert_eq!(
+            out,
+            format!("{base}\n[keys]\nstop = [\"ctrl+x\", \"X\"]\n"),
+            "after everything, the closing comment included"
+        );
+        assert_eq!(
+            Config::parse(&out).unwrap().keys["stop"],
+            toml::Value::Array(vec!["ctrl+x".into(), "X".into()])
+        );
+        // empty and minimal files
+        assert_eq!(
+            edit_keys("", &[edit("quit", Some(&["Q"]))]).unwrap(),
+            "[keys]\nquit = \"Q\"\n"
+        );
+        assert_eq!(
+            edit_keys("a = 1", &[edit("quit", Some(&["Q"]))]).unwrap(),
+            "a = 1\n\n[keys]\nquit = \"Q\"\n"
+        );
+        // the template (commented [keys] example at its end) stays valid
+        let out = edit_keys(TEMPLATE, &[edit("quit", Some(&["Q"]))]).unwrap();
+        assert!(out.starts_with(TEMPLATE), "{out}");
+        assert_eq!(
+            Config::parse(&out).unwrap().keys["quit"].as_str(),
+            Some("Q")
+        );
+        // an inline table is edited in place
+        let out = edit_keys("keys = { quit = \"Q\" }\n", &[edit("stop", Some(&["S"]))]).unwrap();
+        let c = Config::parse(&out).unwrap();
+        assert_eq!(c.keys["quit"].as_str(), Some("Q"));
+        assert_eq!(c.keys["stop"].as_str(), Some("S"));
+        // unparsable text is refused
+        assert!(edit_keys("[keys\n", &[edit("quit", Some(&["Q"]))]).is_err());
+    }
+
+    #[test]
+    fn save_keys_round_trips_keeps_the_mode_and_writes_through_symlinks() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        // a missing file is created (private)
+        let p = dir.path().join("new/config.toml");
+        save_keys(&p, &[edit("quit", Some(&["Q"]))]).unwrap();
+        assert_eq!(Config::load(&p).unwrap().keys["quit"].as_str(), Some("Q"));
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        // an existing file keeps its mode
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, USER_FILE).unwrap();
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o644)).unwrap();
+        save_keys(&p, &[edit("restart", Some(&["ctrl+t"]))]).unwrap();
+        let mode = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644);
+        let back = Config::load(&p).unwrap();
+        assert_eq!(back.keys["restart"].as_str(), Some("ctrl+t"));
+        assert_eq!(back.accounts.len(), 2);
+        // no temp files left behind
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(names.iter().all(|n| !n.contains(".tmp")), "{names:?}");
+        // a symlinked config stays a symlink; its target is updated
+        let target = dir.path().join("dotfiles-config.toml");
+        std::fs::write(&target, "default_tool = \"shell\"\n").unwrap();
+        let link = dir.path().join("link.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        save_keys(&link, &[edit("quit", Some(&["Q"]))]).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            std::fs::read_to_string(&target)
+                .unwrap()
+                .contains("quit = \"Q\"")
+        );
+        // a file that does not parse is left alone
+        std::fs::write(&p, "[keys\n").unwrap();
+        assert!(save_keys(&p, &[edit("quit", Some(&["Q"]))]).is_err());
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "[keys\n");
     }
 
     #[test]

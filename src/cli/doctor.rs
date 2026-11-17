@@ -73,6 +73,22 @@ pub fn run(json: bool, reset_perf: bool) -> Result<ExitCode> {
             Config::default()
         }
     };
+    // [keys] problems never stop the TUI (it reports them too): warnings.
+    let keymap = crate::tui::keys::Keymap::from_config(&config.keys);
+    if keymap.problems().is_empty() {
+        let custom = crate::tui::keys::Cmd::all()
+            .filter(|c| keymap.is_custom(*c))
+            .count();
+        let what = match custom {
+            0 => "TUI keys: the defaults".to_string(),
+            n => format!("TUI keys: {n} changed from the defaults"),
+        };
+        add("keys", Level::Ok, what);
+    } else {
+        for p in keymap.problems() {
+            add("keys", Level::Warn, format!("[keys] {p}"));
+        }
+    }
     crate::core::log::init(
         paths.log_file(),
         config.effective_log_level(),

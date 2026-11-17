@@ -14,12 +14,13 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 
-use crate::core::config::Config;
+use crate::core::config::{Config, KeyEdit};
 use crate::core::death::DeathRecord;
 use crate::core::model::{Group, Session, Status};
 use crate::core::recover::RecoverSummary;
 use crate::core::tmux::{PaneInfo, TmuxSnapshot};
 use crate::tui::input::TextInput;
+use crate::tui::keys::{self, Cmd, Key, Keymap, Scope, ScreenCmd};
 use crate::tui::layout;
 use crate::tui::rows::{self, Row, RowKey};
 
@@ -35,6 +36,8 @@ const PREVIEW_IN_FLIGHT_TIMEOUT: Duration = Duration::from_secs(20);
 const PREVIEW_CACHE_MAX: usize = 64;
 const FLASH_INFO: Duration = Duration::from_secs(4);
 const FLASH_ERROR: Duration = Duration::from_secs(10);
+/// Rows PgUp/PgDn move on the keybinding screen.
+const KEYS_PAGE: usize = 10;
 
 /// Status filter cycle (Tab / Shift-Tab).
 pub const STATUS_CYCLE: [Option<Status>; 7] = [
@@ -251,6 +254,12 @@ pub enum Msg {
     Signal(i32),
     /// Progress of a long action (recover), shown in the status line.
     Progress(String),
+    /// The result of an [`Effect::SaveKeys`]: where it was saved, or why
+    /// not.
+    KeysSaved {
+        edits: Vec<KeyEdit>,
+        result: Result<String, String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -262,6 +271,9 @@ pub enum Effect {
     Capture(CaptureRequest),
     /// Run a status pass now.
     RefreshStatus,
+    /// Write these entries of the `[keys]` table to the config file (the
+    /// runtime answers with [`Msg::KeysSaved`]).
+    SaveKeys(Vec<KeyEdit>),
 }
 
 // ----- modes and dialogs ---------------------------------------------------
@@ -380,12 +392,46 @@ impl Dialog {
     }
 }
 
+/// The keybinding screen (the `keys` action, `?`): every action with its
+/// keys, rebinding, unbinding, resetting.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct KeysView {
+    /// Index into [`keys::ACTIONS`].
+    pub selected: usize,
+    pub state: KeysState,
+    /// What the last key did (bound, refused, saved, ...).
+    pub notice: Option<(String, Level)>,
+}
+
+impl KeysView {
+    /// The selected action.
+    pub fn cmd(&self) -> Cmd {
+        keys::ACTIONS
+            .get(self.selected)
+            .map_or(Cmd::Down, |d| d.cmd)
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum KeysState {
+    #[default]
+    Browse,
+    /// The next key is bound to the selected action: instead of its keys,
+    /// or (`add`) in addition to them. Esc cancels.
+    Capture { add: bool },
+    /// The captured `key` is `owner`'s: take it from there?
+    Conflict { key: Key, add: bool, owner: Cmd },
+    /// Reset every action to its default keys?
+    ResetAll,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
     Normal,
     /// Editing the incremental filter.
     Filter(TextInput),
-    Help,
+    /// The keybinding screen.
+    Keys(KeysView),
     Dialog(Dialog),
 }
 
@@ -496,6 +542,10 @@ pub struct App {
     pub fatal: Option<String>,
     /// Wall-clock ms when the next relative-age label changes.
     age_due: Option<i64>,
+    /// What every key does (defaults, `[keys]`, the keybinding screen).
+    pub keymap: Keymap,
+    /// Actions changed on the keybinding screen and not saved yet.
+    keys_dirty: Vec<Cmd>,
 }
 
 impl App {
@@ -533,7 +583,30 @@ impl App {
             now,
             fatal: None,
             age_due: None,
+            keymap: Keymap::default(),
+            keys_dirty: Vec::new(),
         }
+    }
+
+    /// Use these key bindings (from `[keys]`); problems with them are
+    /// announced in the status line, marked in the header while they last
+    /// and listed on the keybinding screen.
+    pub fn set_keymap(&mut self, keymap: Keymap) {
+        self.keymap = keymap;
+        let problems = self.keymap.problems();
+        if let Some(first) = problems.first() {
+            let mut text = format!("config [keys]: {first}");
+            let more = problems.len() - 1;
+            if more > 0 {
+                text.push_str(&format!(" (+{more} more"));
+                if let Some(k) = self.keymap.label(Cmd::Keys) {
+                    text.push_str(&format!("; {k} lists them"));
+                }
+                text.push(')');
+            }
+            self.flash(text, Level::Error);
+        }
+        self.dirty = true;
     }
 
     // ----- queries ---------------------------------------------------------
@@ -720,6 +793,7 @@ impl App {
                 fx.push(Effect::Quit);
             }
             Msg::Progress(text) => self.flash(text, Level::Info),
+            Msg::KeysSaved { edits, result } => self.on_keys_saved(&edits, result),
         }
         if self.flash.as_ref().is_some_and(|f| f.until <= now.mono) {
             self.flash = None;
@@ -1184,7 +1258,7 @@ impl App {
         self.dirty = true;
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => self.key_normal(k, fx),
-            Mode::Help => {}
+            Mode::Keys(v) => self.key_keys(k, v, fx),
             Mode::Filter(input) => self.key_filter(k, input),
             Mode::Dialog(d) => self.key_dialog(k, d, fx),
         }
@@ -1216,27 +1290,29 @@ impl App {
     }
 
     fn key_normal(&mut self, k: KeyEvent, fx: &mut Vec<Effect>) {
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+        if let Some(cmd) = self.keymap.lookup(Scope::List, Key::from_event(&k)) {
+            self.run_cmd(cmd, fx);
+        }
+    }
+
+    /// What a main-screen action does.
+    fn run_cmd(&mut self, cmd: Cmd, fx: &mut Vec<Effect>) {
         let page = isize::try_from(self.list_height().max(1)).unwrap_or(1);
-        match k.code {
-            KeyCode::Char('d') if ctrl => self.move_by((page / 2).max(1)),
-            KeyCode::Char('u') if ctrl => self.move_by(-(page / 2).max(1)),
-            KeyCode::Char('n') if ctrl => self.move_by(1),
-            KeyCode::Char('p') if ctrl => self.move_by(-1),
-            _ if ctrl => {}
-            KeyCode::Char('q') => fx.push(Effect::Quit),
-            KeyCode::Char('j') | KeyCode::Down => self.move_by(1),
-            KeyCode::Char('k') | KeyCode::Up => self.move_by(-1),
-            KeyCode::Char('g') | KeyCode::Home => self.move_to(0),
-            KeyCode::Char('G') | KeyCode::End => self.move_to(usize::MAX),
-            KeyCode::PageDown => self.move_by(page),
-            KeyCode::PageUp => self.move_by(-page),
-            KeyCode::Char('h') | KeyCode::Left => self.collapse_selected(fx),
-            KeyCode::Char('l') | KeyCode::Right => self.expand_selected(fx),
-            KeyCode::Char(' ') => self.toggle_selected_group(fx),
-            KeyCode::Enter => self.enter(fx),
-            KeyCode::Char('n') => self.open_new(None),
-            KeyCode::Char('c') => match self.selected_session() {
+        match cmd {
+            Cmd::Down => self.move_by(1),
+            Cmd::Up => self.move_by(-1),
+            Cmd::Top => self.move_to(0),
+            Cmd::Bottom => self.move_to(usize::MAX),
+            Cmd::PageDown => self.move_by(page),
+            Cmd::PageUp => self.move_by(-page),
+            Cmd::HalfPageDown => self.move_by((page / 2).max(1)),
+            Cmd::HalfPageUp => self.move_by(-(page / 2).max(1)),
+            Cmd::Collapse => self.collapse_selected(fx),
+            Cmd::Expand => self.expand_selected(fx),
+            Cmd::ToggleGroup => self.toggle_selected_group(fx),
+            Cmd::Attach => self.enter(fx),
+            Cmd::New => self.open_new(None),
+            Cmd::NewChild => match self.selected_session() {
                 Some(s) => {
                     let parent = (s.id.clone(), s.title.clone());
                     self.open_new(Some(parent));
@@ -1246,28 +1322,32 @@ impl App {
                     Level::Info,
                 ),
             },
-            KeyCode::Char('A') => self.toggle_archived(),
-            KeyCode::Char('v') => self.open_recover(),
-            KeyCode::Char('s') => self.session_action(Action::Start, "start", "starting", fx),
-            KeyCode::Char('x') => self.session_action(Action::Stop, "stop", "stopping", fx),
-            KeyCode::Char('r') => {
+            Cmd::ToggleArchived => self.toggle_archived(),
+            Cmd::Recover => self.open_recover(),
+            Cmd::Start => self.session_action(Action::Start, "start", "starting", fx),
+            Cmd::Stop => self.session_action(Action::Stop, "stop", "stopping", fx),
+            Cmd::Restart => {
                 self.session_action(Action::Restart, "restart", "restarting", fx);
             }
-            KeyCode::Char('a') => self.session_action(Action::Ack, "acknowledge", "ack", fx),
-            KeyCode::Char('d') | KeyCode::Delete => self.open_delete(),
-            KeyCode::Char('R') => self.open_rename(),
-            KeyCode::Char('m') => self.open_move(),
-            KeyCode::Char('/') => self.mode = Mode::Filter(TextInput::new(&self.filter)),
-            KeyCode::Tab => self.cycle_status(1),
-            KeyCode::BackTab => self.cycle_status(STATUS_CYCLE.len() - 1),
-            KeyCode::Char('?') => self.mode = Mode::Help,
-            KeyCode::Char('w') => self.jump_waiting(fx),
-            KeyCode::Esc if self.filtering() => {
-                self.filter.clear();
-                self.status_filter = None;
-                self.rebuild(self.selected_key(), Fallback::FirstSession);
+            Cmd::Ack => self.session_action(Action::Ack, "acknowledge", "ack", fx),
+            Cmd::Delete => self.open_delete(),
+            Cmd::Rename => self.open_rename(),
+            Cmd::Move => self.open_move(),
+            Cmd::Filter => self.mode = Mode::Filter(TextInput::new(&self.filter)),
+            Cmd::NextStatus => self.cycle_status(1),
+            Cmd::PrevStatus => self.cycle_status(STATUS_CYCLE.len() - 1),
+            Cmd::Keys => self.mode = Mode::Keys(KeysView::default()),
+            Cmd::NextWaiting => self.jump_waiting(fx),
+            Cmd::ClearFilters => {
+                if self.filtering() {
+                    self.filter.clear();
+                    self.status_filter = None;
+                    self.rebuild(self.selected_key(), Fallback::FirstSession);
+                }
             }
-            _ => {}
+            Cmd::Quit => fx.push(Effect::Quit),
+            // the filter input's actions (see key_filter)
+            Cmd::FilterDown | Cmd::FilterUp | Cmd::FilterKeep | Cmd::FilterClear => {}
         }
     }
 
@@ -1321,18 +1401,15 @@ impl App {
     }
 
     fn key_filter(&mut self, k: KeyEvent, mut input: TextInput) {
-        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
-        match k.code {
-            KeyCode::Esc => {
+        match self.keymap.lookup(Scope::Filter, Key::from_event(&k)) {
+            Some(Cmd::FilterClear) => {
                 self.filter.clear();
                 self.rebuild(self.selected_key(), Fallback::FirstSession);
                 return;
             }
-            KeyCode::Enter => return, // keep the filter, back to normal mode
-            KeyCode::Down | KeyCode::Tab => self.move_by(1),
-            KeyCode::Up | KeyCode::BackTab => self.move_by(-1),
-            KeyCode::Char('n') if ctrl => self.move_by(1),
-            KeyCode::Char('p') if ctrl => self.move_by(-1),
+            Some(Cmd::FilterKeep) => return, // keep the filter, back to normal mode
+            Some(Cmd::FilterDown) => self.move_by(1),
+            Some(Cmd::FilterUp) => self.move_by(-1),
             _ => {
                 input.handle(k);
                 if input.value() != self.filter {
@@ -1342,6 +1419,282 @@ impl App {
             }
         }
         self.mode = Mode::Filter(input);
+    }
+
+    // ----- the keybinding screen ------------------------------------------------
+
+    fn key_keys(&mut self, k: KeyEvent, mut v: KeysView, fx: &mut Vec<Effect>) {
+        let key = Key::from_event(&k);
+        let cmd = v.cmd();
+        match v.state {
+            KeysState::Browse => {
+                v.notice = None;
+                let last = keys::ACTIONS.len() - 1;
+                match keys::screen_cmd(key) {
+                    Some(ScreenCmd::Close) => return,
+                    Some(ScreenCmd::Up) => v.selected = v.selected.saturating_sub(1),
+                    Some(ScreenCmd::Down) => v.selected = (v.selected + 1).min(last),
+                    Some(ScreenCmd::PageUp) => v.selected = v.selected.saturating_sub(KEYS_PAGE),
+                    Some(ScreenCmd::PageDown) => v.selected = (v.selected + KEYS_PAGE).min(last),
+                    Some(ScreenCmd::Top) => v.selected = 0,
+                    Some(ScreenCmd::Bottom) => v.selected = last,
+                    Some(ScreenCmd::Set) => v.state = KeysState::Capture { add: false },
+                    Some(ScreenCmd::Add) => v.state = KeysState::Capture { add: true },
+                    Some(ScreenCmd::Unbind) => self.keys_unbind(&mut v, cmd, fx),
+                    Some(ScreenCmd::Reset) => self.keys_reset(&mut v, cmd, fx),
+                    Some(ScreenCmd::ResetAll) => v.state = KeysState::ResetAll,
+                    // the key that opened the screen closes it too
+                    None if self.keymap.lookup(Scope::List, key) == Some(Cmd::Keys) => return,
+                    None => {}
+                }
+            }
+            KeysState::Capture { add } => {
+                v.state = KeysState::Browse;
+                if keys::is_capture_cancel(key) {
+                    v.notice = Some(("cancelled: nothing changed".into(), Level::Info));
+                } else {
+                    self.keys_capture(&mut v, cmd, key, add, fx);
+                }
+            }
+            KeysState::Conflict {
+                key: taken,
+                add,
+                owner,
+            } => {
+                if keys::is_yes(key) {
+                    v.state = KeysState::Browse;
+                    self.keys_take(&mut v, (cmd, add), taken, owner, fx);
+                } else if keys::is_no(key) {
+                    v.state = KeysState::Browse;
+                    v.notice = Some((
+                        format!(
+                            "{} stays with {}: nothing changed",
+                            taken.label(),
+                            owner.label()
+                        ),
+                        Level::Info,
+                    ));
+                }
+            }
+            KeysState::ResetAll => {
+                if keys::is_yes(key) {
+                    v.state = KeysState::Browse;
+                    let all: Vec<(Cmd, Option<Vec<Key>>)> = Cmd::all()
+                        .filter(|c| self.keymap.config_value(*c).is_some())
+                        .map(|c| (c, None))
+                        .collect();
+                    if all.is_empty() {
+                        v.notice = Some(("every key already has its default".into(), Level::Info));
+                    } else {
+                        self.apply_keys(&all, fx);
+                        v.notice = Some(("every key is back to its default".into(), Level::Ok));
+                    }
+                } else if keys::is_no(key) {
+                    v.state = KeysState::Browse;
+                    v.notice = Some(("nothing changed".into(), Level::Info));
+                }
+            }
+        }
+        self.mode = Mode::Keys(v);
+    }
+
+    /// The keys of an action as the screen lists them ("j ↓ ^n", "unbound").
+    fn keys_text(&self, cmd: Cmd) -> String {
+        let ks = self.keymap.keys(cmd);
+        if ks.is_empty() {
+            "unbound".into()
+        } else {
+            ks.iter().map(|k| k.label()).collect::<Vec<_>>().join(" ")
+        }
+    }
+
+    /// A captured key for `cmd`: bind it, refuse it, or ask about the
+    /// action that has it.
+    fn keys_capture(
+        &mut self,
+        v: &mut KeysView,
+        cmd: Cmd,
+        key: Key,
+        add: bool,
+        fx: &mut Vec<Effect>,
+    ) {
+        let name = key.label();
+        if !key.supported() || key.is_reserved() {
+            v.notice = Some((format!("{name} cannot be bound"), Level::Error));
+            return;
+        }
+        if cmd.scope() == Scope::Filter && key.is_printable() {
+            v.notice = Some((
+                format!(
+                    "{name} would be typed into the filter: pick a named key or one with ctrl/alt"
+                ),
+                Level::Error,
+            ));
+            return;
+        }
+        let current = self.keymap.keys(cmd).to_vec();
+        match self.keymap.lookup(cmd.scope(), key) {
+            Some(owner) if owner != cmd => {
+                if owner.required() && self.keymap.keys(owner) == [key] {
+                    v.notice = Some((
+                        format!(
+                            "{name} is the only key of '{}', which cannot be unbound",
+                            owner.label()
+                        ),
+                        Level::Error,
+                    ));
+                } else {
+                    v.state = KeysState::Conflict { key, add, owner };
+                }
+            }
+            Some(_) if add || current.len() == 1 => {
+                v.notice = Some((format!("{name} already does this"), Level::Info));
+            }
+            _ => {
+                let mut new = if add { current } else { Vec::new() };
+                new.push(key);
+                self.apply_keys(&[(cmd, Some(new))], fx);
+                v.notice = Some((
+                    format!("{}: {}", cmd.label(), self.keys_text(cmd)),
+                    Level::Ok,
+                ));
+            }
+        }
+    }
+
+    /// Conflict answered yes: `key` moves from `owner` to `cmd`.
+    fn keys_take(
+        &mut self,
+        v: &mut KeysView,
+        (cmd, add): (Cmd, bool),
+        key: Key,
+        owner: Cmd,
+        fx: &mut Vec<Effect>,
+    ) {
+        let rest: Vec<Key> = self
+            .keymap
+            .keys(owner)
+            .iter()
+            .copied()
+            .filter(|k| *k != key)
+            .collect();
+        let unbound = rest.is_empty();
+        let mut new = if add {
+            self.keymap.keys(cmd).to_vec()
+        } else {
+            Vec::new()
+        };
+        new.push(key);
+        self.apply_keys(&[(owner, Some(rest)), (cmd, Some(new))], fx);
+        let mut text = format!(
+            "{} moved from {} to {}",
+            key.label(),
+            owner.label(),
+            cmd.label()
+        );
+        if unbound {
+            text.push_str(&format!(" ({} is unbound now)", owner.label()));
+        }
+        v.notice = Some((text, Level::Ok));
+    }
+
+    fn keys_unbind(&mut self, v: &mut KeysView, cmd: Cmd, fx: &mut Vec<Effect>) {
+        if cmd.required() {
+            v.notice = Some((
+                format!("'{}' cannot be unbound (rebind it instead)", cmd.label()),
+                Level::Error,
+            ));
+        } else if self.keymap.keys(cmd).is_empty() && self.keymap.config_value(cmd) == Some(vec![])
+        {
+            v.notice = Some((format!("'{}' is unbound already", cmd.label()), Level::Info));
+        } else {
+            self.apply_keys(&[(cmd, Some(Vec::new()))], fx);
+            v.notice = Some((
+                format!("'{}' is unbound: no key, no hint", cmd.label()),
+                Level::Ok,
+            ));
+        }
+    }
+
+    fn keys_reset(&mut self, v: &mut KeysView, cmd: Cmd, fx: &mut Vec<Effect>) {
+        // A default key another action uses now: resetting would make a
+        // conflict, so that action has to give it up first.
+        let taken = cmd.defaults().into_iter().find_map(|k| {
+            self.keymap
+                .lookup(cmd.scope(), k)
+                .filter(|o| *o != cmd)
+                .map(|o| (k, o))
+        });
+        if let Some((k, owner)) = taken {
+            v.notice = Some((
+                format!(
+                    "cannot reset '{}': {} is bound to '{}' (rebind that first)",
+                    cmd.label(),
+                    k.label(),
+                    owner.label()
+                ),
+                Level::Error,
+            ));
+        } else if self.keymap.config_value(cmd).is_none() {
+            v.notice = Some((
+                format!("'{}' has its default keys", cmd.label()),
+                Level::Info,
+            ));
+        } else {
+            self.apply_keys(&[(cmd, None)], fx);
+            v.notice = Some((
+                format!("{}: back to {}", cmd.label(), self.keys_text(cmd)),
+                Level::Ok,
+            ));
+        }
+    }
+
+    /// Change bindings (`None`: back to the default) and save every change
+    /// not saved yet.
+    fn apply_keys(&mut self, changes: &[(Cmd, Option<Vec<Key>>)], fx: &mut Vec<Effect>) {
+        for (cmd, keys) in changes {
+            match keys {
+                Some(k) => self.keymap.set(*cmd, k.clone()),
+                None => self.keymap.reset(*cmd),
+            }
+            if !self.keys_dirty.contains(cmd) {
+                self.keys_dirty.push(*cmd);
+            }
+        }
+        let edits = self
+            .keys_dirty
+            .iter()
+            .map(|c| (c.id().to_string(), self.keymap.config_value(*c)))
+            .collect();
+        fx.push(Effect::SaveKeys(edits));
+        self.dirty = true;
+    }
+
+    fn on_keys_saved(&mut self, edits: &[KeyEdit], result: Result<String, String>) {
+        let (text, level) = match result {
+            Ok(path) => {
+                let keymap = &self.keymap;
+                self.keys_dirty.retain(|c| {
+                    !edits
+                        .iter()
+                        .any(|(id, v)| id == c.id() && *v == keymap.config_value(*c))
+                });
+                (format!("saved to {path}"), Level::Ok)
+            }
+            Err(e) => (format!("keys not saved: {e}"), Level::Error),
+        };
+        match &mut self.mode {
+            Mode::Keys(v) => {
+                v.notice = Some(match v.notice.take() {
+                    Some((old, Level::Ok)) if level == Level::Ok => {
+                        (format!("{old} · {text}"), level)
+                    }
+                    _ => (text, level),
+                });
+            }
+            _ => self.flash(text, level),
+        }
+        self.dirty = true;
     }
 
     // ----- groups -------------------------------------------------------------

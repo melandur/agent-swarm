@@ -4,6 +4,8 @@
 //!
 //! * [`app`] — the [`app::App`] state and its reducer
 //!   `update(msg, now) -> Vec<Effect>`. No IO; time is injected.
+//! * [`keys`] — the action table (every key and every key hint comes from
+//!   it), the key syntax and the effective keymap from `[keys]`.
 //! * [`view`] — `render(&App, &mut Frame)`, a pure function of the state,
 //!   drawn with the [`theme`] styles only (ANSI palette and modifiers, so
 //!   the UI follows the terminal theme).
@@ -19,6 +21,7 @@
 pub mod ansi;
 pub mod app;
 pub mod input;
+pub mod keys;
 pub mod layout;
 pub mod rows;
 pub mod runtime;

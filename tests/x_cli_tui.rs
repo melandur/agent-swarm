@@ -2945,6 +2945,7 @@ mod tui_model {
         Action, ActionOk, ActionOutcome, App, Dialog, Effect, Mode, Msg, Now, PreviewUpdate,
         Settings, StatusUpdate,
     };
+    pub use agent_swarm::tui::keys::Cmd;
     pub use agent_swarm::tui::rows::{self, Row};
     pub use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     pub use ratatui::Terminal;
@@ -3177,7 +3178,7 @@ mod tui_model {
                 return Err(format!("control character in cell {i}: {:?}", c.symbol()));
             }
         }
-        let overlay = matches!(app.mode, Mode::Help | Mode::Dialog(_));
+        let overlay = matches!(app.mode, Mode::Keys(_) | Mode::Dialog(_));
         if overlay {
             return check_popup(buf);
         }
@@ -3203,7 +3204,7 @@ mod tui_model {
         Ok(())
     }
 
-    /// An open dialog or the help: its frame (the only rounded corners on
+    /// An open dialog or the keybinding screen: its frame (the only rounded corners on
     /// screen) is intact on its sides and bottom, so nothing drew into its
     /// borders, from inside (text wider than the popup) or outside (a wide
     /// character next to it covering the border). Popups too small for a
@@ -3453,6 +3454,12 @@ mod reducer_props {
                     Effect::Capture(c) => {
                         prop_assert!(self.known.contains(&c.id), "capture of unknown {}", c.id);
                         prop_assert!(c.lines > 0);
+                    }
+                    // (random keys on the keybinding screen rebind keys)
+                    Effect::SaveKeys(edits) => {
+                        for (id, _) in edits {
+                            prop_assert!(Cmd::from_id(id).is_some(), "saving unknown {}", id);
+                        }
                     }
                     Effect::Quit | Effect::RefreshStatus => {}
                 }
@@ -3711,29 +3718,44 @@ mod reducer_props {
         for op in ops {
             h.apply(op, &mut generation)?;
         }
-        // Esc always gets back to normal mode (Help closes on any key)
-        let fx = h.app.update(Msg::Key(key(KeyCode::Esc)), h.now);
+        // Every mode gets back to normal mode: dialogs and the keybinding
+        // screen with Esc (a second Esc when a key capture or a question is
+        // open there), the filter input with its clear key (Esc unless the
+        // random keys rebound it; it can never be unbound)
+        let mut presses = 0;
+        while h.app.mode != Mode::Normal && presses < 2 {
+            let k = match &h.app.mode {
+                Mode::Filter(_) => h.app.keymap.keys(Cmd::FilterClear)[0].event(),
+                _ => key(KeyCode::Esc),
+            };
+            let fx = h.app.update(Msg::Key(k), h.now);
+            prop_assert!(!fx.contains(&Effect::Quit));
+            presses += 1;
+        }
         prop_assert_eq!(
             &h.app.mode,
             &Mode::Normal,
             "Esc did not close {:?}",
             h.app.mode
         );
-        prop_assert!(!fx.contains(&Effect::Quit));
         h.check()?;
-        // in normal mode a second Esc clears every filter
-        h.send(Msg::Key(key(KeyCode::Esc)))?;
-        prop_assert!(
-            !h.app.filtering(),
-            "Esc left a filter: {:?} {:?}",
-            h.app.filter,
-            h.app.status_filter
-        );
-        // ^c always quits, q quits from normal mode
+        // in normal mode the clear key (Esc by default) clears every filter
+        if let Some(k) = h.app.keymap.keys(Cmd::ClearFilters).first() {
+            h.send(Msg::Key(k.event()))?;
+            prop_assert!(
+                !h.app.filtering(),
+                "Esc left a filter: {:?} {:?}",
+                h.app.filter,
+                h.app.status_filter
+            );
+        }
+        // ^c always quits, the quit key (q by default) from normal mode
         let fx = h.app.update(Msg::Key(ctrl('c')), h.now);
         prop_assert!(fx.contains(&Effect::Quit));
-        let fx = h.app.update(Msg::Key(key(KeyCode::Char('q'))), h.now);
-        prop_assert!(fx.contains(&Effect::Quit));
+        if let Some(k) = h.app.keymap.keys(Cmd::Quit).first() {
+            let fx = h.app.update(Msg::Key(k.event()), h.now);
+            prop_assert!(fx.contains(&Effect::Quit));
+        }
         // once every action has completed nothing is left "busy"
         while !h.outstanding.is_empty() {
             h.apply(Op::Done(0, false, None), &mut generation)?;
@@ -4962,7 +4984,7 @@ fn tui_signals_in_dialogs_and_filter_mode_restore_the_terminal() {
     for (keys, open, sig, num) in [
         (vec!["n"], "New session", "TERM", 15),
         (vec!["/"], "⏎ keep · Esc clear", "HUP", 1),
-        (vec!["?"], "Any key closes", "INT", 2),
+        (vec!["?"], "Key bindings", "INT", 2),
     ] {
         let env = Env::new();
         env.run(&["add", &env.work_s(), "-t", "one"]);

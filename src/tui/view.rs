@@ -3,9 +3,12 @@
 //! The chrome is drawn with the styles of [`crate::tui::theme`] only (the
 //! terminal's ANSI palette and modifiers); the pane preview keeps the
 //! colours of the captured pane. Submodules: `bars` (header, filter
-//! chips, section titles, footer) and `preview`.
+//! chips, section titles, footer), `preview` and `keys` (the keybinding
+//! screen). Every key a hint shows comes from the app's keymap: an unbound
+//! action's hint is left out.
 
 mod bars;
+mod keys;
 mod preview;
 
 use std::borrow::Cow;
@@ -20,6 +23,7 @@ use crate::core::model::Status;
 use crate::core::util::format_age;
 use crate::tui::app::{App, Confirm, Dialog, Mode, NewField, NewForm, Prompt};
 use crate::tui::input::TextInput;
+use crate::tui::keys::Cmd;
 use crate::tui::layout::{self, Areas};
 use crate::tui::rows::{Counts, Guides, Row, status_index};
 use crate::tui::text::{cells, fit, truncate, width};
@@ -42,7 +46,7 @@ pub fn render(app: &App, f: &mut Frame<'_>) {
     }
     bars::render_footer(app, f, &a);
     match &app.mode {
-        Mode::Help => render_help(app, f, area),
+        Mode::Keys(v) => keys::render(app, f, area, v),
         Mode::Dialog(d) => render_dialog(app, f, area, d),
         Mode::Normal | Mode::Filter(_) => {}
     }
@@ -113,8 +117,12 @@ impl<'a> Spans<'a> {
     }
 
     fn pad(&mut self, n: usize) {
+        self.pad_styled(n, theme::text());
+    }
+
+    fn pad_styled(&mut self, n: usize, style: Style) {
         if n > 0 {
-            self.push(" ".repeat(n), theme::text());
+            self.push(" ".repeat(n), style);
         }
     }
 
@@ -372,35 +380,41 @@ fn render_list(app: &App, f: &mut Frame<'_>, a: &Areas) {
 }
 
 fn render_list_empty(app: &App, f: &mut Frame<'_>, inner: Rect) {
-    let press_n = || {
-        Line::from(vec![
-            Span::raw("Press "),
-            Span::styled("n", theme::key()),
-            Span::raw(" to create one."),
-        ])
+    // "Press n to create one." (when `new` has a key)
+    let press_new = || {
+        app.keymap.label(Cmd::New).map(|k| {
+            Line::from(vec![
+                Span::raw("Press "),
+                Span::styled(k, theme::key()),
+                Span::raw(" to create one."),
+            ])
+        })
     };
-    let msg = if !app.loaded {
+    let mut msg = if !app.loaded {
         vec![Line::styled("loading…", theme::secondary())]
     } else if app.sessions.is_empty() && app.settings.scope_group.is_some() {
-        vec![
-            Line::from(format!(
-                "No sessions in group '{}'.",
-                app.settings.scope_group.as_deref().unwrap_or("")
-            )),
-            Line::from(""),
-            press_n(),
-        ]
+        vec![Line::from(format!(
+            "No sessions in group '{}'.",
+            app.settings.scope_group.as_deref().unwrap_or("")
+        ))]
     } else if app.sessions.is_empty() {
-        vec![Line::from("No sessions yet."), Line::from(""), press_n()]
+        vec![Line::from("No sessions yet.")]
     } else {
-        vec![
-            Line::from("Nothing matches the filter."),
-            Line::from(vec![
-                Span::styled("Esc", theme::key()),
+        let mut v = vec![Line::from("Nothing matches the filter.")];
+        if let Some(k) = app.keymap.label(Cmd::ClearFilters) {
+            v.push(Line::from(vec![
+                Span::styled(k, theme::key()),
                 Span::raw(" clears it."),
-            ]),
-        ]
+            ]));
+        }
+        v
     };
+    if app.loaded && app.sessions.is_empty() {
+        if let Some(l) = press_new() {
+            msg.push(Line::from(""));
+            msg.push(l);
+        }
+    }
     // One column of padding, like the rows' selection gutter.
     let r = if inner.width > 2 {
         Rect {
@@ -625,53 +639,6 @@ fn popup(f: &mut Frame<'_>, r: Rect, title: &str, accent: Color) -> Rect {
     let inner = block.inner(r);
     f.render_widget(block, r);
     inner
-}
-
-fn render_help(app: &App, f: &mut Frame<'_>, area: Rect) {
-    let rows: &[(&str, &str)] = &[
-        ("j k ↓ ↑ ^n ^p", "move"),
-        ("g G Home End", "top / bottom"),
-        ("PgUp PgDn ^u ^d", "page up / down"),
-        ("h l ← →", "collapse / expand group"),
-        ("Space", "toggle group"),
-        ("Enter", "attach (offers to start a stopped session)"),
-        ("n", "new session"),
-        ("c", "new child of the selected session"),
-        ("s x r", "start / stop / restart"),
-        ("d Del", "delete session or group (asks first)"),
-        ("R", "rename"),
-        ("m", "move to group (Tab completes)"),
-        ("a", "acknowledge a finished turn"),
-        ("w", "jump to the next waiting session"),
-        ("v", "recover sessions that were running (asks first)"),
-        ("A", "show / hide archived sessions"),
-        ("/", "filter (title, group, path; Esc clears)"),
-        ("Tab S-Tab", "cycle the status filter"),
-        ("Esc", "clear filters"),
-        ("?", "this help"),
-        ("q ^c", "quit"),
-    ];
-    let mut lines: Vec<Line<'_>> = rows
-        .iter()
-        .map(|(k, d)| {
-            Line::from(vec![
-                Span::styled(format!("{k:>16}  "), theme::key()),
-                Span::raw(*d),
-            ])
-        })
-        .collect();
-    lines.push(Line::from(""));
-    lines.push(Line::from(format!(
-        "Detach from an attached session with {}. Any key closes this help.",
-        app.settings.detach_key
-    )));
-    // Sized for the lines as wrapped to the popup's inner width.
-    let w = 74u16.min(area.width);
-    let lines = wrap(&lines, usize::from(w.saturating_sub(2)));
-    let h = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
-    let r = centered(area, w, h);
-    let inner = popup(f, r, "keys", theme::ACCENT);
-    f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_dialog(app: &App, f: &mut Frame<'_>, area: Rect, d: &Dialog) {

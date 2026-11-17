@@ -298,11 +298,11 @@ fn tui_lists_previews_filters_navigates_and_quits_cleanly() {
         s.contains("gamma") && s.contains("alpha")
     });
 
-    // help overlay opens and any key closes it
+    // ? opens the keybinding screen, Esc closes it
     host.keys(&["?"]);
-    host.wait_for("Any key closes this help");
+    host.wait_for("Key bindings");
     host.keys(&["Escape"]);
-    host.wait("help closed", |s| !s.contains("Any key closes this help"));
+    host.wait("keys screen closed", |s| !s.contains("Key bindings"));
 
     // live update: a session added from the CLI shows up without a key press
     env.run(&["add", &dir(&env, "d"), "-t", "delta-from-cli"]);
@@ -513,5 +513,88 @@ fn tui_group_scope_and_creating_a_child() {
     let kid = env.show("kid");
     assert_eq!(kid["parent_id"], alpha.as_str());
     assert_eq!(kid["group"], "team");
+    host.quit_and_check_restored();
+}
+
+/// The footer line of a screen (the one with the quit chip).
+fn footer(screen: &str) -> String {
+    screen
+        .lines()
+        .rfind(|l| l.contains("quit"))
+        .unwrap_or("")
+        .to_string()
+}
+
+#[test]
+fn tui_keys_come_from_the_config_and_the_keybinding_screen_saves_them() {
+    let env = Env::with_config("[keys]\nnew = \"N\"\nack = \"\"\nrestart = \"ctrl+r\"\n");
+    env.run(&["add", &dir(&env, "a"), "-t", "alpha"]);
+    let cfg = env.root.path().join("config/config.toml");
+    let before = std::fs::read_to_string(&cfg).unwrap();
+    // wide: every hint of the footer fits
+    let host = Host::start(&env, 220, 30);
+    let s = host.wait("the configured footer", |s| {
+        s.contains("alpha") && footer(s).contains(" N  new")
+    });
+    let f = footer(&s);
+    assert!(f.contains(" ^r  restart"), "{f}");
+    assert!(f.contains(" ?  keys") && f.contains(" q  quit"), "{f}");
+    // the unbound action is hidden, without a hole
+    assert!(!f.split_whitespace().any(|w| w == "ack"), "{f}");
+    assert!(f.contains(" m  move  │   /  filter"), "{f}");
+    assert!(!s.contains("[keys]"), "no problems: {s}");
+    // the old key does nothing, the configured one works
+    host.keys(&["n"]);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(!host.capture().contains("New session"));
+    host.keys(&["N"]);
+    host.wait_for("New session");
+    host.keys(&["Escape"]);
+    host.wait("dialog closed", |s| !s.contains("New session"));
+
+    // rebind stop on the keybinding screen
+    host.keys(&["?"]);
+    host.wait_for("Key bindings");
+    let j = vec!["j"; 15];
+    host.keys(&j);
+    host.wait("Stop selected", |s| s.contains("› Stop"));
+    host.keys(&["Enter"]);
+    host.wait_for("Press the new key for 'Stop'");
+    host.text("X");
+    let s = host.wait_for("saved to");
+    assert!(s.contains("Stop: X"), "{s}");
+    // the footer behind the screen already shows it
+    assert!(footer(&s).contains(" X  stop"), "{s}");
+    host.keys(&["Escape"]);
+    host.wait("keys screen closed", |s| !s.contains("Key bindings"));
+    // saved: only the new entry, the rest of the file as it was
+    let after = std::fs::read_to_string(&cfg).unwrap();
+    assert_eq!(
+        after,
+        before.replace(
+            "restart = \"ctrl+r\"\n",
+            "restart = \"ctrl+r\"\nstop = \"X\"\n"
+        )
+    );
+    host.quit_and_check_restored();
+    // a restarted TUI reads it back
+    let host = Host::start(&env, 220, 30);
+    host.wait("the saved key", |s| footer(s).contains(" X  stop"));
+    host.quit_and_check_restored();
+}
+
+#[test]
+fn tui_reports_bad_keys_and_still_starts() {
+    let env = Env::with_config("[keys]\nqiut = \"Q\"\nstop = \"ctrl+\"\n");
+    env.run(&["add", &dir(&env, "a"), "-t", "alpha"]);
+    let host = Host::start(&env, 160, 30);
+    let s = host.wait_for("config [keys]: 'qiut' is not an action (did you mean 'quit'?)");
+    assert!(s.contains("⚠ [keys]"), "the header marks it: {s}");
+    // the keybinding screen lists every problem; the defaults stand in
+    host.keys(&["?"]);
+    let s = host.wait_for("3 problems in [keys]");
+    assert!(s.contains("stop: 'ctrl+' is not a key"), "{s}");
+    host.keys(&["Escape"]);
+    host.wait("keys screen closed", |s| !s.contains("Key bindings"));
     host.quit_and_check_restored();
 }

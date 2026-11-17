@@ -12,6 +12,7 @@ use super::{BADGES, Spans, ago, badges, pretty_detail, push_status, push_warning
 use crate::core::model::{Session, Status};
 use crate::core::util::{format_age, short_id};
 use crate::tui::app::{App, PreviewError};
+use crate::tui::keys::Cmd;
 use crate::tui::layout::PreviewAreas;
 use crate::tui::rows::{Counts, Row, status_index};
 use crate::tui::text::{fit, tilde, truncate, truncate_start, width};
@@ -155,12 +156,14 @@ fn rule(f: &mut Frame<'_>, area: Rect, name: &str, note: &str) {
     f.render_widget(Paragraph::new(s.clip(w).line()), area);
 }
 
-/// A key cap and what it does, for action lists in the body.
-fn action(key: &str, what: &str) -> Line<'static> {
+/// A key cap and what it does, for action lists in the body; nothing for
+/// an unbound action.
+fn action(app: &App, cmd: Cmd, what: &str) -> Option<Line<'static>> {
+    let key = app.keymap.label(cmd)?;
     let mut s = Spans::default();
     s.push(format!(" {key:^5} "), theme::key_chip());
     s.push(format!("  {what}"), theme::text());
-    s.line()
+    Some(s.line())
 }
 
 // ----- session -----------------------------------------------------------------
@@ -200,7 +203,11 @@ fn session_fields(app: &App, s: &Session, w: usize) -> Vec<Field> {
     st.push(ago(s.status_updated_at, now), theme::text());
     if s.desired_running && !live && s.archived_at.is_none() {
         dot(&mut st);
-        push_warning(&mut st, "was running (v recovers)");
+        let text = match app.keymap.label(Cmd::Recover) {
+            Some(k) => format!("was running ({k} recovers)"),
+            None => "was running".to_string(),
+        };
+        push_warning(&mut st, &text);
     }
     if let Some(a) = s.archived_at {
         dot(&mut st);
@@ -349,7 +356,7 @@ fn render_session_body(app: &App, f: &mut Frame<'_>, p: PreviewAreas, s: &Sessio
             return;
         }
         rule(f, p.separator, "Output", "");
-        render_not_running(f, area, s);
+        render_not_running(app, f, area, s);
         return;
     }
     let note = match pane {
@@ -387,7 +394,7 @@ fn render_session_body(app: &App, f: &mut Frame<'_>, p: PreviewAreas, s: &Sessio
 }
 
 /// The body of a session without a pane: what it is and what can be done.
-fn render_not_running(f: &mut Frame<'_>, area: Rect, s: &Session) {
+fn render_not_running(app: &App, f: &mut Frame<'_>, area: Rect, s: &Session) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -407,8 +414,10 @@ fn render_not_running(f: &mut Frame<'_>, area: Rect, s: &Session) {
             format!(" agent-swarm session unarchive {}", short_id(&s.id)),
             theme::text().add_modifier(Modifier::BOLD),
         ));
-        lines.push(Line::from(""));
-        lines.push(action("A", "hide archived sessions"));
+        if let Some(l) = action(app, Cmd::ToggleArchived, "hide archived sessions") {
+            lines.push(Line::from(""));
+            lines.push(l);
+        }
     } else {
         let what = if s.status == Status::Error {
             "Ended with an error"
@@ -424,12 +433,18 @@ fn render_not_running(f: &mut Frame<'_>, area: Rect, s: &Session) {
         }
         lines.push(head.line());
         lines.push(Line::from(""));
-        lines.push(action("Enter", "start and attach"));
-        lines.push(action("s", "start in the background"));
-        lines.push(action("c", "new child session"));
-        lines.push(action("R", "rename"));
-        lines.push(action("m", "move to a group"));
-        lines.push(action("d", "delete"));
+        lines.extend(
+            [
+                (Cmd::Attach, "start and attach"),
+                (Cmd::Start, "start in the background"),
+                (Cmd::NewChild, "new child session"),
+                (Cmd::Rename, "rename"),
+                (Cmd::Move, "move to a group"),
+                (Cmd::Delete, "delete"),
+            ]
+            .into_iter()
+            .filter_map(|(cmd, what)| action(app, cmd, what)),
+        );
     }
     f.render_widget(Paragraph::new(lines), area);
 }
@@ -545,11 +560,14 @@ fn render_group(
             lines.push(Line::from(""));
         }
         let mut a = Spans::default();
-        for (k, what) in [
-            ("⏎", if collapsed { "expand" } else { "collapse" }),
-            ("n", "new session here"),
-            ("d", "delete group"),
+        for (cmd, what) in [
+            (Cmd::Attach, if collapsed { "expand" } else { "collapse" }),
+            (Cmd::New, "new session here"),
+            (Cmd::Delete, "delete group"),
         ] {
+            let Some(k) = app.keymap.label(cmd) else {
+                continue;
+            };
             if a.width > 0 {
                 a.push("  ", theme::text());
             }

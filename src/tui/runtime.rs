@@ -15,7 +15,9 @@
 //!   exits at once).
 //!
 //! The UI thread only blocks on its channel. It never calls tmux or the
-//! database, except to attach, which suspends the UI by design.
+//! database, except to attach, which suspends the UI by design. The only
+//! file it writes is the config file, when the keybinding screen changes a
+//! key (`[keys]`, a small atomic write).
 
 use std::collections::VecDeque;
 use std::io::{self, IsTerminal};
@@ -831,6 +833,20 @@ fn event_loop(
                         queue.extend(app.update(Msg::WorkerDied("preview".into()), Now::current()));
                     }
                 }
+                Effect::SaveKeys(edits) => {
+                    // The one file the UI thread writes: small, and saved
+                    // before the next key is read (never lost on quit).
+                    let path = ctx.paths.config_file();
+                    let t = Instant::now();
+                    let result = crate::core::config::save_keys(&path, &edits)
+                        .map(|()| crate::core::util::tilde_home(&path.to_string_lossy()))
+                        .map_err(|e| e.to_string());
+                    perf::record("tui.save_keys", t.elapsed());
+                    if let Err(e) = &result {
+                        log::warn!("tui: saving [keys] failed: {e}");
+                    }
+                    queue.extend(app.update(Msg::KeysSaved { edits, result }, Now::current()));
+                }
                 Effect::Attach(id) => {
                     let result = attach(term, ctx, w, &id)?;
                     queue.extend(app.update(Msg::AttachDone { id, result }, Now::current()));
@@ -875,6 +891,7 @@ pub fn run(ctx: Context, opts: TuiOptions) -> Result<Option<i32>> {
     );
     let size = terminal::size().unwrap_or((80, 24));
     let mut app = App::new(settings, size, Now::current());
+    app.set_keymap(crate::tui::keys::Keymap::from_config(&ctx.config.keys));
     let result = event_loop(&mut app, &mut term, &rx, &ctx, &workers);
     // Give the user their terminal back first, then wind down.
     drop(term);

@@ -12,6 +12,7 @@ use super::{Spans, list_scroll, push_warning};
 use crate::core::model::Status;
 use crate::tui::app::{App, Level, Mode, STATUS_CYCLE};
 use crate::tui::input::TextInput;
+use crate::tui::keys::Cmd;
 use crate::tui::layout::Areas;
 use crate::tui::rows::{Counts, Row, count_statuses, status_index};
 use crate::tui::text::{truncate, width};
@@ -33,7 +34,7 @@ pub(super) fn render_header(app: &App, f: &mut Frame<'_>, a: &Areas) {
     // Without a footer the filter input takes the header line.
     if a.footer.is_none() {
         if let Mode::Filter(input) = &app.mode {
-            render_filter_input(f, r, input);
+            render_filter_input(app, f, r, input);
             return;
         }
     }
@@ -107,8 +108,8 @@ fn count_spans(app: &App, counts: &Counts, full: bool) -> Spans<'static> {
     s
 }
 
-/// Health of the data sources: the most important indicator, kept when
-/// everything else is dropped.
+/// Health of the data sources (and of `[keys]`): the most important
+/// indicator, kept when everything else is dropped.
 fn health(app: &App) -> Spans<'static> {
     let mut s = Spans::default();
     if let Some(e) = &app.fatal {
@@ -124,6 +125,14 @@ fn health(app: &App) -> Spans<'static> {
         } else {
             s.push("tmux: no server", theme::text());
         }
+    }
+    if !app.keymap.problems().is_empty() {
+        // Until the config is fixed; the keybinding screen says what is wrong.
+        if s.width > 0 {
+            s.push(" · ", theme::muted());
+        }
+        s.push("⚠ ", theme::warn());
+        s.push("[keys]", theme::text().add_modifier(Modifier::BOLD));
     }
     s
 }
@@ -252,9 +261,13 @@ fn chips_line(app: &App, counts: &Counts, w: usize) -> Line<'static> {
         p.push(format!("/{}", app.filter.trim()), theme::key());
         extra(&mut s, p);
     }
-    if app.filtering() {
+    if let Some(k) = app
+        .keymap
+        .label(Cmd::ClearFilters)
+        .filter(|_| app.filtering())
+    {
         let mut p = Spans::default();
-        p.push("Esc", theme::key());
+        p.push(k, theme::key());
         p.push(" clears", theme::secondary());
         extra(&mut s, p);
     }
@@ -283,7 +296,10 @@ fn banner_for(app: &App, room: usize) -> Option<String> {
     let text = if width(&long) <= room {
         long
     } else {
-        format!("⚠ {} to recover (v)", app.recover.count)
+        match app.keymap.label(Cmd::Recover) {
+            Some(k) => format!("⚠ {} to recover ({k})", app.recover.count),
+            None => format!("⚠ {} to recover", app.recover.count),
+        }
     };
     Some(truncate(&text, room).into_owned())
 }
@@ -358,18 +374,19 @@ pub(super) fn render_titles(app: &App, f: &mut Frame<'_>, a: &Areas) {
 
 // ----- footer ----------------------------------------------------------------
 
-/// One key hint: its group (session actions, navigation, app) and
-/// importance (1 = kept longest).
+/// One key hint: the action (its key comes from the keymap), its word,
+/// its group (session actions, navigation, app) and importance (1 = kept
+/// longest).
 struct Hint {
-    key: &'static str,
+    cmd: Cmd,
     label: &'static str,
     group: u8,
     prio: u8,
 }
 
-const fn hint(key: &'static str, label: &'static str, group: u8, prio: u8) -> Hint {
+const fn hint(cmd: Cmd, label: &'static str, group: u8, prio: u8) -> Hint {
     Hint {
-        key,
+        cmd,
         label,
         group,
         prio,
@@ -378,25 +395,28 @@ const fn hint(key: &'static str, label: &'static str, group: u8, prio: u8) -> Hi
 
 /// In display order; the app group is drawn right-aligned.
 const HINTS: [Hint; 16] = [
-    hint("⏎", "attach", 0, 3),
-    hint("n", "new", 0, 4),
-    hint("c", "child", 0, 14),
-    hint("s", "start", 0, 6),
-    hint("x", "stop", 0, 7),
-    hint("r", "restart", 0, 11),
-    hint("d", "delete", 0, 10),
-    hint("R", "rename", 0, 12),
-    hint("m", "move", 0, 13),
-    hint("a", "ack", 0, 15),
-    hint("/", "filter", 1, 5),
-    hint("⇥", "status", 1, 8),
-    hint("w", "waiting", 1, 9),
-    hint("A", "archived", 1, 16),
-    hint("?", "help", 2, 1),
-    hint("q", "quit", 2, 2),
+    hint(Cmd::Attach, "attach", 0, 3),
+    hint(Cmd::New, "new", 0, 4),
+    hint(Cmd::NewChild, "child", 0, 14),
+    hint(Cmd::Start, "start", 0, 6),
+    hint(Cmd::Stop, "stop", 0, 7),
+    hint(Cmd::Restart, "restart", 0, 11),
+    hint(Cmd::Delete, "delete", 0, 10),
+    hint(Cmd::Rename, "rename", 0, 12),
+    hint(Cmd::Move, "move", 0, 13),
+    hint(Cmd::Ack, "ack", 0, 15),
+    hint(Cmd::Filter, "filter", 1, 5),
+    hint(Cmd::NextStatus, "status", 1, 8),
+    hint(Cmd::NextWaiting, "waiting", 1, 9),
+    hint(Cmd::ToggleArchived, "archived", 1, 16),
+    hint(Cmd::Keys, "keys", 2, 1),
+    hint(Cmd::Quit, "quit", 2, 2),
 ];
 
 const APP_GROUP: u8 = 2;
+
+/// Hints at least this important stay even when they do not fit.
+const ALWAYS: u8 = 2;
 
 /// Gap between two hints of one group, and the group separator.
 const GAP: &str = "  ";
@@ -405,52 +425,58 @@ const GROUP_SEP: &str = "  │  ";
 /// Cells of [`GROUP_SEP`].
 const GROUP_SEP_W: usize = 5;
 
-fn hint_width(h: &Hint) -> usize {
-    width(h.key) + 2 + 1 + width(h.label)
+/// A hint as drawn: the key chip and the word.
+struct Shown<'a> {
+    hint: &'a Hint,
+    key: String,
 }
 
-fn push_hint(s: &mut Spans<'static>, h: &Hint, label: &'static str) {
-    s.push(format!(" {} ", h.key), theme::key_chip());
+fn hint_width(h: &Shown<'_>) -> usize {
+    width(&h.key) + 2 + 1 + width(h.hint.label)
+}
+
+fn push_hint(s: &mut Spans<'static>, key: &str, label: &str) {
+    s.push(format!(" {key} "), theme::key_chip());
     s.push(format!(" {label}"), theme::text());
 }
 
-/// Width of the hints in `set` (bit i = `HINTS[i]`): the left groups with
+/// Width of the hints in `set` (bit i = `hints[i]`): the left groups with
 /// their gaps and separators, and the right-aligned app group.
-fn hints_width(set: u32, widths: &[usize; HINTS.len()]) -> (usize, usize) {
+fn hints_width(set: u32, hints: &[Shown<'_>], widths: &[usize]) -> (usize, usize) {
     let (mut left, mut right) = (0, 0);
     let mut last_group: Option<u8> = None;
-    for (i, h) in HINTS.iter().enumerate() {
+    for (i, h) in hints.iter().enumerate() {
         if set & (1 << i) == 0 {
             continue;
         }
         let w = widths[i];
-        if h.group == APP_GROUP {
+        if h.hint.group == APP_GROUP {
             right += w + if right > 0 { GAP.len() } else { 0 };
             continue;
         }
         left += w + match last_group {
             None => 0,
-            Some(g) if g == h.group => GAP.len(),
+            Some(g) if g == h.hint.group => GAP.len(),
             Some(_) => GROUP_SEP_W,
         };
-        last_group = Some(h.group);
+        last_group = Some(h.hint.group);
     }
     (left, right)
 }
 
 /// The hints that fit in `w` cells: added by importance until the next
 /// one does not fit (so the least important ones go first).
-fn fitting_hints(w: usize) -> u32 {
-    let widths: [usize; HINTS.len()] = std::array::from_fn(|i| hint_width(&HINTS[i]));
-    let mut order: [usize; HINTS.len()] = std::array::from_fn(|i| i);
-    order.sort_by_key(|&i| HINTS[i].prio);
+fn fitting_hints(hints: &[Shown<'_>], w: usize) -> u32 {
+    let widths: Vec<usize> = hints.iter().map(hint_width).collect();
+    let mut order: Vec<usize> = (0..hints.len()).collect();
+    order.sort_by_key(|&i| hints[i].hint.prio);
     let mut set = 0u32;
-    for (n, &i) in order.iter().enumerate() {
+    for &i in &order {
         let next = set | (1 << i);
-        let (l, r) = hints_width(next, &widths);
+        let (l, r) = hints_width(next, hints, &widths);
         let need = 1 + l + if l > 0 && r > 0 { GROUP_SEP_W } else { 0 } + r + 1;
-        // The help and quit hints stay even when they do not fit.
-        if need > w && n >= 2 {
+        // The keys and quit hints stay even when they do not fit.
+        if need > w && hints[i].hint.prio > ALWAYS {
             break;
         }
         set = next;
@@ -458,8 +484,18 @@ fn fitting_hints(w: usize) -> u32 {
     set
 }
 
+/// The hints of the bound actions (an unbound action has no hint, and
+/// leaves no gap).
+fn bound_hints(app: &App) -> Vec<Shown<'static>> {
+    HINTS
+        .iter()
+        .filter_map(|h| app.keymap.label(h.cmd).map(|key| Shown { hint: h, key }))
+        .collect()
+}
+
 fn hints_line(app: &App, w: usize) -> Line<'static> {
-    let set = fitting_hints(w);
+    let hints = bound_hints(app);
+    let set = fitting_hints(&hints, w);
     let enter = match app.selected_row() {
         Some(Row::Group { .. }) => "fold",
         _ => "attach",
@@ -468,30 +504,34 @@ fn hints_line(app: &App, w: usize) -> Line<'static> {
     let mut right = Spans::default();
     left.push(" ", theme::text());
     let mut last_group: Option<u8> = None;
-    for (i, h) in HINTS.iter().enumerate() {
+    for (i, h) in hints.iter().enumerate() {
         if set & (1 << i) == 0 {
             continue;
         }
-        let label = if h.key == "⏎" { enter } else { h.label };
-        if h.group == APP_GROUP {
+        let label = if h.hint.cmd == Cmd::Attach {
+            enter
+        } else {
+            h.hint.label
+        };
+        if h.hint.group == APP_GROUP {
             if right.width > 0 {
                 right.push(GAP, theme::text());
             }
-            push_hint(&mut right, h, label);
+            push_hint(&mut right, &h.key, label);
             continue;
         }
         match last_group {
             None => {}
-            Some(g) if g == h.group => left.push(GAP, theme::text()),
+            Some(g) if g == h.hint.group => left.push(GAP, theme::text()),
             Some(_) => left.push(GROUP_SEP, theme::muted()),
         }
-        last_group = Some(h.group);
-        push_hint(&mut left, h, label);
+        last_group = Some(h.hint.group);
+        push_hint(&mut left, &h.key, label);
     }
     // The app group sits at the right edge; close to the rest it gets a
     // group separator.
     let pad = w.saturating_sub(left.width + right.width + 1);
-    if left.width > 1 && pad < 2 * GROUP_SEP_W {
+    if left.width > 1 && right.width > 0 && pad < 2 * GROUP_SEP_W {
         left.pad(pad.saturating_sub(GROUP_SEP_W));
         left.push(GROUP_SEP, theme::muted());
     } else {
@@ -501,12 +541,18 @@ fn hints_line(app: &App, w: usize) -> Line<'static> {
     left.clip(w).line()
 }
 
-/// A message on the left, help and quit on the right when there is room.
-fn message_line(msg: Spans<'static>, w: usize) -> Line<'static> {
+/// A message on the left, the keys and quit hints on the right when there
+/// is room.
+fn message_line(app: &App, msg: Spans<'static>, w: usize) -> Line<'static> {
     let mut right = Spans::default();
-    push_hint(&mut right, &HINTS[14], "help");
-    right.push(GAP, theme::text());
-    push_hint(&mut right, &HINTS[15], "quit");
+    for h in HINTS.iter().filter(|h| h.group == APP_GROUP) {
+        if let Some(k) = app.keymap.label(h.cmd) {
+            if right.width > 0 {
+                right.push(GAP, theme::text());
+            }
+            push_hint(&mut right, &k, h.label);
+        }
+    }
     let mut s = Spans::default();
     s.push(" ", theme::text());
     if 1 + msg.width + 2 + right.width < w {
@@ -527,7 +573,7 @@ pub(super) fn render_footer(app: &App, f: &mut Frame<'_>, a: &Areas) {
         return;
     };
     if let Mode::Filter(input) = &app.mode {
-        render_filter_input(f, r, input);
+        render_filter_input(app, f, r, input);
         return;
     }
     let w = usize::from(r.width);
@@ -545,21 +591,35 @@ pub(super) fn render_footer(app: &App, f: &mut Frame<'_>, a: &Areas) {
         };
         let mut msg = Spans::default();
         msg.push(fl.text.replace('\n', " "), style);
-        message_line(msg, w)
+        message_line(app, msg, w)
     } else if let Some(text) = banner {
         let mut msg = Spans::default();
         push_warning(&mut msg, &text);
-        message_line(msg, w)
+        message_line(app, msg, w)
     } else {
         hints_line(app, w)
     };
     f.render_widget(Paragraph::new(line), r);
 }
 
-fn render_filter_input(f: &mut Frame<'_>, area: Rect, input: &TextInput) {
+/// The hint of the filter input: " ⏎ keep · Esc clear " (from the keymap).
+fn filter_hint(app: &App) -> String {
+    let parts: Vec<String> = [(Cmd::FilterKeep, "keep"), (Cmd::FilterClear, "clear")]
+        .into_iter()
+        .filter_map(|(c, what)| app.keymap.label(c).map(|k| format!("{k} {what}")))
+        .collect();
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" {} ", parts.join(" · "))
+    }
+}
+
+fn render_filter_input(app: &App, f: &mut Frame<'_>, area: Rect, input: &TextInput) {
     let w = usize::from(area.width);
-    let hint = " ⏎ keep · Esc clear ";
-    let show_hint = w >= 40;
+    let hint = filter_hint(app);
+    let hint = hint.as_str();
+    let show_hint = w >= 40 && !hint.is_empty();
     let input_w = w
         .saturating_sub(2)
         .saturating_sub(if show_hint { width(hint) } else { 0 });
@@ -590,9 +650,14 @@ pub fn recover_banner(app: &App) -> Option<String> {
     } else {
         ("sessions", "were")
     };
+    let press = app
+        .keymap
+        .label(Cmd::Recover)
+        .map(|k| format!(" — press {k} to recover"))
+        .unwrap_or_default();
     Some(if app.recover.after_server_exit {
-        format!("⚠ {n} {s} {were} running before the last server exit — press v to recover")
+        format!("⚠ {n} {s} {were} running before the last server exit{press}")
     } else {
-        format!("⚠ {n} {s} {were} meant to be running but died — press v to recover")
+        format!("⚠ {n} {s} {were} meant to be running but died{press}")
     })
 }
