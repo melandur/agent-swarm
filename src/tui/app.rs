@@ -324,13 +324,13 @@ pub enum ConfirmKind {
     Recover(usize),
 }
 
+/// A question: Enter goes ahead, Esc cancels (every kind, the deletes
+/// too; they differ only in the popup's colour).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Confirm {
     pub kind: ConfirmKind,
     pub title: String,
     pub message: String,
-    /// Whether Enter means yes.
-    pub default_yes: bool,
 }
 
 /// A one-line prompt about one session (rename, move).
@@ -1637,7 +1637,6 @@ impl App {
                 "{n} session(s) {what}. Restart them one at a time (Claude resumes its \
                  conversation)? Sessions that died within 15 s twice in a row stay stopped."
             ),
-            default_yes: true,
         }));
     }
 
@@ -2081,7 +2080,6 @@ impl App {
                             kind: ConfirmKind::StartAttach(id),
                             title: "Start session".into(),
                             message,
-                            default_yes: true,
                         }));
                     }
                     EnterAction::Refused(why) => self.flash(why, Level::Info),
@@ -2190,7 +2188,6 @@ impl App {
                 kind: ConfirmKind::DeleteGroup(name),
                 title: "Delete group".into(),
                 message,
-                default_yes: false,
             }));
             return;
         }
@@ -2221,7 +2218,6 @@ impl App {
             kind: ConfirmKind::Delete(id),
             title: "Delete session".into(),
             message,
-            default_yes: false,
         }));
     }
 
@@ -2272,18 +2268,16 @@ impl App {
         }
     }
 
+    /// Enter goes ahead, Esc cancels: the keys the dialog shows, nothing
+    /// else (every other key leaves it open).
     fn key_confirm(&mut self, k: KeyEvent, c: Confirm, fx: &mut Vec<Effect>) {
-        let yes = match k.code {
-            KeyCode::Char('y' | 'Y') => true,
-            KeyCode::Enter => c.default_yes,
-            KeyCode::Char('n' | 'N' | 'q') | KeyCode::Esc => false,
+        match k.code {
+            KeyCode::Enter => {}
+            KeyCode::Esc => return,
             _ => {
                 self.mode = Mode::Dialog(Dialog::Confirm(c));
                 return;
             }
-        };
-        if !yes {
-            return;
         }
         // The busy guard already ran when these dialogs opened; checked
         // again so that no path around it can queue a second action.

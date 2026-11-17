@@ -412,7 +412,7 @@ fn dialogs_and_overlays_render() {
     key(&mut app, KeyCode::Char('d'));
     let s = screen(&draw(&app, 100, 30));
     assert!(s.contains("Delete session"), "{s}");
-    assert!(s.contains("[N]o"), "{s}");
+    assert!(s.contains("Enter ok   Esc cancel"), "{s}");
     key(&mut app, KeyCode::Esc);
 
     key(&mut app, KeyCode::Char('R'));
@@ -2545,14 +2545,17 @@ fn confirm_dialogs_keep_their_buttons_and_borders() {
                         assert_eq!(buf[(x, y)].symbol(), "┃", "{w}x{h} ({x},{y}):\n{s}");
                     }
                 }
-                // the buttons: the last row with something on it
+                // the buttons: the last row with something on it (whole
+                // from 25 columns, the borders and padding taking 4)
                 let rows = popup_rows(&buf);
                 if r.height >= 3 && r.width >= 14 {
+                    let want = if r.width >= 25 {
+                        "Enter ok   Esc cancel"
+                    } else {
+                        "Enter ok"
+                    };
                     let last = rows.iter().rev().find(|l| !l.trim().is_empty());
-                    assert!(
-                        last.is_some_and(|l| l.contains("[y]es   [N]o")),
-                        "{w}x{h}:\n{s}"
-                    );
+                    assert!(last.is_some_and(|l| l.contains(want)), "{w}x{h}:\n{s}");
                 }
                 if h >= 30 && w >= 40 {
                     // a full message: its last word is there
@@ -2560,6 +2563,67 @@ fn confirm_dialogs_keep_their_buttons_and_borders() {
                 }
             }
         }
+    }
+}
+
+/// Every question (start and attach, delete) shows the keys it takes,
+/// `Enter ok   Esc cancel`: the keys in the key style, their labels plain
+/// (as the footer's hints); a delete keeps its danger frame.
+#[test]
+fn confirm_dialogs_show_enter_ok_and_esc_cancel() {
+    let mut start = sample_app((100, 30));
+    while start.selected_session().is_none_or(|x| x.title != "docs") {
+        key(&mut start, KeyCode::Down);
+    }
+    key(&mut start, KeyCode::Enter);
+    let mut delete = sample_app((100, 30));
+    while delete.selected_session().is_none_or(|x| x.title != "api") {
+        key(&mut delete, KeyCode::Down);
+    }
+    key(&mut delete, KeyCode::Char('d'));
+    for (app, question, kind) in [
+        (
+            &start,
+            "'docs' is stopped. Start it and attach?",
+            Popup::Confirm,
+        ),
+        (&delete, "Delete 'api'?", Popup::Danger),
+    ] {
+        assert!(
+            matches!(app.mode, Mode::Dialog(Dialog::Confirm(_))),
+            "{question}: {:?}",
+            app.mode
+        );
+        let buf = draw(app, 100, 30);
+        let s = screen(&buf);
+        assert!(s.contains(question), "{s}");
+        assert!(!s.contains("[y]es") && !s.contains("[N]o"), "{s}");
+        let y = row_of(&buf, "Enter ok   Esc cancel");
+        let cells = cells_of(&buf, y, "Enter ok   Esc cancel");
+        let _palette = theme::apply(app.settings.theme);
+        let key_fg = theme::key().fg.unwrap();
+        for (what, range) in [("Enter", 0..5), ("Esc", 11..14)] {
+            assert!(
+                cells[range]
+                    .iter()
+                    .all(|c| c.fg == key_fg && c.modifier.contains(Modifier::BOLD)),
+                "{question}: {what} not in the key style"
+            );
+        }
+        for (what, range) in [("ok", 5..8), ("cancel", 14..21)] {
+            assert!(
+                cells[range]
+                    .iter()
+                    .all(|c| c.fg != key_fg && !c.modifier.contains(Modifier::BOLD)),
+                "{question}: {what} not plain"
+            );
+        }
+        let r = popup_rect(&buf).unwrap();
+        assert_eq!(
+            Some(buf[(r.x, r.y)].fg),
+            theme::popup_border(kind).fg,
+            "{question}"
+        );
     }
 }
 

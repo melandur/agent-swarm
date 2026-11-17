@@ -351,23 +351,28 @@ fn tui_actions_start_stop_attach_and_delete() {
     host.wait_for("stopped alpha");
     assert_eq!(env.show("alpha")["status"], "stopped");
 
-    // Enter on a stopped session offers to start it; n declines
+    // Enter on a stopped session offers to start it (Enter ok, Esc
+    // cancel); Esc declines
     host.keys(&["Enter"]);
-    host.wait_for("Start it and attach?");
-    host.keys(&["n"]);
+    host.wait("the start dialog with its keys", |s| {
+        s.contains("Start it and attach?") && s.contains("Enter ok   Esc cancel")
+    });
+    host.keys(&["Escape"]);
     host.wait("dialog closed", |s| !s.contains("Start it and attach?"));
     assert_eq!(env.show("alpha")["status"], "stopped");
 
-    // d asks; Enter means no; y deletes
+    // d asks; Esc keeps it; Enter deletes
     host.keys(&["j"]);
     host.wait_selected("beta");
     host.keys(&["d"]);
-    host.wait_for("Delete 'beta'?");
-    host.keys(&["Enter"]);
+    host.wait("the delete dialog with its keys", |s| {
+        s.contains("Delete 'beta'?") && s.contains("Enter ok   Esc cancel")
+    });
+    host.keys(&["Escape"]);
     host.wait("dialog closed", |s| !s.contains("Delete 'beta'?"));
     host.keys(&["d"]);
     host.wait_for("Delete 'beta'?");
-    host.keys(&["y"]);
+    host.keys(&["Enter"]);
     host.wait("beta gone", |s| {
         s.contains("deleted beta") && !Host::selected(s).contains("beta")
     });
@@ -479,7 +484,7 @@ fn tui_offers_to_recover_sessions_after_the_server_died() {
     assert!(s.contains("was running (v recovers)"), "{s}");
     host.keys(&["v"]);
     host.wait_for("Recover sessions");
-    host.keys(&["y"]);
+    host.keys(&["Enter"]);
     host.wait_for("recover: 2 up");
     for t in ["alpha", "beta"] {
         let name = env.show(t)["tmux_session"].as_str().unwrap().to_string();
@@ -720,7 +725,7 @@ fn tui_enter_attaches_an_error_session_whose_pane_is_live() {
     assert_eq!(env.show("alpha")["status"], "error");
     host.keys(&["Enter"]);
     host.wait_for("Start it and attach?");
-    host.keys(&["y"]);
+    host.keys(&["Enter"]);
     host.wait("attached to the new process", |s| {
         !s.contains("agent-swarm") && s.contains("fake-claude ready")
     });
