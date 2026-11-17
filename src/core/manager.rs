@@ -1909,11 +1909,10 @@ pub(crate) mod tests {
         let run = |explicit: bool| -> Vec<Result<Session>> {
             let handles: Vec<_> = (0..8)
                 .map(|_| {
-                    let paths = ctx.paths.clone();
-                    let config = ctx.config.clone();
+                    // (sibling, not from_parts: it keeps the private socket)
+                    let c = ctx.sibling().unwrap();
                     let work = work.clone();
                     std::thread::spawn(move || {
-                        let c = Context::from_parts(paths, config).unwrap();
                         c.add_session(NewSession {
                             path: work,
                             title: explicit.then(|| "same".to_string()),

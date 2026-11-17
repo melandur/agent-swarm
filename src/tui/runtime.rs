@@ -972,16 +972,19 @@ mod tests {
         drop(hook);
     }
 
+    /// A context in a temp dir on a private tmux socket that no test starts
+    /// a server on. Never build one with `Context::from_parts` here: it
+    /// follows `$AGENT_SWARM_SOCKET`, which every managed session sets, so
+    /// tests run inside agent-swarm would reach the user's real server.
+    fn test_ctx() -> (tempfile::TempDir, Context) {
+        crate::core::manager::tests::test_ctx()
+    }
+
     #[test]
     fn actions_map_onto_the_core_api() {
-        let dir = tempfile::tempdir().unwrap();
+        let (dir, ctx) = test_ctx();
         let work = dir.path().join("work");
         std::fs::create_dir(&work).unwrap();
-        let paths = crate::core::paths::Paths::under(dir.path());
-        let mut config = crate::core::config::Config::default();
-        config.tmux.socket_name = format!("agent-swarm-tui-unit-{}", std::process::id());
-        config.default_tool = "shell".into();
-        let ctx = Context::from_parts(paths, config).unwrap();
         let add = |title: &str| {
             perform(
                 &ctx,
@@ -1052,7 +1055,7 @@ mod tests {
     #[test]
     fn the_fork_action_maps_onto_the_core_api() {
         // (no start: no tmux server is involved)
-        let (dir, ctx) = crate::core::manager::tests::test_ctx();
+        let (dir, ctx) = test_ctx();
         let src = ctx
             .add_session(NewSession {
                 path: dir.path().to_path_buf(),
@@ -1104,14 +1107,9 @@ mod tests {
     /// same title in another group and fail with errors naming the group.
     #[test]
     fn title_clash_errors_reach_the_dialogs() {
-        let dir = tempfile::tempdir().unwrap();
+        let (dir, ctx) = test_ctx();
         let work = dir.path().join("work");
         std::fs::create_dir(&work).unwrap();
-        let paths = crate::core::paths::Paths::under(dir.path());
-        let mut config = crate::core::config::Config::default();
-        config.tmux.socket_name = format!("agent-swarm-tui-unit-{}", std::process::id());
-        config.default_tool = "shell".into();
-        let ctx = Context::from_parts(paths, config).unwrap();
         let add = |title: &str, group: Option<&str>| {
             perform(
                 &ctx,
@@ -1193,11 +1191,7 @@ mod tests {
 
     #[test]
     fn status_worker_obeys_pause_refresh_and_quit() {
-        let dir = tempfile::tempdir().unwrap();
-        let paths = crate::core::paths::Paths::under(dir.path());
-        let mut config = crate::core::config::Config::default();
-        config.tmux.socket_name = format!("agent-swarm-tui-unit-{}", std::process::id());
-        let ctx = Context::from_parts(paths, config).unwrap();
+        let (_dir, ctx) = test_ctx();
         let (ctl, ctl_rx) = mpsc::channel();
         let (tx, rx) = mpsc::channel();
         let h =

@@ -31,7 +31,12 @@ fn bench_status_pass() {
             ..Default::default()
         },
     );
-    let ctx = Context::from_parts(Paths::under(dir.path()), config).unwrap();
+    let socket = config.tmux.socket_name.clone();
+    let mut ctx = Context::from_parts(Paths::under(dir.path()), config).unwrap();
+    // from_parts honours $AGENT_SWARM_SOCKET (set inside every session):
+    // unpinned, the bench would start its shells on, and finally kill, the
+    // user's real server.
+    ctx.tmux = agent_swarm::core::Tmux::new("tmux", &socket, ctx.tmux.timeout());
     for i in 0..n {
         let s = ctx
             .add_session(NewSession {

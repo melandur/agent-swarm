@@ -520,11 +520,12 @@ fn session_current_and_env_inside_session() {
         "session",
         "send",
         "inner",
-        "\"$AGENT_SWARM_BIN\" session current; echo rc=$?",
+        "\"$AGENT_SWARM_BIN\" session current; echo rc=$? done-$((6*7))",
     ]);
-    let out = env.wait_output("inner", "rc=", secs(10));
+    // (the typed command line shows too: wait for what only its run prints)
+    let out = env.wait_output("inner", "done-42", secs(10));
     assert!(out.contains(&format!("{id} inner")), "{out}");
-    assert!(out.contains("rc=0"), "{out}");
+    assert!(out.contains("rc=0 done-42"), "{out}");
     // outside any session
     let err = env.run_fail(&["session", "current"]);
     assert!(err.contains("not inside"), "{err}");
