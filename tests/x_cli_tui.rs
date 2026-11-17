@@ -4917,6 +4917,8 @@ const ALIGN_TITLES: &[&str] = &[
 
 /// The visible text of `line` (with SGR escapes) up to the end of its
 /// first reverse-video run, and the visible character right after it.
+/// A sequence counts by the state it leaves: `0;7` (dropping the bold of
+/// the selected title, reverse kept) does not end the run.
 fn reverse_run(line: &str) -> Option<(String, Option<char>)> {
     let mut text = String::new();
     let (mut on, mut end) = (false, None);
@@ -4924,15 +4926,16 @@ fn reverse_run(line: &str) -> Option<(String, Option<char>)> {
     while !rest.is_empty() {
         if let Some(r) = rest.strip_prefix("\u{1b}[") {
             let n = r.find(|c: char| ('\u{40}'..='\u{7e}').contains(&c))?;
+            let was = on;
             for p in r[..n].split(';') {
                 match p {
                     "7" => on = true,
-                    "" | "0" | "27" if on && end.is_none() => {
-                        on = false;
-                        end = Some(text.len());
-                    }
+                    "" | "0" | "27" => on = false,
                     _ => {}
                 }
+            }
+            if was && !on && end.is_none() {
+                end = Some(text.len());
             }
             rest = &r[n + 1..];
             continue;

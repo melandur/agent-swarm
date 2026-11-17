@@ -38,10 +38,7 @@ pub(super) fn render(app: &App, f: &mut Frame<'_>, p: PreviewAreas) {
             } else {
                 "loading…"
             };
-            f.render_widget(
-                Paragraph::new(Line::styled(text, theme::secondary())),
-                p.header,
-            );
+            f.render_widget(Paragraph::new(Line::styled(text, theme::hint())), p.header);
         }
     }
 }
@@ -162,7 +159,7 @@ fn rule(f: &mut Frame<'_>, area: Rect, name: &str, note: &str) {
 fn render_session(app: &App, f: &mut Frame<'_>, p: PreviewAreas, s: &Session) {
     let w = usize::from(p.header.width);
     let mut status = Spans::default();
-    push_status(&mut status, s.status);
+    push_status(&mut status, s.status, theme::status_badge(s.status));
     let mut chips = Spans::default();
     chip(
         &mut chips,
@@ -179,6 +176,11 @@ fn render_session(app: &App, f: &mut Frame<'_>, p: PreviewAreas, s: &Session) {
 }
 
 /// The fields in display order; rows that do not apply are left out.
+///
+/// As agent-deck's preview: labels and values in the text colour, the
+/// status in its colour (bold, as agent-deck's "● Connected", unless the
+/// session is stopped or archived), secondary notes (times, the pane's
+/// size) dim, hints and stand-ins for a value in italics.
 fn session_fields(app: &App, s: &Session, w: usize) -> Vec<Field> {
     let now = app.now.wall_ms;
     // (a live pane counts whatever the status says: `recover` leaves it
@@ -187,13 +189,17 @@ fn session_fields(app: &App, s: &Session, w: usize) -> Vec<Field> {
     let mut out = Vec::with_capacity(10);
 
     let mut st = Spans::default();
-    push_status(&mut st, s.status);
+    let mut word = theme::status_label(s.status);
+    if s.status != Status::Stopped && s.archived_at.is_none() {
+        word = word.add_modifier(Modifier::BOLD);
+    }
+    push_status(&mut st, s.status, word);
     if let Some(d) = &s.status_detail {
         st.push(": ", theme::text());
         st.push(pretty_detail(d), theme::text());
     }
     dot(&mut st);
-    st.push(ago(s.status_updated_at, now), theme::text());
+    st.push(ago(s.status_updated_at, now), theme::secondary());
     if s.desired_running && !live && s.archived_at.is_none() {
         dot(&mut st);
         let text = match app.keymap.label(Cmd::Recover) {
@@ -204,7 +210,7 @@ fn session_fields(app: &App, s: &Session, w: usize) -> Vec<Field> {
     }
     if let Some(a) = s.archived_at {
         dot(&mut st);
-        st.push(format!("archived {}", ago(a, now)), theme::text());
+        st.push(format!("archived {}", ago(a, now)), theme::secondary());
     }
     if let Some(p) = app.pending.get(&s.id) {
         dot(&mut st);
@@ -221,10 +227,10 @@ fn session_fields(app: &App, s: &Session, w: usize) -> Vec<Field> {
         };
         e.push(d.summary.clone(), style);
         dot(&mut e);
-        e.push(ago(d.at(), now), theme::text());
+        e.push(ago(d.at(), now), theme::secondary());
         if let Some(up) = d.uptime_ms {
             dot(&mut e);
-            e.push(format!("ran {}", format_age(0, up)), theme::text());
+            e.push(format!("ran {}", format_age(0, up)), theme::secondary());
         }
         out.push(field("Last exit", e));
     }
@@ -240,7 +246,7 @@ fn session_fields(app: &App, s: &Session, w: usize) -> Vec<Field> {
         "Group",
         match &s.group {
             Some(g) => one(g.clone(), theme::text()),
-            None => one("(ungrouped)", theme::secondary()),
+            None => one("(ungrouped)", theme::hint()),
         },
     ));
 
@@ -255,7 +261,7 @@ fn session_fields(app: &App, s: &Session, w: usize) -> Vec<Field> {
             dot(&mut t);
             t.push(
                 format!("{} {}×{}", p.current_command, p.width, p.height),
-                theme::text(),
+                theme::secondary(),
             );
             if p.attached > 0 {
                 dot(&mut t);
@@ -270,7 +276,8 @@ fn session_fields(app: &App, s: &Session, w: usize) -> Vec<Field> {
         "Account",
         match (&s.account, tool) {
             (Some(a), _) => one(a.clone(), theme::text()),
-            (None, "claude") => one("default", theme::text()),
+            // (agent-deck's "tool default")
+            (None, "claude") => one("default", theme::hint()),
             (None, _) => none(),
         },
     ));
@@ -286,14 +293,14 @@ fn session_fields(app: &App, s: &Session, w: usize) -> Vec<Field> {
             if !live {
                 dot(&mut v);
                 if s.tool_resumable {
-                    v.push("resumes on start", theme::text());
+                    v.push("resumes on start", theme::hint());
                 } else {
-                    v.push("starts a new one", theme::text());
+                    v.push("starts a new one", theme::hint());
                 }
             }
             v
         }
-        None if tool == "claude" => one("none yet", theme::secondary()),
+        None if tool == "claude" => one("none yet", theme::hint()),
         None => none(),
     };
     out.push(field("Conversation", conv));
@@ -365,7 +372,7 @@ fn render_session_body(app: &App, f: &mut Frame<'_>, p: PreviewAreas, s: &Sessio
     match entry {
         Some(e) if e.error.is_none() => {
             if e.lines.is_empty() {
-                f.render_widget(msg("no output yet", theme::secondary()), area);
+                f.render_widget(msg("no output yet", theme::hint()), area);
                 return;
             }
             let h = usize::from(area.height);
@@ -374,7 +381,7 @@ fn render_session_body(app: &App, f: &mut Frame<'_>, p: PreviewAreas, s: &Sessio
         }
         Some(e) => {
             let p = match &e.error {
-                Some(PreviewError::NotRunning) => msg("not running", theme::faint()),
+                Some(PreviewError::NotRunning) => msg("not running", theme::hint()),
                 Some(PreviewError::Failed(m)) => {
                     msg(&format!("preview failed: {m}"), theme::error_text())
                 }
@@ -382,7 +389,7 @@ fn render_session_body(app: &App, f: &mut Frame<'_>, p: PreviewAreas, s: &Sessio
             };
             f.render_widget(p, area);
         }
-        None => f.render_widget(msg("capturing…", theme::secondary()), area),
+        None => f.render_widget(msg("capturing…", theme::hint()), area),
     }
 }
 
@@ -418,7 +425,7 @@ fn render_not_running(f: &mut Frame<'_>, area: Rect, s: &Session) {
         if let (Some(c), true) = (&s.tool_session_id, s.tool_resumable) {
             head.push(
                 format!(" · starting resumes conversation {}", short_id(c)),
-                theme::text(),
+                theme::hint(),
             );
         }
         lines.push(head.line());
@@ -511,7 +518,7 @@ fn render_group(
         right.push(" · ", theme::muted());
         right.push(
             format_age(app.activity_ms(s), app.now.wall_ms),
-            theme::text(),
+            theme::secondary(),
         );
         let title_w = bw.saturating_sub(l.width + right.width + 2);
         l.push(fit(&s.title, title_w), theme::text());
@@ -522,14 +529,11 @@ fn render_group(
     if show < members.len() {
         lines.push(Line::styled(
             format!(" +{} more", members.len() - show),
-            theme::secondary(),
+            theme::hint(),
         ));
     }
     if members.is_empty() {
-        lines.push(Line::styled(
-            " No sessions in this group.",
-            theme::secondary(),
-        ));
+        lines.push(Line::styled(" No sessions in this group.", theme::hint()));
     }
     f.render_widget(Paragraph::new(lines), area);
 }

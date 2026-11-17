@@ -203,22 +203,14 @@ const BADGES: [Status; 4] = [
     Status::Starting,
 ];
 
-/// A status as glyph and word: the glyph in the status colour, the word in
-/// the theme's colour for it (the default colour in the terminal theme:
-/// coloured words are hard to read on light themes), bold when the status
-/// wants the user.
-fn push_status(out: &mut Spans<'static>, st: Status) {
-    out.push(glyph(st), status_style(st));
-    out.push(format!(" {st}"), theme::status_word(st));
-}
-
-/// Words about a status: default colour, bold when it wants the user.
-fn word_style(st: Status) -> Style {
-    if theme::needs_attention(st) {
-        theme::text().add_modifier(Modifier::BOLD)
-    } else {
-        theme::text()
-    }
+/// A status as glyph and word: the glyph in the status colour (bold with
+/// the word), the word in `word` (a theme style for status words: the
+/// default colour in the terminal theme, coloured words are hard to read
+/// on light themes).
+fn push_status(out: &mut Spans<'static>, st: Status, word: Style) {
+    let bold = word.add_modifier & Modifier::BOLD;
+    out.push(glyph(st), theme::status_glyph(st).add_modifier(bold));
+    out.push(format!(" {st}"), word);
 }
 
 /// A warning: the sign in the warning colour, the words bold in the
@@ -409,7 +401,7 @@ fn render_list_empty(app: &App, f: &mut Frame<'_>, inner: Rect) {
         })
     };
     let mut msg = if !app.loaded {
-        vec![Line::styled("loading…", theme::secondary())]
+        vec![Line::styled("loading…", theme::hint())]
     } else if app.sessions.is_empty() && app.settings.scope_group.is_some() {
         vec![Line::from(format!(
             "No sessions in group '{}'.",
@@ -555,9 +547,13 @@ fn row_line<'a>(app: &'a App, row: &'a Row, selected: bool, ctx: &RowCtx) -> Lin
             }
             let right_w = if right.width > 0 { right.width + 2 } else { 0 };
             let title_w = w.saturating_sub(head.width + right_w);
-            let mut title_style = word_style(s.status);
+            let mut title_style = theme::session_title(s.status);
             if s.archived_at.is_some() {
                 title_style = title_style.add_modifier(Modifier::ITALIC);
+            }
+            if selected {
+                // agent-deck's selection bar draws the title bold
+                title_style = title_style.add_modifier(Modifier::BOLD);
             }
             let title = truncate(&s.title, title_w);
             let mut used = width(&title);

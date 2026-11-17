@@ -655,15 +655,34 @@ fn header_counts_and_status_filter_chips() {
         assert!(top.contains(want), "{want}: {top}");
     }
     assert!(top.find("waiting") < top.find("running"), "{top}");
-    // the glyphs carry the status colour, the words the default one
-    assert_eq!(cells_of(&buf, 0, "◐ 1")[0].fg, Color::Yellow);
-    assert_eq!(cells_of(&buf, 0, "✕ 1")[0].fg, Color::Red);
-    assert_eq!(cells_of(&buf, 0, "● 1")[0].fg, Color::Green);
-    assert!(
-        cells_of(&buf, 0, "1 waiting")
-            .iter()
-            .all(|c| c.fg == Color::Reset)
-    );
+    // glyph and count carry the status colour (as agent-deck's), the words
+    // the default one; nothing bold (changed deliberately: the glyphs of
+    // waiting and error were bold, the counts in the default colour)
+    for (count, c) in [
+        ("◐ 1", Color::Yellow),
+        ("✕ 1", Color::Red),
+        ("● 1", Color::Green),
+        ("○ 1", Color::Reset),
+        ("■ 1", Color::DarkGray),
+    ] {
+        for row in [0, 1] {
+            let cells = cells_of(&buf, row, count);
+            assert!(
+                cells
+                    .iter()
+                    .all(|x| x.fg == c && !x.modifier.contains(Modifier::BOLD)),
+                "{count} on row {row}: {cells:?}"
+            );
+        }
+    }
+    for word in [" waiting", " error", " running", " idle", " stopped"] {
+        assert!(
+            cells_of(&buf, 0, word)
+                .iter()
+                .all(|c| c.fg == Color::Reset && c.modifier.is_empty()),
+            "{word}"
+        );
+    }
     // chips: "All" is active (reverse video), the others are not
     let chips = &lines[1];
     assert!(chips.contains(" All 5 "), "{chips}");
@@ -849,12 +868,19 @@ fn collapsed_groups_keep_their_status_badges() {
     assert!(s.contains("State         collapsed"), "{s}");
     assert!(s.contains("◐ api-tests"), "{s}");
     assert!(s.contains("expand"), "{s}");
-    // on a not-selected row the badges keep their colours
+    // on a not-selected row the badges keep their colours (glyph and
+    // count, never bold: agent-deck's group summary)
     key(&mut app, KeyCode::Up);
     let buf = draw(&app, 100, 30);
     let y = row_of(&buf, "▸ work (3)");
-    assert_eq!(cells_of(&buf, y, "◐1")[0].fg, Color::Yellow);
-    assert_eq!(cells_of(&buf, y, "●1")[0].fg, Color::Green);
+    for (badge, c) in [("◐1", Color::Yellow), ("●1", Color::Green)] {
+        assert!(
+            cells_of(&buf, y, badge)
+                .iter()
+                .all(|x| x.fg == c && !x.modifier.contains(Modifier::BOLD)),
+            "{badge}"
+        );
+    }
 }
 
 #[test]
@@ -902,19 +928,44 @@ fn the_selection_is_a_bar_that_keeps_the_glyph_colour() {
             );
         }
     }
-    // waiting and error titles are bold, others not
-    let y = row_of(&buf, "api-tests");
+    // the selected title is bold in the bar (agent-deck's), whatever its
+    // status ("api" runs; an idle one below)
     assert!(
-        cells_of(&buf, y, "api-tests")
+        cells_of(&buf, y, "api ")[..3]
             .iter()
             .all(|c| c.modifier.contains(Modifier::BOLD))
     );
-    let y = row_of(&buf, "docs");
+    // titles as agent-deck draws them: bold while working or waiting,
+    // underlined after an error, others plain (changed deliberately: the
+    // titles were bold for waiting and error)
+    key(&mut app, KeyCode::Down); // api-tests
+    key(&mut app, KeyCode::Down); // a really long … (idle)
+    let buf = draw(&app, 100, 30);
+    let sel = row_of(&buf, "▶");
     assert!(
-        cells_of(&buf, y, "docs")
+        cells_of(&buf, sel, "a really")
             .iter()
-            .all(|c| !c.modifier.contains(Modifier::BOLD))
+            .all(|c| c.modifier.contains(Modifier::REVERSED | Modifier::BOLD))
     );
+    for (title, m) in [
+        ("api ", Modifier::BOLD),
+        ("api-tests", Modifier::BOLD),
+        ("日本語", Modifier::UNDERLINED),
+        ("docs", Modifier::empty()),
+    ] {
+        let y = row_of(&buf, title);
+        assert_ne!(y, sel, "{title}");
+        // (the letters: not the space, not the cells a wide one covers)
+        let cells = cells_of(&buf, y, title);
+        let letters = cells.iter().filter(|c| !c.symbol().trim().is_empty());
+        assert!(
+            letters
+                .clone()
+                .all(|c| c.modifier == m && c.fg == Color::Reset),
+            "{title}: {cells:?}"
+        );
+        assert!(letters.count() >= 3, "{title}");
+    }
 }
 
 /// The text of a part of the screen, row by row.
@@ -2670,6 +2721,390 @@ fn agent_deck_selection_chips_and_names() {
     let buf = draw(&app, 120, 35);
     let r = popup_rect(&buf).unwrap();
     assert_eq!(buf[(r.x, r.y)].fg, RED);
+}
+
+/// Cells of `needle` in the list (left of the divider; the first row that
+/// has it there).
+fn list_cells<'b>(buf: &'b Buffer, needle: &str) -> Vec<&'b ratatui::buffer::Cell> {
+    for (y, line) in text(buf).iter().enumerate() {
+        let list = &line[..line.rfind('│').unwrap_or(line.len())];
+        if let Some(start) = list.find(needle) {
+            let x0 = width(&line[..start]);
+            let y = u16::try_from(y).unwrap();
+            return (0..width(needle))
+                .map(|i| &buf[(u16::try_from(x0 + i).unwrap(), y)])
+                .collect();
+        }
+    }
+    panic!("{needle:?} not in the list:\n{}", screen(buf))
+}
+
+/// The cells of `cells` that show a letter or a glyph (not a space, not a
+/// cell a wide character covers).
+fn inked(cells: Vec<&ratatui::buffer::Cell>) -> Vec<&ratatui::buffer::Cell> {
+    let out: Vec<_> = cells
+        .into_iter()
+        .filter(|c| !c.symbol().trim().is_empty())
+        .collect();
+    assert!(!out.is_empty());
+    out
+}
+
+/// The row of the preview that has `needle` right of the divider.
+fn preview_row(buf: &Buffer, needle: &str) -> u16 {
+    let y = text(buf)
+        .iter()
+        .position(|l| l.rfind('│').is_some_and(|d| l[d..].contains(needle)))
+        .unwrap_or_else(|| panic!("{needle:?} not in the preview:\n{}", screen(buf)));
+    u16::try_from(y).unwrap()
+}
+
+/// The text roles as agent-deck has them, in both themes: a counted status
+/// in its colour (the header, the chips, a group's summary), titles by
+/// status, the preview's title, labels, values, notes and hints, the
+/// footer's labels. The terminal theme keeps its words in the default
+/// colour (coloured words are hard to read on light themes).
+#[test]
+fn text_roles_follow_agent_deck_in_both_themes() {
+    use crate::tui::theme::tokyo_night as tn;
+    fn select(app: &mut App, pick: impl Fn(&App, &Row) -> bool) {
+        app.selected = app.rows.iter().position(|r| pick(app, r)).unwrap();
+        app.update(Msg::Tick, now());
+    }
+    fn title_is(t: &'static str) -> impl Fn(&App, &Row) -> bool {
+        move |a, r| match r {
+            Row::Session { index, .. } => a.sessions[*index].title.starts_with(t),
+            Row::Group { .. } => false,
+        }
+    }
+    let none = Modifier::empty();
+    let (bold, italic) = (Modifier::BOLD, Modifier::ITALIC);
+    for theme in Theme::ALL {
+        let deck = theme == Theme::AgentDeck;
+        let c = |d: Color, t: Color| if deck { d } else { t };
+        let text_c = c(tn::TEXT, Color::Reset);
+        let bg = c(tn::BG, Color::Reset);
+        // secondary text: agent-deck's dim (lighter, for contrast); faint
+        // in the terminal theme
+        let (dim, faint) = if deck {
+            (tn::TEXT_SECONDARY, none)
+        } else {
+            (Color::Reset, Modifier::DIM)
+        };
+        let muted = c(tn::BORDER, Color::DarkGray);
+        let (yellow, green, red) = (
+            c(tn::YELLOW, Color::Yellow),
+            c(tn::GREEN, Color::Green),
+            c(tn::RED, Color::Red),
+        );
+        let mut app = sample_app((140, 35));
+        app.settings.theme = theme;
+        let name = theme.name();
+
+        // the header and the chips, the selection on a group without
+        // badges ("personal"): every session row and "work" unselected
+        select(
+            &mut app,
+            |_, r| matches!(r, Row::Group { name: Some(n), .. } if n == "personal"),
+        );
+        let buf = draw(&app, 140, 35);
+        let is = |cells: Vec<&ratatui::buffer::Cell>, fg: Color, m: Modifier, what: &str| {
+            for x in inked(cells) {
+                assert_eq!((x.fg, x.modifier), (fg, m), "{name} {what}: {x:?}");
+            }
+        };
+        // glyph and count in one colour, idle in the text colour; the word
+        // too in agent-deck (the default colour in the terminal theme)
+        for (count, word, cc, wc) in [
+            ("◐ 1", " waiting", yellow, c(tn::YELLOW, Color::Reset)),
+            ("● 1", " running", green, c(tn::GREEN, Color::Reset)),
+            ("○ 1", " idle", text_c, text_c),
+            ("✕ 1", " error", red, c(tn::RED, Color::Reset)),
+            (
+                "■ 1",
+                " stopped",
+                c(tn::TEXT_SECONDARY, Color::DarkGray),
+                dim,
+            ),
+        ] {
+            is(cells_of(&buf, 0, count), cc, none, count);
+            is(cells_of(&buf, 0, word), wc, none, word);
+            is(cells_of(&buf, 1, count), cc, none, count);
+            let fill = c(tn::SURFACE, Color::Reset);
+            assert!(cells_of(&buf, 1, count).iter().all(|x| x.bg == fill));
+        }
+        // the separators are decoration
+        is(cells_of(&buf, 0, " · "), muted, none, "separator");
+
+        // list rows: titles in the text colour, bold while working or
+        // waiting, underlined after an error; the tool in its colour
+        for (title, m) in [
+            ("api ", bold),
+            ("api-tests", bold),
+            ("a really", none),
+            ("日本語", Modifier::UNDERLINED),
+            ("docs", none),
+        ] {
+            for x in inked(list_cells(&buf, title)) {
+                assert_eq!((x.fg, x.bg, x.modifier), (text_c, bg, m), "{name} {title}");
+            }
+        }
+        is(
+            list_cells(&buf, "claude"),
+            c(tn::ORANGE, Color::Magenta),
+            none,
+            "tool",
+        );
+        // a group: the name bold (cyan in agent-deck), the count in the
+        // text colour, its summary in the status colours
+        is(
+            list_cells(&buf, "work"),
+            c(tn::CYAN, Color::Blue),
+            bold,
+            "group",
+        );
+        is(list_cells(&buf, "(3)"), text_c, none, "group count");
+        is(list_cells(&buf, "◐1"), yellow, none, "group summary");
+        is(list_cells(&buf, "●1"), green, none, "group summary");
+
+        // the selected title is bold in the bar, whatever its status
+        select(&mut app, title_is("a really"));
+        let buf = draw(&app, 140, 35);
+        let (bar_fg, bar_bg, bar_m) = if deck {
+            (tn::BG, tn::ACCENT, bold)
+        } else {
+            (Color::Reset, Color::Reset, bold | Modifier::REVERSED)
+        };
+        for x in inked(list_cells(&buf, "a really")) {
+            assert_eq!((x.fg, x.bg, x.modifier), (bar_fg, bar_bg, bar_m), "{name}");
+        }
+        // the preview's title in the heading style, an idle status after it
+        // dim, never bold
+        let y = app.areas().preview.unwrap().header.y;
+        is(
+            preview_cells(&buf, y, "a really"),
+            c(tn::ACCENT, Color::Blue),
+            bold,
+            "preview title",
+        );
+        is(
+            preview_cells(&buf, y, "○"),
+            c(tn::DIM, Color::Reset),
+            none,
+            "badge glyph",
+        );
+        is(preview_cells(&buf, y, " idle"), dim, faint, "badge word");
+
+        // a running session's preview: labels and values in the text
+        // colour, the status in its colour and bold, notes dim, hints
+        // slanted, the section heading bold
+        select(&mut app, title_is("api"));
+        let buf = draw(&app, 140, 35);
+        let y = app.areas().preview.unwrap().header.y;
+        is(preview_cells(&buf, y, "●"), green, none, "badge glyph");
+        is(
+            preview_cells(&buf, y, " running"),
+            c(tn::GREEN, Color::Reset),
+            none,
+            "badge word",
+        );
+        let row = |label: &str| preview_row(&buf, &format!(" {label} "));
+        for label in [
+            "Status",
+            "Path",
+            "Group",
+            "Tool",
+            "Account",
+            "Session",
+            "Conversation",
+            "Activity",
+            "Family",
+        ] {
+            is(preview_cells(&buf, row(label), label), text_c, none, label);
+        }
+        let ys = row("Status");
+        is(preview_cells(&buf, ys, "●"), green, bold, "status glyph");
+        is(
+            preview_cells(&buf, ys, " running"),
+            c(tn::GREEN, Color::Reset),
+            bold,
+            "status word",
+        );
+        is(preview_cells(&buf, ys, "1m ago"), dim, faint, "status age");
+        is(preview_cells(&buf, ys, " · "), muted, none, "separator");
+        is(
+            preview_cells(&buf, row("Path"), "~/code/api"),
+            text_c,
+            none,
+            "path",
+        );
+        is(
+            preview_cells(&buf, row("Group"), "work "),
+            text_c,
+            none,
+            "group",
+        );
+        let yt = row("Tool");
+        is(
+            preview_cells(&buf, yt, "claude "),
+            c(tn::ORANGE, Color::Magenta),
+            none,
+            "tool",
+        );
+        is(
+            preview_cells(&buf, yt, "claude 200×50"),
+            dim,
+            faint,
+            "pane size",
+        );
+        is(
+            preview_cells(&buf, row("Account"), "work"),
+            text_c,
+            none,
+            "account",
+        );
+        let yi = row("Session");
+        is(preview_cells(&buf, yi, "a1 "), text_c, none, "id");
+        is(preview_cells(&buf, yi, "tmux as-a1"), text_c, none, "tmux");
+        is(
+            preview_cells(&buf, row("Conversation"), "none yet"),
+            dim,
+            faint | italic,
+            "conversation",
+        );
+        let yo = preview_row(&buf, "Output ");
+        is(preview_cells(&buf, yo, "Output"), text_c, bold, "heading");
+        is(preview_cells(&buf, yo, "live"), dim, faint, "rule note");
+        is(
+            preview_cells(&buf, preview_row(&buf, "capturing…"), "capturing…"),
+            dim,
+            faint | italic,
+            "body hint",
+        );
+
+        // the footer: labels in the text colour, the app's (keys, quit)
+        // dim; the group separators decoration
+        let f = buf.area.height - 1;
+        is(cells_of(&buf, f, " attach"), text_c, none, "footer label");
+        is(cells_of(&buf, f, " keys"), dim, faint, "keys label");
+        is(cells_of(&buf, f, " quit"), dim, faint, "quit label");
+        is(cells_of(&buf, f, "│"), muted, none, "footer separator");
+
+        // a waiting one without an account: "default" is a stand-in
+        select(&mut app, title_is("api-tests"));
+        let buf = draw(&app, 140, 35);
+        let ya = preview_row(&buf, " Account ");
+        is(
+            preview_cells(&buf, ya, "default"),
+            dim,
+            faint | italic,
+            "default account",
+        );
+        // an error: the status bold in red, "(ungrouped)" a stand-in
+        select(&mut app, title_is("日本語"));
+        let buf = draw(&app, 140, 35);
+        let ys = preview_row(&buf, " Status ");
+        is(preview_cells(&buf, ys, "✕"), red, bold, "error glyph");
+        is(
+            preview_cells(&buf, ys, " error"),
+            c(tn::RED, Color::Reset),
+            bold,
+            "error word",
+        );
+        is(
+            preview_cells(&buf, preview_row(&buf, " Group "), "(ungrouped)"),
+            dim,
+            faint | italic,
+            "ungrouped",
+        );
+        // a stopped one: the status not bold, dim after the title
+        select(&mut app, title_is("docs"));
+        let buf = draw(&app, 140, 35);
+        let ys = preview_row(&buf, " Status ");
+        let stopped_glyph = c(tn::DIM, Color::DarkGray);
+        is(
+            preview_cells(&buf, ys, "■"),
+            stopped_glyph,
+            none,
+            "stopped glyph",
+        );
+        is(
+            preview_cells(&buf, ys, " stopped"),
+            dim,
+            none,
+            "stopped word",
+        );
+        let y = app.areas().preview.unwrap().header.y;
+        is(
+            preview_cells(&buf, y, "■"),
+            stopped_glyph,
+            none,
+            "badge glyph",
+        );
+        is(preview_cells(&buf, y, " stopped"), dim, faint, "badge word");
+    }
+}
+
+/// Meta text as agent-deck draws it, in both themes: the rows scrolled off
+/// the list ("+3 above") dim, a group's member ages dim, stand-ins for what
+/// is not there ("No session selected", "No sessions in this group")
+/// slanted.
+#[test]
+fn meta_text_is_dim_and_stand_ins_slanted_in_both_themes() {
+    use crate::tui::theme::tokyo_night as tn;
+    for theme in Theme::ALL {
+        let deck = theme == Theme::AgentDeck;
+        let (dim, faint) = if deck {
+            (tn::TEXT_SECONDARY, Modifier::empty())
+        } else {
+            (Color::Reset, Modifier::DIM)
+        };
+        let name = theme.name();
+        let check = |cells: Vec<&ratatui::buffer::Cell>, m: Modifier, what: &str| {
+            for x in inked(cells) {
+                assert_eq!((x.fg, x.modifier), (dim, faint | m), "{name} {what}");
+            }
+        };
+        // a list longer than the pane, scrolled to its middle
+        let sessions: Vec<Session> = (0..30)
+            .map(|i| sess(&format!("s{i}"), &format!("s-{i}"), None, Status::Idle))
+            .collect();
+        let mut app = app_with(sessions, vec![], (120, 20));
+        app.settings.theme = theme;
+        app.selected = 15;
+        app.update(Msg::Tick, now());
+        let buf = draw(&app, 120, 20);
+        let t = app.areas().titles.unwrap().y;
+        let line = &text(&buf)[usize::from(t)];
+        for arrow in ['↑', '↓'] {
+            let n: String = line[line.find(arrow).unwrap()..]
+                .chars()
+                .take_while(|c| *c == arrow || c.is_ascii_digit())
+                .collect();
+            check(cells_of(&buf, t, &n), Modifier::empty(), "scroll");
+        }
+        // a group's members: the age after the status dim
+        let mut app = sample_app((140, 35));
+        app.settings.theme = theme;
+        key(&mut app, KeyCode::Down); // the work header
+        let buf = draw(&app, 140, 35);
+        let y = preview_row(&buf, "api-tests");
+        let line = &text(&buf)[usize::from(y)];
+        let age = line.split_whitespace().last().unwrap();
+        assert!(line.contains(&format!("waiting · {age}")), "{line}");
+        check(preview_cells(&buf, y, age), Modifier::empty(), "member age");
+        // nothing to show: slanted
+        for (groups, says) in [
+            (vec![], "No session selected."),
+            (vec![group("g")], "No sessions in this group."),
+        ] {
+            let mut empty = app_with(vec![], groups, (140, 35));
+            empty.settings.theme = theme;
+            let buf = draw(&empty, 140, 35);
+            let y = preview_row(&buf, says);
+            check(preview_cells(&buf, y, says), Modifier::ITALIC, says);
+        }
+    }
 }
 
 /// Cells of `needle` in the preview's part of row `y` (right of the divider).

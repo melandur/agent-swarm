@@ -8,10 +8,12 @@
 //! * `agent-deck` (the default): agent-deck's dark theme, Tokyo Night in
 //!   24-bit colour, drawn on its own background (popups on a lighter
 //!   surface), with agent-deck's roles: accent-blue headings, key chips and
-//!   selection bar, cyan group names, status colours on the glyphs, orange
-//!   Claude. Text has a WCAG contrast of at least 4.5 on what it is drawn
-//!   on; only decoration (rules, separators, the logo's unlit dots) and
-//!   status glyphs use the dimmer colours, as in agent-deck.
+//!   selection bar, cyan group names, status colours on the glyphs and on
+//!   counted statuses, orange Claude, titles bold while a session works or
+//!   waits and underlined after an error, hints in italics. Text has a WCAG
+//!   contrast of at least 4.5 on what it is drawn on; only decoration
+//!   (rules, separators, the logo's unlit dots) and status glyphs use the
+//!   dimmer colours, as in agent-deck.
 //! * `terminal`: only the terminal's own ANSI palette and modifiers — never
 //!   RGB or 256-colour indices, no background — so the UI follows the
 //!   terminal theme. Within that palette only colours that read on both
@@ -211,10 +213,14 @@ pub struct Palette {
     pub chip_status: [Color; 6],
     /// Status glyphs, per status ([`status_index`]).
     pub status: [Color; 6],
-    /// A status glyph with its count ("◐2"; the count is text).
+    /// A status counted, glyph and count ("● 2", "◐2"; the count is text):
+    /// the header's counts, the filter chips', a group's.
     pub status_count: [Color; 6],
     /// A status named in words, per status ([`status_index`]).
     pub status_label: [Style; 6],
+    /// A status named after a title (the preview's): quieter than the
+    /// title, the quiet statuses (idle, stopped) dim.
+    pub status_badge: [Style; 6],
     pub error: Style,
     /// An error message in a dialog or the preview.
     pub error_text: Style,
@@ -319,6 +325,15 @@ pub static TERMINAL: Palette = {
         status,
         status_count: status,
         status_label: [plain; 6],
+        // the default colour, the quiet statuses faint (as secondary text)
+        status_badge: [
+            plain,
+            plain,
+            plain,
+            plain.add_modifier(Modifier::DIM),
+            plain.add_modifier(Modifier::DIM),
+            plain,
+        ],
         error: bold(Color::Red),
         error_text: fg(Color::Red),
         warn: bold(Color::Yellow),
@@ -379,12 +394,23 @@ pub static AGENT_DECK: Palette = {
         // starting, running, waiting, idle, stopped, error
         chip_status: [YELLOW, GREEN, YELLOW, TEXT_SECONDARY, TEXT_SECONDARY, RED],
         status: [YELLOW, GREEN, YELLOW, DIM, DIM, RED],
-        status_count: [YELLOW, GREEN, YELLOW, TEXT_SECONDARY, TEXT_SECONDARY, RED],
+        // agent-deck draws a counted status ("● 2 running", "○ 24") in one
+        // colour, glyph included, idle in the text colour
+        status_count: [YELLOW, GREEN, YELLOW, TEXT, TEXT_SECONDARY, RED],
         status_label: [
             fg(YELLOW),
             fg(GREEN),
             fg(YELLOW),
             fg(TEXT),
+            fg(TEXT_SECONDARY),
+            fg(RED),
+        ],
+        // after the preview's title agent-deck dims idle and stopped
+        status_badge: [
+            fg(YELLOW),
+            fg(GREEN),
+            fg(YELLOW),
+            fg(TEXT_SECONDARY),
             fg(TEXT_SECONDARY),
             fg(RED),
         ],
@@ -497,7 +523,8 @@ pub fn logo(s: Status, lit: bool) -> Style {
     }
 }
 
-/// Statuses that need the user: drawn bold everywhere.
+/// Statuses that need the user: their glyphs in the list and their words
+/// are drawn bold.
 pub fn needs_attention(s: Status) -> bool {
     matches!(s, Status::Waiting | Status::Error)
 }
@@ -516,10 +543,17 @@ pub fn status_style(s: Status) -> Style {
     emphasis(s, Style::new().fg(status_color(s)))
 }
 
-/// A status glyph with its count ("◐2"): [`status_style`] in a colour that
-/// also reads as text.
+/// A status glyph in its colour, never bold (where the words next to it
+/// carry the weight: the preview's title and Status row).
+pub fn status_glyph(s: Status) -> Style {
+    Style::new().fg(status_color(s))
+}
+
+/// A status counted, glyph and count ("● 2", "◐2"): the header's counts,
+/// the filter chips', a group's, as agent-deck draws them (in a colour that
+/// also reads as text, never bold).
 pub fn status_count(s: Status) -> Style {
-    emphasis(s, Style::new().fg(palette().status_count[status_index(s)]))
+    Style::new().fg(palette().status_count[status_index(s)])
 }
 
 /// A status named in words ("2 running"). The default colour in the
@@ -531,6 +565,23 @@ pub fn status_label(s: Status) -> Style {
 /// [`status_label`], bold when the status wants the user.
 pub fn status_word(s: Status) -> Style {
     emphasis(s, status_label(s))
+}
+
+/// A status named after a title (the preview's "○ idle"): the quiet
+/// statuses dim, never bold (the title is the line's emphasis).
+pub fn status_badge(s: Status) -> Style {
+    palette().status_badge[status_index(s)]
+}
+
+/// A session's title in the list, as agent-deck draws it: the text colour,
+/// bold while it works or waits, underlined after an error (told apart
+/// without colour; the selection bar keeps the bold only).
+pub fn session_title(s: Status) -> Style {
+    match s {
+        Status::Running | Status::Waiting => text().add_modifier(Modifier::BOLD),
+        Status::Error => text().add_modifier(Modifier::UNDERLINED),
+        Status::Starting | Status::Idle | Status::Stopped => text(),
+    }
 }
 
 /// The whole frame, before anything is drawn on it (agent-deck paints its
@@ -620,6 +671,13 @@ pub fn faint() -> Style {
 /// only carrier of something essential.
 pub fn secondary() -> Style {
     palette().secondary
+}
+
+/// A hint or a stand-in for a value ("none yet", "capturing…", what a
+/// start would do): [`secondary`] and slanted, as agent-deck writes its
+/// hints in italics.
+pub fn hint() -> Style {
+    secondary().add_modifier(Modifier::ITALIC)
 }
 
 /// Section titles, the app name, the preview's title.
@@ -792,6 +850,7 @@ pub(crate) fn colours(p: &Palette) -> Vec<Color> {
         status,
         status_count,
         status_label,
+        status_badge,
         error,
         error_text,
         warn,
@@ -848,6 +907,7 @@ pub(crate) fn colours(p: &Palette) -> Vec<Color> {
         *prompt_warn,
     ];
     styles.extend(status_label);
+    styles.extend(status_badge);
     styles.extend(popup_border);
     styles.extend(popup_title);
     let mut out: Vec<Color> = styles

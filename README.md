@@ -533,8 +533,9 @@ default to it, `recover` is limited to it).
   expanded, `▸` collapsed, remembered in the database), sessions hanging off
   them as a tree (`├─`, `└─`, children under their parent). A row shows the
   status glyph (agent-deck's: `⟳` starting, `●` running, `◐` waiting, `○`
-  idle, `■` stopped, `✕` error), the title (bold when the session waits or
-  failed), why it waits or how it died, and the tool at the row's end
+  idle, `■` stopped, `✕` error), the title (bold when the session works or
+  waits, underlined after an error, as agent-deck draws it), why it waits
+  or how it died, and the tool at the row's end
   (narrow rows shorten the title first; the times are in the preview). The
   selection is a bar (reverse video in the `terminal` theme) with a `▶` in
   the gutter; archived sessions are italic. The title says how many
@@ -713,11 +714,20 @@ still applies until the TUI exits and the error is shown.
   24-bit colour, with agent-deck's roles. The TUI paints its own
   background (`#1a1b26`; popups on `#24283b`): accent blue (`#7aa2f7`) for
   the app name, section titles, the preview's title, key chips, the active
-  filter chip and the selection bar (dark text on it); cyan group names;
-  status colours on the glyphs and status words (green running, yellow
-  waiting and starting, red error, grey idle and stopped); filter chips
-  with sessions on the surface colour, the active one filled in its status
-  colour; tool names orange for Claude; purple tool and cyan group chips
+  filter chip and the selection bar (dark text on it, the selected title
+  bold); cyan group names; status colours on the glyphs and status words
+  (green running, yellow waiting and starting, red error, grey idle and
+  stopped); a counted status in one colour, glyph, count and word ("● 2
+  running" in the header, "● 2" on the filter chips and after a group's
+  name; idle in the text colour); session titles bold while the session
+  works or waits and underlined after an error; filter chips with sessions
+  on the surface colour, the active one filled in its status colour; tool
+  names orange for Claude; in the preview the status after the title dim
+  for idle and stopped, the Status row's status in its colour and bold
+  (unless stopped or archived), labels and values in the text colour,
+  secondary notes (times, the pane's size) dim, hints and stand-ins ("none
+  yet", "capturing…") in italics; the footer's labels in the text colour,
+  `keys` and `quit` dim; purple tool and cyan group chips
   in the preview; purple frames for prompts and the keybinding screen,
   green for new sessions, yellow for questions, red for deleting; rules
   and separators in `#414868`, the logo's unlit dots in `#565f89`. Behind a popup the screen is drawn in
@@ -729,7 +739,11 @@ still applies until the TUI exits and the error is shown.
 * **`terminal`**: only the terminal's own palette (no RGB, no 256-colour
   indices) and its own background, so the UI follows the terminal theme;
   only colours that read on dark and light backgrounds; the selection and
-  chips in reverse video, the logo's unlit dots dark grey. Behind a popup the screen is dim; fields are
+  chips in reverse video, the logo's unlit dots dark grey. Counted
+  statuses have their glyph and count in the status colour, their words
+  in the default colour; titles, notes and hints have the same weights,
+  underlines and italics as in `agent-deck`, dim where it uses its dim
+  grey. Behind a popup the screen is dim; fields are
   underlined, the focused one in reverse video.
 
 The TUI falls back to `terminal` when **`NO_COLOR`** is set (and non-empty)
@@ -741,8 +755,9 @@ included; the selection (reverse video) and the status glyphs remain.
 
 Pane previews keep the colours of the captured pane; in `agent-deck` its
 default colours are the theme's text and background. In every theme
-nothing relies on colour alone: one glyph per status, bold for sessions
-that want you, the `▶` marker on the selection.
+nothing relies on colour alone: one glyph per status, bold titles for
+sessions that work or wait and underlined ones after an error, the `▶`
+marker on the selection.
 
 ## Death records
 

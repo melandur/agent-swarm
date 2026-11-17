@@ -20,7 +20,7 @@ use crate::tui::keys::Cmd;
 use crate::tui::layout::Areas;
 use crate::tui::rows::{Counts, Row, count_statuses, status_index};
 use crate::tui::text::{truncate, width};
-use crate::tui::theme::{self, glyph, status_style};
+use crate::tui::theme::{self, glyph};
 
 const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
 
@@ -95,7 +95,9 @@ fn brand(app: &App, with_filters: bool, logo: Option<&Counts>) -> Spans<'static>
     s
 }
 
-/// Counts per status: "◐ 2 waiting · ● 3 running" or compact "◐2 ●3".
+/// Counts per status: "◐ 2 waiting · ● 3 running" or compact "◐2 ●3",
+/// each in its status colour as agent-deck draws them (the words in the
+/// theme's colour for status words).
 fn count_spans(app: &App, counts: &Counts, full: bool) -> Spans<'static> {
     let mut s = Spans::default();
     if !app.loaded {
@@ -111,8 +113,8 @@ fn count_spans(app: &App, counts: &Counts, full: bool) -> Spans<'static> {
             s.push(if full { " · " } else { " " }, theme::muted());
         }
         if full {
-            s.push(glyph(st), status_style(st));
-            s.push(format!(" {n} {st}"), theme::status_label(st));
+            s.push(format!("{} {n}", glyph(st)), theme::status_count(st));
+            s.push(format!(" {st}"), theme::status_label(st));
         } else {
             s.push(format!("{}{n}", glyph(st)), theme::status_count(st));
         }
@@ -261,14 +263,15 @@ fn chips_line(app: &App, counts: &Counts, w: usize) -> Line<'static> {
                 theme::active_chip(Some(st)),
             ),
             Some(st) => {
+                // glyph and count in the status colour (agent-deck's pills)
                 let (lead, gs, ns) = if n == 0 {
                     (theme::text(), theme::faint(), theme::faint())
                 } else {
                     let chip = theme::filter_chip;
                     (
                         chip(theme::text()),
-                        chip(status_style(st)),
-                        chip(theme::text()),
+                        chip(theme::status_count(st)),
+                        chip(theme::status_count(st)),
                     )
                 };
                 s.push(" ", lead);
@@ -368,11 +371,12 @@ pub(super) fn render_titles(app: &App, f: &mut Frame<'_>, a: &Areas) {
     if h > 0 && app.rows.len() > h {
         let scroll = list_scroll(app, h);
         let below = app.rows.len().saturating_sub(scroll + h);
+        // dim, as agent-deck's "+3 above" / "+16 below"
         if scroll > 0 {
-            more.push(format!(" ↑{scroll}"), theme::text());
+            more.push(format!(" ↑{scroll}"), theme::secondary());
         }
         if below > 0 {
-            more.push(format!(" ↓{below}"), theme::text());
+            more.push(format!(" ↓{below}"), theme::secondary());
         }
         more.push(" ", theme::text());
     }
@@ -549,9 +553,16 @@ fn hint_width(h: &Hint) -> usize {
     width(&h.key) + 2 + 1 + width(h.label)
 }
 
-fn push_hint(s: &mut Spans<'static>, key: &str, label: &str) {
+/// A key cap and its label: in the text colour, the app's (keys, quit) dim
+/// as agent-deck's navigation and quit hints at the right edge.
+fn push_hint(s: &mut Spans<'static>, key: &str, label: &str, group: Group) {
     s.push(format!(" {key} "), theme::key_chip());
-    s.push(format!(" {label}"), theme::text());
+    let style = if group == Group::App {
+        theme::secondary()
+    } else {
+        theme::text()
+    };
+    s.push(format!(" {label}"), style);
 }
 
 /// Cells the hints in `shown` need in a line: a margin at each edge, the
@@ -607,7 +618,7 @@ fn hints_line(app: &App, w: usize) -> Line<'static> {
             Some(_) => side.push(GROUP_SEP, theme::muted()),
         }
         last = Some(h.group);
-        push_hint(side, &h.key, h.label);
+        push_hint(side, &h.key, h.label, h.group);
     }
     // The app group (with its separator) sits at the right edge.
     let mut line = Spans::default();
@@ -627,7 +638,7 @@ fn message_line(app: &App, msg: Spans<'static>, w: usize) -> Line<'static> {
             if right.width > 0 {
                 right.push(GAP, theme::text());
             }
-            push_hint(&mut right, &k, label);
+            push_hint(&mut right, &k, label, Group::App);
         }
     }
     let mut s = Spans::default();

@@ -134,7 +134,11 @@ fn the_terminal_theme_is_what_the_tui_always_drew() {
                 st
             }
         );
-        assert_eq!(status_count(s), status_style(s));
+        // a counted status ("● 2", agent-deck's): the status colour, never
+        // bold (changed deliberately: the counts were bold for waiting and
+        // error); so is a glyph next to words that carry the weight
+        assert_eq!(status_count(s), st);
+        assert_eq!(status_glyph(s), st);
         // words about a status: the default colour, bold when it wants the user
         assert_eq!(status_label(s), Style::new());
         assert_eq!(
@@ -145,6 +149,25 @@ fn the_terminal_theme_is_what_the_tui_always_drew() {
                 Style::new()
             }
         );
+        // after a title: the default colour, the quiet statuses faint
+        let quiet = matches!(s, Status::Idle | Status::Stopped);
+        assert_eq!(
+            status_badge(s),
+            if quiet {
+                Style::new().add_modifier(Modifier::DIM)
+            } else {
+                Style::new()
+            }
+        );
+        // a title in the list: bold while it works or waits, underlined
+        // after an error (changed deliberately, as agent-deck: the titles
+        // were bold for waiting and error)
+        let title = match s {
+            Status::Running | Status::Waiting => Modifier::BOLD,
+            Status::Error => Modifier::UNDERLINED,
+            Status::Starting | Status::Idle | Status::Stopped => Modifier::empty(),
+        };
+        assert_eq!(session_title(s), Style::new().add_modifier(title));
     }
     assert_eq!(text(), Style::new());
     assert_eq!(base(), Style::new());
@@ -155,6 +178,11 @@ fn the_terminal_theme_is_what_the_tui_always_drew() {
     assert_eq!(faint(), muted());
     assert_eq!(faint(), status_style(Status::Stopped));
     assert_eq!(secondary(), Style::new().add_modifier(Modifier::DIM));
+    // hints: faint and slanted (added with agent-deck's italic hints)
+    assert_eq!(
+        hint(),
+        Style::new().add_modifier(Modifier::DIM | Modifier::ITALIC)
+    );
     for s in [heading(), section(), expander(), key(), marker()] {
         assert_eq!(s, blue_bold);
     }
@@ -280,6 +308,7 @@ fn agent_deck_text_has_enough_contrast() {
     let mut on_any: Vec<(String, Color)> = vec![
         ("text".into(), fg_of(text())),
         ("secondary".into(), fg_of(secondary())),
+        ("hint".into(), fg_of(hint())),
         ("faint".into(), fg_of(faint())),
         ("heading".into(), fg_of(heading())),
         ("section".into(), fg_of(section())),
@@ -297,6 +326,8 @@ fn agent_deck_text_has_enough_contrast() {
     for s in STATUSES {
         on_any.push((format!("{s} label"), fg_of(status_label(s))));
         on_any.push((format!("{s} count"), fg_of(status_count(s))));
+        on_any.push((format!("{s} badge"), fg_of(status_badge(s))));
+        on_any.push((format!("{s} title"), fg_of(session_title(s))));
     }
     for kind in [Popup::Plain, Popup::Create, Popup::Confirm, Popup::Danger] {
         on_any.push((format!("{kind:?} title"), fg_of(popup_title(kind))));
@@ -331,6 +362,15 @@ fn agent_deck_text_has_enough_contrast() {
     // the filter chips that have sessions: text and glyphs on the fill
     let fill = filter_chip(text()).bg.unwrap();
     check("filter chip", fg_of(text()), fill, 4.5);
+    // (their counts in the status colour)
+    for s in STATUSES {
+        check(
+            &format!("{s} chip count"),
+            fg_of(status_count(s)),
+            fill,
+            4.5,
+        );
+    }
     // the key chip on the bar is told apart from the bar
     assert_ne!(key_chip_in_bar().bg, bar.bg);
     // popups: the fields' text and placeholders on their fills, labels on
@@ -461,6 +501,50 @@ fn agent_deck_roles_are_agent_decks() {
     assert_eq!(status_color(Status::Idle), DIM);
     assert_eq!(status_color(Status::Stopped), DIM);
     assert_eq!(status_color(Status::Error), RED);
+    // a counted status in one colour ("● 2 running", "○ 24"): idle in the
+    // text colour, stopped in agent-deck's dim (the secondary text colour
+    // here, for contrast); never bold
+    for (s, c) in STATUSES
+        .into_iter()
+        .zip([YELLOW, GREEN, YELLOW, TEXT, TEXT_SECONDARY, RED])
+    {
+        assert_eq!(status_count(s), Style::new().fg(c), "{s}");
+        assert_eq!(status_label(s), Style::new().fg(c), "{s}");
+    }
+    // after the preview's title: idle and stopped dim
+    for (s, c) in
+        STATUSES
+            .into_iter()
+            .zip([YELLOW, GREEN, YELLOW, TEXT_SECONDARY, TEXT_SECONDARY, RED])
+    {
+        assert_eq!(status_badge(s), Style::new().fg(c), "{s}");
+    }
+    // titles: the text colour, bold while working or waiting, underlined
+    // after an error
+    let title = Style::new().fg(TEXT);
+    assert_eq!(session_title(Status::Idle), title);
+    assert_eq!(session_title(Status::Stopped), title);
+    assert_eq!(session_title(Status::Starting), title);
+    assert_eq!(
+        session_title(Status::Running),
+        title.add_modifier(Modifier::BOLD)
+    );
+    assert_eq!(
+        session_title(Status::Waiting),
+        title.add_modifier(Modifier::BOLD)
+    );
+    assert_eq!(
+        session_title(Status::Error),
+        title.add_modifier(Modifier::UNDERLINED)
+    );
+    // hints in italics, in the secondary colour (agent-deck's dim, for
+    // contrast)
+    assert_eq!(
+        hint(),
+        Style::new()
+            .fg(TEXT_SECONDARY)
+            .add_modifier(Modifier::ITALIC)
+    );
     assert_eq!(
         heading(),
         Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
