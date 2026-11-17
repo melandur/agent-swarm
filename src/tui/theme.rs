@@ -12,8 +12,8 @@
 //!   counted statuses, orange Claude, titles bold while a session works or
 //!   waits and underlined after an error, hints in italics. Text has a WCAG
 //!   contrast of at least 4.5 on what it is drawn on; only decoration
-//!   (rules, separators, the logo's unlit dots) and status glyphs use the
-//!   dimmer colours, as in agent-deck.
+//!   (rules, separators) and status glyphs (the header logo's dots among
+//!   them) use the dimmer colours, as in agent-deck.
 //! * `terminal`: only the terminal's own ANSI palette and modifiers — never
 //!   RGB or 256-colour indices, no background — so the UI follows the
 //!   terminal theme. Within that palette only colours that read on both
@@ -198,9 +198,6 @@ pub struct Palette {
     pub key_chip_in_bar: Style,
     /// The selection marker.
     pub marker: Style,
-    /// A dot of the header logo while no session has its status (a lit one
-    /// is in the status colour).
-    pub logo_unlit: Style,
     /// The selection bar (what is in it keeps only bold and italic).
     pub bar: Style,
     /// The text of a chip filled with a colour; `None`: reverse video in
@@ -213,7 +210,7 @@ pub struct Palette {
     pub chip_status: [Color; 6],
     /// Status glyphs, per status ([`status_index`]).
     pub status: [Color; 6],
-    /// A status counted, glyph and count ("● 2", "◐2"; the count is text):
+    /// A status counted, glyph and count ("● 2", "◐ 2"; the count is text):
     /// the header's counts, the filter chips', a group's.
     pub status_count: [Color; 6],
     /// A status named in words, per status ([`status_index`]).
@@ -269,8 +266,6 @@ pub mod tokyo_night {
     pub const TEXT: Color = Color::from_u32(0xc0caf5);
     pub const TEXT_SECONDARY: Color = Color::from_u32(0xa9b1d6);
     pub const DIM: Color = Color::from_u32(0x787c99);
-    /// Tokyo Night's comment colour: an unlit dot of the header logo.
-    pub const COMMENT: Color = Color::from_u32(0x565f89);
     pub const ACCENT: Color = Color::from_u32(0x7aa2f7);
     pub const PURPLE: Color = Color::from_u32(0xbb9af7);
     pub const CYAN: Color = Color::from_u32(0x7dcfff);
@@ -316,7 +311,6 @@ pub static TERMINAL: Palette = {
         key_chip: bold(Color::Blue).add_modifier(Modifier::REVERSED),
         key_chip_in_bar: bold(Color::Blue).add_modifier(Modifier::REVERSED),
         marker: bold(Color::Blue),
-        logo_unlit: fg(Color::DarkGray),
         bar: plain.add_modifier(Modifier::REVERSED),
         chip_text: None,
         chip_fill: plain,
@@ -386,7 +380,6 @@ pub static AGENT_DECK: Palette = {
         key_chip: bold(BG).bg(ACCENT),
         key_chip_in_bar: bold(ACCENT).bg(SURFACE_DARK),
         marker: bold(ACCENT),
-        logo_unlit: fg(COMMENT),
         bar: Style::new().fg(BG).bg(ACCENT),
         chip_text: Some(BG),
         chip_fill: Style::new().bg(SURFACE),
@@ -509,18 +502,16 @@ pub fn status_color(s: Status) -> Color {
 /// keybinding screen), as agent-deck draws it.
 pub const MARKER: &str = "▶";
 
-/// The statuses of the header logo's dots, left to right ("●◐○", their
-/// glyphs, as agent-deck draws it).
+/// The statuses of the header logo's dots, left to right: their glyphs,
+/// as agent-deck draws its logo, drawn a cell apart ("● ◐ ○"; some fonts
+/// draw `◐` wider than its cell, and it would run into the next dot).
 pub const LOGO: [Status; 3] = [Status::Running, Status::Waiting, Status::Idle];
 
-/// A dot of the header logo ([`LOGO`]): lit in the status colour while a
-/// session has the status, else in the theme's unlit colour.
-pub fn logo(s: Status, lit: bool) -> Style {
-    if lit {
-        Style::new().fg(status_color(s))
-    } else {
-        palette().logo_unlit
-    }
+/// A dot of the header logo ([`LOGO`]): a fixed brand mark, always in its
+/// status glyph's colour, whatever the sessions' statuses (the counts next
+/// to it tell which are present).
+pub fn logo(s: Status) -> Style {
+    status_glyph(s)
 }
 
 /// Statuses that need the user: their glyphs in the list and their words
@@ -549,7 +540,7 @@ pub fn status_glyph(s: Status) -> Style {
     Style::new().fg(status_color(s))
 }
 
-/// A status counted, glyph and count ("● 2", "◐2"): the header's counts,
+/// A status counted, glyph and count ("● 2", "◐ 2"): the header's counts,
 /// the filter chips', a group's, as agent-deck draws them (in a colour that
 /// also reads as text, never bold).
 pub fn status_count(s: Status) -> Style {
@@ -841,7 +832,6 @@ pub(crate) fn colours(p: &Palette) -> Vec<Color> {
         key_chip,
         key_chip_in_bar,
         marker,
-        logo_unlit,
         bar,
         chip_text,
         chip_fill,
@@ -888,7 +878,6 @@ pub(crate) fn colours(p: &Palette) -> Vec<Color> {
         *key_chip,
         *key_chip_in_bar,
         *marker,
-        *logo_unlit,
         *bar,
         *chip_fill,
         *error,

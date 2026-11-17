@@ -149,7 +149,10 @@ impl<'a> Spans<'a> {
     }
 
     /// Cut to at most `max` cells (the last span that does not fit is
-    /// truncated with `…`).
+    /// truncated with `…`). A cut never leaves a status glyph against the
+    /// `…` ("■…": a glyph without its count or word says nothing, and some
+    /// fonts draw `◐` wider than its cell, over the next one): the glyph
+    /// goes too.
     fn clip(mut self, max: usize) -> Spans<'a> {
         if self.width <= max {
             return self;
@@ -163,7 +166,24 @@ impl<'a> Spans<'a> {
                 out.push(s);
                 continue;
             }
-            let t = truncate(&s.content, max - used).into_owned();
+            let mut t = truncate(&s.content, max - used).into_owned();
+            if let Some(cut) = t.strip_suffix('…') {
+                if let Some(i) = trailing_glyph(cut) {
+                    // the glyph in the span that is cut
+                    t = format!("{}…", &cut[..i]);
+                } else if let (true, Some(prev)) = (cut.is_empty(), out.last_mut()) {
+                    // the glyph ending the span before
+                    if let Some(i) = trailing_glyph(&prev.content) {
+                        let keep = prev.content[..i].to_string();
+                        used -= cells(&prev.content) - cells(&keep);
+                        if keep.is_empty() {
+                            out.pop();
+                        } else {
+                            prev.content = keep.into();
+                        }
+                    }
+                }
+            }
             used += width(&t);
             out.push(Span::styled(t, s.style));
             break;
@@ -179,7 +199,18 @@ impl<'a> Spans<'a> {
     }
 }
 
-/// Compact per-status badges ("◐1 ●2") for the statuses in `only`.
+/// The byte where the status glyph at the end of `s` starts, if `s` ends
+/// with one.
+fn trailing_glyph(s: &str) -> Option<usize> {
+    Status::ALL
+        .iter()
+        .map(|st| glyph(*st))
+        .find(|g| s.ends_with(g))
+        .map(|g| s.len() - g.len())
+}
+
+/// Compact per-status badges ("◐ 1 ● 2", a cell between glyph and count
+/// as everywhere) for the statuses in `only`.
 fn badges(counts: &Counts, only: &[Status]) -> Spans<'static> {
     let mut out = Spans::default();
     for st in only {
@@ -188,7 +219,7 @@ fn badges(counts: &Counts, only: &[Status]) -> Spans<'static> {
             if out.width > 0 {
                 out.push(" ", theme::text());
             }
-            out.push(format!("{}{n}", glyph(*st)), theme::status_count(*st));
+            out.push(format!("{} {n}", glyph(*st)), theme::status_count(*st));
         }
     }
     out

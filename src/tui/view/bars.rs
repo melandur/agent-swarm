@@ -59,17 +59,17 @@ pub(super) fn render_header(app: &App, f: &mut Frame<'_>, a: &Areas) {
 }
 
 /// "agent-swarm · group", plus the active filters when there is no chips
-/// line to show them; with `logo` (the counts per status) agent-deck's
-/// logo before the name: "●◐○ agent-swarm", each dot lit while a session
-/// has its status (running, waiting, idle).
-fn brand(app: &App, with_filters: bool, logo: Option<&Counts>) -> Spans<'static> {
+/// line to show them; with `logo` agent-deck's logo before the name,
+/// "● ◐ ○ agent-swarm": its dots a cell apart and always in their status
+/// colours (running, waiting, idle), a fixed brand mark.
+fn brand(app: &App, with_filters: bool, logo: bool) -> Spans<'static> {
     let mut s = Spans::default();
     s.push(" ", theme::text());
-    if let Some(counts) = logo {
+    if logo {
         for st in theme::LOGO {
-            s.push(glyph(st), theme::logo(st, counts[status_index(st)] > 0));
+            s.push(glyph(st), theme::logo(st));
+            s.push(" ", theme::text());
         }
-        s.push(" ", theme::text());
     }
     s.push("agent-swarm", theme::heading());
     if let Some(g) = &app.settings.scope_group {
@@ -95,7 +95,7 @@ fn brand(app: &App, with_filters: bool, logo: Option<&Counts>) -> Spans<'static>
     s
 }
 
-/// Counts per status: "◐ 2 waiting · ● 3 running" or compact "◐2 ●3",
+/// Counts per status: "◐ 2 waiting · ● 3 running" or compact "◐ 2 ● 3",
 /// each in its status colour as agent-deck draws them (the words in the
 /// theme's colour for status words).
 fn count_spans(app: &App, counts: &Counts, full: bool) -> Spans<'static> {
@@ -112,11 +112,9 @@ fn count_spans(app: &App, counts: &Counts, full: bool) -> Spans<'static> {
         if s.width > 0 {
             s.push(if full { " · " } else { " " }, theme::muted());
         }
+        s.push(format!("{} {n}", glyph(st)), theme::status_count(st));
         if full {
-            s.push(format!("{} {n}", glyph(st)), theme::status_count(st));
             s.push(format!(" {st}"), theme::status_label(st));
-        } else {
-            s.push(format!("{}{n}", glyph(st)), theme::status_count(st));
         }
     }
     if s.width == 0 {
@@ -183,14 +181,14 @@ fn header_line(app: &App, counts: &Counts, w: usize, one_line: bool) -> Line<'st
     // Drop the least useful parts first: the logo (shown only with
     // everything else), pass time, version, then the status words; health
     // always stays.
-    let left = brand(app, one_line, Some(counts));
+    let left = brand(app, one_line, true);
     let words = count_spans(app, counts, true);
     let right = right_side(&health, pass.as_deref(), true);
     let need = left.width + 2 + words.width + 2 + right.width + 1;
     if need <= w {
         return assemble(left, Some(words), right, w);
     }
-    let left = brand(app, one_line, None);
+    let left = brand(app, one_line, false);
     for full in [true, false] {
         let counts = count_spans(app, counts, full);
         let variants: &[(bool, bool)] = if full {

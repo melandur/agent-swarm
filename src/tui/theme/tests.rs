@@ -415,7 +415,6 @@ fn agent_deck_text_has_enough_contrast() {
         TEXT,
         TEXT_SECONDARY,
         DIM,
-        COMMENT,
         ACCENT,
         PURPLE,
         CYAN,
@@ -452,8 +451,8 @@ fn glyphs_are_agent_decks_and_one_cell_wide() {
     distinct.dedup();
     assert_eq!(distinct.len(), STATUSES.len(), "one glyph per status");
     assert_eq!(MARKER, "▶");
-    let logo: String = LOGO.iter().map(|s| glyph(*s)).collect();
-    assert_eq!(logo, "●◐○");
+    let logo: Vec<&str> = LOGO.iter().map(|s| glyph(*s)).collect();
+    assert_eq!(logo.join(" "), "● ◐ ○");
     for g in STATUSES.iter().map(|s| glyph(*s)).chain([MARKER]) {
         assert_eq!(crate::tui::text::width(g), 1, "{g}");
         assert_eq!(crate::core::text::width(g), 1, "{g} in a terminal");
@@ -465,30 +464,32 @@ fn glyphs_are_agent_decks_and_one_cell_wide() {
     }
 }
 
-/// A dot of the header logo is lit in its status colour, else unlit (the
-/// comment colour in agent-deck, `DarkGray` in the terminal theme): never
-/// the same colour, so a lit dot is told apart from an unlit one.
+/// The header logo is a fixed brand mark: each dot always in its status
+/// glyph's colour (running green, waiting yellow, idle the idle glyph's
+/// colour), plain (no bold, no dim), in both themes; the terminal theme in
+/// its ANSI green, yellow and default colour.
 #[test]
-fn logo_dots_are_lit_in_their_status_colour() {
-    for (theme, lit, unlit) in [
-        (Theme::AgentDeck, [GREEN, YELLOW, DIM], COMMENT),
-        (
-            Theme::Terminal,
-            [Color::Green, Color::Yellow, Color::Reset],
-            Color::DarkGray,
-        ),
+fn the_logo_dots_are_always_in_their_status_colours() {
+    for (theme, want) in [
+        (Theme::AgentDeck, [GREEN, YELLOW, DIM]),
+        (Theme::Terminal, [Color::Green, Color::Yellow, Color::Reset]),
     ] {
         let _t = apply(theme);
-        for (s, c) in LOGO.into_iter().zip(lit) {
-            assert_eq!(logo(s, true), Style::new().fg(c), "{} {s}", theme.name());
-            assert_eq!(logo(s, true).fg, Some(status_color(s)));
-            assert_eq!(logo(s, false), Style::new().fg(unlit), "{}", theme.name());
-            assert_ne!(logo(s, true), logo(s, false), "{} {s}", theme.name());
+        for (s, c) in LOGO.into_iter().zip(want) {
+            assert_eq!(logo(s), Style::new().fg(c), "{} {s}", theme.name());
+            assert_eq!(logo(s).fg, Some(status_color(s)), "{} {s}", theme.name());
         }
+        // three different colours: the mark reads as a logo, not a smudge
+        let mut colours: Vec<String> = LOGO.iter().map(|s| format!("{:?}", logo(*s).fg)).collect();
+        colours.sort_unstable();
+        colours.dedup();
+        assert_eq!(colours.len(), LOGO.len(), "{}", theme.name());
     }
-    // the unlit dots are decoration: dimmer than the dimmest lit one
+    // the dots are graphics: they read on the frame (3, as status glyphs)
     let _t = apply(Theme::AgentDeck);
-    assert!(contrast(COMMENT, BG) < contrast(DIM, BG));
+    for s in LOGO {
+        assert!(contrast(logo(s).fg.unwrap(), BG).unwrap() >= 3.0, "{s}");
+    }
 }
 
 /// agent-deck's roles: the colours it gives the same things.

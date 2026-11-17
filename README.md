@@ -501,10 +501,10 @@ unchanged.
 default to it, `recover` is limited to it).
 
 ```
- ●◐○ agent-swarm  ◐ 1 waiting · ● 2 running · ○ 3 idle    pass 2.3ms · tmux ✓ · v0.1.0
+ ● ◐ ○ agent-swarm  ◐ 1 waiting · ● 2 running · ○ 3 idle  pass 2.3ms · tmux ✓ · v0.1.0
   All 6   ◐ 1   ● 2   ○ 3   ✕ 0   ■ 0   /api   Esc clears
  SESSIONS 6 ───────────────────────┬─ PREVIEW ─────────────────────────────────────────
- ▾ work (3)                  ◐1 ●1 │ api  ● running                      claude   work
+ ▾ work (3)                ◐ 1 ● 1 │ api  ● running                      claude   work
 ▶├─ ● api                   claude │
  │  └─ ◐ api-tests          claude │ Status        ● running · 2m ago
  └─ ○ docs                   shell │ Path          ~/code/api
@@ -515,9 +515,10 @@ default to it, `recover` is limited to it).
   ⏎  attach   x  stop   n  new  │   /  filter   ⇥  status        │   ?  keys   q  quit
 ```
 
-* **Header.** agent-deck's logo, `●◐○` (a dot lit in its status colour
-  while a session is running, waiting or idle, dim while none is), the app
-  name (and the `-g` group), the sessions per status, and on the right the
+* **Header.** agent-deck's logo, `● ◐ ○` (a fixed mark: its dots a cell
+  apart and always in the running, waiting and idle colours; the counts
+  next to it say which statuses are present), the app name (and the `-g`
+  group), the sessions per status, and on the right the
   time of the last status pass, the health of tmux (`tmux ✓`, `tmux: no
   server`, `tmux ✗ <error>`) and the database, and the version. `⚠ [keys]`
   marks problems in the [`[keys]`](#keys) table until they are fixed. On a
@@ -715,12 +716,12 @@ still applies until the TUI exits and the error is shown.
   background (`#1a1b26`; popups on `#24283b`): accent blue (`#7aa2f7`) for
   the app name, section titles, the preview's title, key chips, the active
   filter chip and the selection bar (dark text on it, the selected title
-  bold); cyan group names; status colours on the glyphs and status words
-  (green running, yellow waiting and starting, red error, grey idle and
-  stopped); a counted status in one colour, glyph, count and word ("● 2
-  running" in the header, "● 2" on the filter chips and after a group's
-  name; idle in the text colour); session titles bold while the session
-  works or waits and underlined after an error; filter chips with sessions
+  bold); cyan group names; status colours on the glyphs (the logo's dots
+  too) and status words (green running, yellow waiting and starting, red
+  error, grey idle and stopped); a counted status in one colour, glyph,
+  count and word ("● 2 running" in the header, "● 2" on the filter chips
+  and after a group's name; idle in the text colour); session titles bold
+  while the session works or waits and underlined after an error; filter chips with sessions
   on the surface colour, the active one filled in its status colour; tool
   names orange for Claude; in the preview the status after the title dim
   for idle and stopped, the Status row's status in its colour and bold
@@ -730,7 +731,7 @@ still applies until the TUI exits and the error is shown.
   `keys` and `quit` dim; purple tool and cyan group chips
   in the preview; purple frames for prompts and the keybinding screen,
   green for new sessions, yellow for questions, red for deleting; rules
-  and separators in `#414868`, the logo's unlit dots in `#565f89`. Behind a popup the screen is drawn in
+  and separators in `#414868`. Behind a popup the screen is drawn in
   `#787c99` on `#16161e`; its fields are filled with `#16161e`, the focused
   one with `#2e3c64`. Text is drawn with a WCAG contrast of at least 4.5 on
   what it is on, so where agent-deck writes in its dim greys (versions,
@@ -739,7 +740,8 @@ still applies until the TUI exits and the error is shown.
 * **`terminal`**: only the terminal's own palette (no RGB, no 256-colour
   indices) and its own background, so the UI follows the terminal theme;
   only colours that read on dark and light backgrounds; the selection and
-  chips in reverse video, the logo's unlit dots dark grey. Counted
+  chips in reverse video, the logo's dots green, yellow and in the default
+  colour. Counted
   statuses have their glyph and count in the status colour, their words
   in the default colour; titles, notes and hints have the same weights,
   underlines and italics as in `agent-deck`, dim where it uses its dim
