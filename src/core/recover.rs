@@ -260,6 +260,7 @@ pub fn recover(
         } else if opts.dry_run {
             attempted += 1;
             let how = match &s.tool {
+                Tool::Claude if s.fork_from.is_some() => "forks its source's Claude conversation",
                 Tool::Claude if s.tool_resumable && s.tool_session_id.is_some() => {
                     "resumes its Claude conversation"
                 }

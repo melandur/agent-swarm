@@ -641,6 +641,43 @@ fn imported_claude_session_resumes_its_conversation_but_never_twice() {
     assert_ne!(args[1], U_WORKER);
 }
 
+/// An imported Claude session forks like any other: from the conversation
+/// id agent-deck had, with its account and group; the source stays as
+/// imported (never started). One whose transcript was not found (its
+/// account is missing) has nothing to fork.
+#[test]
+fn an_imported_session_forks_like_any_other() {
+    let env = Env::with_config(SWARM_ACCOUNTS);
+    let deck = build_deck(&env, "wal");
+    import_json(&env, &deck, &[]);
+    let api = env.show("api");
+    assert_eq!(api["tool_resumable"], true);
+    let fork = env.json(&["session", "fork", "api"]);
+    let fid = fork["id"].as_str().unwrap().to_string();
+    assert_eq!(fork["title"], "api-fork");
+    assert_eq!(fork["group"], api["group"]);
+    assert_eq!(fork["account"], "personal");
+    assert_eq!(fork["fork_from"], U_API);
+    let deadline = std::time::Instant::now() + secs(15);
+    loop {
+        let s = env.show(&fid);
+        if s["fork_from"].is_null() && s["tool_session_id"].is_string() {
+            assert_ne!(s["tool_session_id"], U_API);
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "{s:#}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let args = env.fake_args(&fid);
+    assert_eq!(args[..3], ["--resume", U_API, "--fork-session"]);
+    let api = env.show(api["id"].as_str().unwrap());
+    assert_eq!(api["tool_session_id"], U_API);
+    assert_eq!(api["launch_gen"], 0);
+    assert!(env.show(&fid)["imported_from"].is_null());
+    let err = env.run_fail(&["session", "fork", "worker"]);
+    assert!(err.contains("no Claude conversation to fork yet"), "{err}");
+}
+
 /// Earlier versions kept titles globally unique and suffixed duplicates
 /// (`shell-dddd`, or 8 characters of the id when 4 were taken too). A
 /// re-import renames those back to agent-deck's title when it is free in

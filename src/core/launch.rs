@@ -5,6 +5,10 @@
 //!
 //! Claude Code specifics (verified against Claude Code 2.1.x docs/`--help`):
 //! * first start: `--session-id <uuid>`; restart: `--resume <uuid>`;
+//! * a fork's first start: `--resume <source uuid> --fork-session` ("when
+//!   resuming, create a new session ID instead of reusing the original");
+//!   `--help` does not say `--session-id` may pick that new id, so it is
+//!   learned from the first hook (`SessionStart`, source `fork`);
 //! * `--settings <file>` adds a per-session settings file whose `hooks` are
 //!   merged with the user's own hooks (settings levels merge hook entries), so
 //!   the user's settings.json is never edited;
@@ -51,6 +55,10 @@ pub enum LaunchMode {
     Fresh,
     /// Continue the stored conversation (`--resume`).
     Resume,
+    /// A new conversation that starts as a copy of the session's
+    /// `fork_from` conversation (`--resume <id> --fork-session`; Claude
+    /// picks the new id, a hook reports it).
+    Fork,
 }
 
 /// Everything needed to start a session.
@@ -230,16 +238,31 @@ pub fn build(inp: &LaunchInputs<'_>) -> Result<LaunchSpec> {
             files.push((identity.clone(), inp.identity.to_string()));
             let mut argv = vec![command];
             argv.extend(tool_cfg.args.iter().cloned());
-            let (flag, id) = match (inp.mode, s.tool_session_id.as_deref()) {
-                (LaunchMode::Resume, Some(id)) => {
-                    mode = LaunchMode::Resume;
-                    ("--resume", id.to_string())
+            match (
+                inp.mode,
+                s.tool_session_id.as_deref(),
+                s.fork_from.as_deref(),
+            ) {
+                // The fork's own id is not known before Claude reports it.
+                (LaunchMode::Fork, _, Some(origin)) => {
+                    mode = LaunchMode::Fork;
+                    argv.extend([
+                        "--resume".into(),
+                        origin.to_string(),
+                        "--fork-session".into(),
+                    ]);
                 }
-                _ => ("--session-id", inp.fresh_tool_session_id.to_string()),
-            };
-            argv.push(flag.into());
-            argv.push(id.clone());
-            tool_session_id = Some(id);
+                (LaunchMode::Resume, Some(id), _) => {
+                    mode = LaunchMode::Resume;
+                    argv.extend(["--resume".into(), id.to_string()]);
+                    tool_session_id = Some(id.to_string());
+                }
+                _ => {
+                    let id = inp.fresh_tool_session_id.to_string();
+                    argv.extend(["--session-id".into(), id.clone()]);
+                    tool_session_id = Some(id);
+                }
+            }
             argv.push("--settings".into());
             argv.push(settings.to_string_lossy().into_owned());
             argv.push("--append-system-prompt-file".into());
@@ -390,6 +413,48 @@ mod tests {
         assert_eq!(spec.argv[2], "22222222-2222-4222-8222-222222222222");
         assert_eq!(spec.mode, LaunchMode::Resume);
         assert_eq!(env_get(&spec, "CLAUDE_CONFIG_DIR"), None);
+    }
+
+    /// A fork's first start resumes the source's conversation with
+    /// `--fork-session` (Claude picks the new id); later starts resume the
+    /// fork's own.
+    #[test]
+    fn claude_fork_and_its_later_resume() {
+        let c = cfg();
+        let p = Paths::under(Path::new("/r"));
+        let mut s = sample("sid", "t");
+        s.tool = Tool::Claude;
+        s.fork_from = Some("22222222-2222-4222-8222-222222222222".into());
+        let spec = build(&inputs(&s, &c, &p, LaunchMode::Fork)).unwrap();
+        assert_eq!(
+            spec.argv,
+            vec![
+                "claude",
+                "--resume",
+                "22222222-2222-4222-8222-222222222222",
+                "--fork-session",
+                "--settings",
+                "/r/data/runtime/sid/claude-settings-3.json",
+                "--append-system-prompt-file",
+                "/r/data/runtime/sid/identity.md",
+            ]
+        );
+        assert_eq!(spec.mode, LaunchMode::Fork);
+        assert_eq!(spec.tool_session_id, None, "the fork's id is not known yet");
+        // its own id learned: an ordinary resume of that one
+        s.fork_from = None;
+        s.tool_session_id = Some("33333333-3333-4333-8333-333333333333".into());
+        s.tool_resumable = true;
+        let spec = build(&inputs(&s, &c, &p, LaunchMode::Resume)).unwrap();
+        assert_eq!(
+            spec.argv[1..3],
+            ["--resume", "33333333-3333-4333-8333-333333333333"]
+        );
+        assert!(!spec.argv.contains(&"--fork-session".to_string()));
+        // Fork without an origin is a fresh start, never a plain resume
+        let spec = build(&inputs(&s, &c, &p, LaunchMode::Fork)).unwrap();
+        assert_eq!(spec.argv[1], "--session-id");
+        assert_eq!(spec.mode, LaunchMode::Fresh);
     }
 
     #[test]

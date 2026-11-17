@@ -163,6 +163,15 @@ const MIGRATIONS: &[&str] = &[
     CREATE UNIQUE INDEX IF NOT EXISTS sessions_group_title
         ON sessions(COALESCE(group_name, ''), title);
     "#,
+    // v6: forks. `fork_from` is the Claude conversation a fork's next start
+    // forks (`claude --resume <id> --fork-session`), set until the fork has
+    // learned its own conversation id. A column of the session row, so the
+    // hook that learns the id swaps it into `tool_session_id` in the same
+    // single-row update, and every start reads it with the row. Existing
+    // rows get NULL (no fork pending): nothing else changes.
+    r#"
+    ALTER TABLE sessions ADD COLUMN fork_from TEXT;
+    "#,
 ];
 
 /// Longest session title, in characters.
@@ -201,11 +210,18 @@ const SESSION_COLS_V3: &str = "desired_running, ended_gen, started_at, launch_bo
 /// v4 columns (launch_pane_id, launch_pane_pid, launch_pane_start).
 const SESSION_COLS_V4_COMPAT: &str = "NULL, NULL, NULL";
 
+/// The v4 columns.
+const SESSION_COLS_V4: &str = "launch_pane_id, launch_pane_pid, launch_pane_start";
+
+/// What a read-only open of a database older than v6 selects instead of the
+/// v6 column (fork_from): no fork pending.
+const SESSION_COLS_V6_COMPAT: &str = "NULL";
+
 const SESSION_COLS: &str = "id, title, path, group_name, tool, account, status, status_source, \
      status_detail, status_updated_at, status_rev, tmux_session, tool_session_id, tool_resumable, \
      parent_id, created_at, last_activity_at, archived_at, launch_gen, desired_running, ended_gen, \
      started_at, launch_boot_id, launch_server_start, launch_unit, launch_server_unit, \
-     launch_pane_id, launch_pane_pid, launch_pane_start";
+     launch_pane_id, launch_pane_pid, launch_pane_start, fork_from";
 
 const DEATH_COLS: &str = "id, session_id, launch_gen, cause, exit_status, exit_signal, started_at, \
      died_at, detected_at, uptime_ms, fast, summary, tail, unit, server_unit";
@@ -546,10 +562,19 @@ impl Db {
         }
         db.schema = v;
         if v < 3 {
-            db.cols =
-                format!("{SESSION_COLS_V1}, {SESSION_COLS_V3_COMPAT}, {SESSION_COLS_V4_COMPAT}");
+            db.cols = format!(
+                "{SESSION_COLS_V1}, {SESSION_COLS_V3_COMPAT}, {SESSION_COLS_V4_COMPAT}, \
+                 {SESSION_COLS_V6_COMPAT}"
+            );
         } else if v < 4 {
-            db.cols = format!("{SESSION_COLS_V1}, {SESSION_COLS_V3}, {SESSION_COLS_V4_COMPAT}");
+            db.cols = format!(
+                "{SESSION_COLS_V1}, {SESSION_COLS_V3}, {SESSION_COLS_V4_COMPAT}, \
+                 {SESSION_COLS_V6_COMPAT}"
+            );
+        } else if v < 6 {
+            db.cols = format!(
+                "{SESSION_COLS_V1}, {SESSION_COLS_V3}, {SESSION_COLS_V4}, {SESSION_COLS_V6_COMPAT}"
+            );
         }
         perf::record("db.open", t.elapsed());
         Ok(db)
@@ -1576,7 +1601,7 @@ pub(crate) fn insert_session_tx(tx: &Transaction<'_>, s: &Session) -> Result<()>
         &format!(
             "INSERT INTO sessions ({SESSION_COLS}) VALUES \
              (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,\
-             ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29)"
+             ?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30)"
         ),
         params![
             s.id,
@@ -1608,6 +1633,7 @@ pub(crate) fn insert_session_tx(tx: &Transaction<'_>, s: &Session) -> Result<()>
             s.launch_pane_id,
             s.launch_pane_pid,
             s.launch_pane_start,
+            s.fork_from,
         ],
     )?;
     insert_event_tx(tx, Some(&s.id), "created", Some(&s.title), s.created_at)?;
@@ -1774,6 +1800,7 @@ fn row_to_session(r: &Row<'_>) -> rusqlite::Result<Session> {
         launch_pane_id: r.get(26)?,
         launch_pane_pid: r.get(27)?,
         launch_pane_start: r.get(28)?,
+        fork_from: r.get(29)?,
     })
 }
 
@@ -1835,6 +1862,7 @@ pub(crate) mod tests {
             launch_pane_id: None,
             launch_pane_pid: None,
             launch_pane_start: None,
+            fork_from: None,
         }
     }
 
@@ -2334,9 +2362,13 @@ pub(crate) mod tests {
             assert_eq!(ro.list_sessions(true).unwrap().len(), 5);
         }
         let db = Db::open(&p).unwrap();
-        assert_eq!(db.schema_version().unwrap(), 5);
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION); // v4 -> current (v6)
         let after = dump_all(db.conn());
-        assert_eq!(rows(&after), rows(&before), "no row may change");
+        assert_eq!(
+            without_v6_column(&rows(&after)),
+            rows(&before),
+            "no row may change"
+        );
         assert!(!after.iter().any(|l| l.starts_with("index sessions_title:")));
         assert!(
             after
@@ -2388,6 +2420,113 @@ pub(crate) mod tests {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(v, 4);
+    }
+
+    /// Session rows of a dump without the v6 column (`fork_from`, the last
+    /// one), which migrating an older store adds as NULL to every row.
+    fn without_v6_column(rows: &[String]) -> Vec<String> {
+        rows.iter()
+            .map(|l| match l.strip_prefix("  sessions: ") {
+                Some(r) => format!(
+                    "  sessions: {}",
+                    r.strip_suffix("|Null")
+                        .unwrap_or_else(|| panic!("fork_from is not NULL: {l}"))
+                ),
+                None => l.clone(),
+            })
+            .collect()
+    }
+
+    const CONV: &str = "0a1b2c3d-1111-4222-8333-444455556666";
+
+    /// A schema-v5 database as the previous release left it: the v4
+    /// fixture's rows (titles unique per group now), plus a Claude session
+    /// with a resumable conversation sharing a title with another group's.
+    fn v5_fixture(p: &Path) {
+        v4_fixture(p);
+        let conn = Connection::open(p).unwrap();
+        conn.execute_batch(MIGRATIONS[4]).unwrap();
+        conn.pragma_update(None, "user_version", 5).unwrap();
+        conn.execute(
+            "INSERT INTO sessions (id, title, path, group_name, tool, status, status_source, \
+             status_updated_at, tmux_session, created_at, tool_session_id, tool_resumable) \
+             VALUES ('c1', 'shell', '/tmp', 'play', 'claude', 'idle', 'hook', 8, 'as-c1', 4, ?1, 1)",
+            [CONV],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn v5_database_migrates_to_v6_keeping_every_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("v5.db");
+        v5_fixture(&p);
+        let rows = |dump: &[String]| -> Vec<String> {
+            dump.iter()
+                .filter(|l| l.starts_with("  "))
+                .cloned()
+                .collect()
+        };
+        let before = dump_all(&Connection::open(&p).unwrap());
+        // doctor reads v5 as is: no fork pending anywhere
+        {
+            let ro = Db::open_read_only(&p).unwrap();
+            assert_eq!(ro.schema(), 5);
+            let all = ro.list_sessions(true).unwrap();
+            assert_eq!(all.len(), 6);
+            assert!(all.iter().all(|s| s.fork_from.is_none()));
+        }
+        let db = Db::open(&p).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 6);
+        assert!(db.has_column("sessions", "fork_from").unwrap());
+        let after = dump_all(db.conn());
+        assert_eq!(
+            without_v6_column(&rows(&after)),
+            rows(&before),
+            "no row may change"
+        );
+        assert_eq!(db.quick_check().unwrap(), "ok");
+        let c1 = db.get_session("c1").unwrap().unwrap();
+        assert_eq!(c1.fork_from, None);
+        assert_eq!(c1.tool_session_id.as_deref(), Some(CONV));
+        assert!(c1.tool_resumable);
+        // the new column round-trips
+        let mut fork = sample("f1", "shell-fork");
+        fork.tool = Tool::Claude;
+        fork.group = Some("play".into());
+        fork.fork_from = Some(CONV.into());
+        db.insert_session(&fork).unwrap();
+        assert_eq!(db.get_session("f1").unwrap().unwrap(), fork);
+        // opening again migrates nothing
+        drop(db);
+        let first = dump_all(&Connection::open(&p).unwrap());
+        drop(Db::open(&p).unwrap());
+        assert_eq!(dump_all(&Connection::open(&p).unwrap()), first);
+    }
+
+    /// The v6 step fails (a squatter has its column name): the migration
+    /// rolls back as a whole, from v5 and from v4 (whose v5 step had
+    /// succeeded inside the same transaction).
+    #[test]
+    fn a_failing_v6_migration_leaves_the_older_store_untouched() {
+        for (version, fixture) in [(5, v5_fixture as fn(&Path)), (4, v4_fixture)] {
+            let dir = tempfile::tempdir().unwrap();
+            let p = dir.path().join("old.db");
+            fixture(&p);
+            Connection::open(&p)
+                .unwrap()
+                .execute_batch("ALTER TABLE sessions ADD COLUMN fork_from INTEGER;")
+                .unwrap();
+            let before = dump_all(&Connection::open(&p).unwrap());
+            let err = Db::open(&p).unwrap_err().to_string();
+            assert!(err.contains("fork_from"), "v{version}: {err}");
+            let c = Connection::open(&p).unwrap();
+            assert_eq!(dump_all(&c), before, "v{version}");
+            let v: i64 = c
+                .query_row("PRAGMA user_version", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(v, version);
+        }
     }
 
     fn in_group(id: &str, title: &str, group: Option<&str>) -> Session {

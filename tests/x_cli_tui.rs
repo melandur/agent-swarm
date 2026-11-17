@@ -680,6 +680,8 @@ const SESSION_KEYS: &[&str] = &[
     "created_at",
     "desired_running",
     "ended_gen",
+    // schema v6: the conversation a fork's next start forks
+    "fork_from",
     "group",
     "id",
     "last_activity_at",
@@ -808,6 +810,7 @@ fn help_works_for_every_subcommand_and_matches_help_subcommand() {
         "session start",
         "session stop",
         "session restart",
+        "session fork",
         "session attach",
         "session send",
         "session output",
@@ -1130,6 +1133,19 @@ fn json_output_of_every_command_has_a_stable_shape() {
     let kids = env.json(&["session", "children", "uno"]);
     assert_eq!(keys_of(&kids[0]), set(SESSION_KEYS));
 
+    // a fork (of a session with a conversation): the session object
+    let o = env.hook(
+        "SessionStart",
+        kid,
+        r#"{"session_id":"0a1b2c3d-1111-4222-8333-444455556666","source":"resume"}"#,
+    );
+    assert!(o.status.success());
+    let forked = env.json(&["session", "fork", kid, "--no-start"]);
+    assert_eq!(keys_of(&forked), set(SESSION_KEYS));
+    assert_eq!(forked["title"], "kid-fork");
+    assert_eq!(forked["fork_from"], "0a1b2c3d-1111-4222-8333-444455556666");
+    assert_eq!(forked["parent_id"], Value::Null);
+
     let launched = env.json(&["launch", &work, "-t", "fly"]);
     assert_eq!(
         keys_of(&launched),
@@ -1403,6 +1419,7 @@ fn mk_session(id: &str, title: &str) -> agent_swarm::core::Session {
         launch_pane_id: None,
         launch_pane_pid: None,
         launch_pane_start: None,
+        fork_from: None,
     }
 }
 
@@ -3036,6 +3053,7 @@ mod tui_model {
             launch_pane_id: None,
             launch_pane_pid: None,
             launch_pane_start: None,
+            fork_from: None,
         }
     }
 
@@ -3711,6 +3729,7 @@ mod reducer_props {
             | Action::Rename { id, .. }
             | Action::Move { id, .. } => Some(id),
             Action::Add(r) => r.parent.as_ref(),
+            Action::Fork(r) => Some(&r.source),
             Action::SetCollapsed { .. } | Action::DeleteGroup(_) | Action::Recover { .. } => None,
         }
     }

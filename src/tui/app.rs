@@ -179,6 +179,19 @@ pub struct AddRequest {
     pub parent: Option<String>,
 }
 
+/// A fork request (converted to [`crate::core::ForkOptions`] by the action
+/// worker).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkRequest {
+    /// The session forked.
+    pub source: String,
+    /// `None`: the default (`<title>-fork`, de-duplicated in the group).
+    pub title: Option<String>,
+    /// `None`: the source's group; `Some(None)`: ungrouped.
+    pub group: Option<Option<String>>,
+    pub start: bool,
+}
+
 /// Mutating operations, run off the UI thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
@@ -196,6 +209,8 @@ pub enum Action {
         group: Option<String>,
     },
     Add(AddRequest),
+    /// Fork a session (`f`, or the `F` dialog).
+    Fork(ForkRequest),
     /// Start, then attach once started.
     StartThenAttach(String),
     /// Persist a group's collapsed flag (no message on success).
@@ -386,10 +401,46 @@ pub struct NewForm {
     pub parent: Option<(String, String)>,
 }
 
+/// A field of the fork dialog (`F`), in display (and Tab) order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForkField {
+    Title,
+    Group,
+    Start,
+}
+
+impl ForkField {
+    pub const ALL: [ForkField; 3] = [ForkField::Title, ForkField::Group, ForkField::Start];
+
+    fn step(self, by: usize) -> ForkField {
+        let n = ForkField::ALL.len();
+        let pos = ForkField::ALL.iter().position(|f| *f == self).unwrap_or(0);
+        ForkField::ALL[(pos + by) % n]
+    }
+}
+
+/// The fork dialog: like the new-session dialog, with the name and group
+/// prefilled (the source's path, tool and account are the fork's).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForkForm {
+    /// The session forked: (id, title).
+    pub source: (String, String),
+    /// Prefilled with the default name; left as it is (or emptied), the
+    /// core picks it (de-duplicated within the group: `-fork-2`, ...).
+    pub title: TextInput,
+    /// Prefilled with the source's group; empty: ungrouped.
+    pub group: TextInput,
+    pub start: bool,
+    pub focus: ForkField,
+    pub error: Option<String>,
+    pub busy: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dialog {
     Confirm(Confirm),
     New(NewForm),
+    Fork(ForkForm),
     Rename(Prompt),
     Move(Prompt),
 }
@@ -399,6 +450,7 @@ impl Dialog {
         match self {
             Dialog::Confirm(_) => None,
             Dialog::New(f) => f.busy,
+            Dialog::Fork(f) => f.busy,
             Dialog::Rename(p) | Dialog::Move(p) => p.busy,
         }
     }
@@ -407,6 +459,10 @@ impl Dialog {
         match self {
             Dialog::Confirm(_) => {}
             Dialog::New(f) => {
+                f.busy = None;
+                f.error = Some(e);
+            }
+            Dialog::Fork(f) => {
                 f.busy = None;
                 f.error = Some(e);
             }
@@ -863,6 +919,8 @@ impl App {
                 None => s.is_some() && !busy,
             },
             Cmd::NewChild | Cmd::Rename | Cmd::Move => s.is_some(),
+            // (forking only reads the source: running or busy is fine)
+            Cmd::Fork | Cmd::ForkOptions => s.is_some_and(|s| s.fork_refusal().is_none()),
             Cmd::NextWaiting => {
                 let listed = self.rows.iter().any(|r| match r {
                     Row::Session { index, .. } => self
@@ -1462,6 +1520,14 @@ impl App {
                 }
                 f.error = None;
             }
+            Mode::Dialog(Dialog::Fork(f)) if f.busy.is_none() => {
+                match f.focus {
+                    ForkField::Title => f.title.insert_str(text),
+                    ForkField::Group => f.group.insert_str(text),
+                    ForkField::Start => {}
+                }
+                f.error = None;
+            }
             Mode::Dialog(Dialog::Rename(p) | Dialog::Move(p)) if p.busy.is_none() => {
                 p.input.insert_str(text);
                 p.error = None;
@@ -1504,6 +1570,8 @@ impl App {
                     Level::Info,
                 ),
             },
+            Cmd::Fork => self.quick_fork(fx),
+            Cmd::ForkOptions => self.open_fork(),
             Cmd::ToggleArchived => self.toggle_archived(),
             Cmd::Recover => self.open_recover(),
             Cmd::Start => self.session_action(Action::Start, "start", "starting", fx),
@@ -2059,6 +2127,52 @@ impl App {
         }));
     }
 
+    /// The selected session if it can be forked; otherwise says why not.
+    fn fork_source(&mut self) -> Option<(String, String, Option<String>)> {
+        let Some(s) = self.selected_session() else {
+            self.flash("select the session to fork".into(), Level::Info);
+            return None;
+        };
+        if let Some(why) = s.fork_refusal() {
+            self.flash(why, Level::Info);
+            return None;
+        }
+        Some((s.id.clone(), s.title.clone(), s.group.clone()))
+    }
+
+    /// `f`: fork the selected session with the defaults and start the fork
+    /// (in the background); the selection moves to it once it is listed.
+    fn quick_fork(&mut self, fx: &mut Vec<Effect>) {
+        let Some((id, title, _)) = self.fork_source() else {
+            return;
+        };
+        let req = ForkRequest {
+            source: id,
+            title: None,
+            group: None,
+            start: true,
+        };
+        self.run(Action::Fork(req), format!("fork {title}"), None, fx);
+        self.flash(format!("forking {title}…"), Level::Info);
+    }
+
+    /// `F`: the fork dialog, its name and group prefilled.
+    fn open_fork(&mut self) {
+        let Some((id, title, group)) = self.fork_source() else {
+            return;
+        };
+        let name = crate::core::manager::default_fork_title(&title);
+        self.mode = Mode::Dialog(Dialog::Fork(ForkForm {
+            source: (id, title),
+            title: TextInput::new(&name),
+            group: TextInput::new(group.as_deref().unwrap_or("")),
+            start: true,
+            focus: ForkField::Title,
+            error: None,
+            busy: None,
+        }));
+    }
+
     fn open_delete(&mut self) {
         if let Some(Row::Group { name, total, .. }) = self.selected_row() {
             let Some(name) = name.clone() else {
@@ -2152,6 +2266,7 @@ impl App {
         match d {
             Dialog::Confirm(c) => self.key_confirm(k, c, fx),
             Dialog::New(f) => self.key_new(k, f, fx),
+            Dialog::Fork(f) => self.key_fork(k, f, fx),
             Dialog::Rename(p) => self.key_rename(k, p, fx),
             Dialog::Move(p) => self.key_move(k, p, fx),
         }
@@ -2383,6 +2498,53 @@ impl App {
             },
         }
         self.mode = Mode::Dialog(Dialog::New(f));
+    }
+
+    fn key_fork(&mut self, k: KeyEvent, mut f: ForkForm, fx: &mut Vec<Effect>) {
+        match k.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                // The prefilled (or an empty) name is the default: the core
+                // makes it unique in the group. A name typed is the user's:
+                // refused when the group already has it.
+                let t = f.title.value().trim();
+                let default = crate::core::manager::default_fork_title(&f.source.1);
+                let title = (!t.is_empty() && t != default).then(|| t.to_string());
+                let g = f.group.value().trim();
+                let req = ForkRequest {
+                    source: f.source.0.clone(),
+                    title,
+                    group: Some((!g.is_empty()).then(|| g.to_string())),
+                    start: f.start,
+                };
+                let label = format!("fork {}", f.source.1);
+                f.busy = Some(self.run(Action::Fork(req), label, None, fx));
+                f.error = None;
+            }
+            KeyCode::Tab | KeyCode::Down => f.focus = f.focus.step(1),
+            KeyCode::BackTab | KeyCode::Up => f.focus = f.focus.step(ForkField::ALL.len() - 1),
+            code => match f.focus {
+                ForkField::Title | ForkField::Group => {
+                    let input = if f.focus == ForkField::Title {
+                        &mut f.title
+                    } else {
+                        &mut f.group
+                    };
+                    if input.handle(k) {
+                        f.error = None;
+                    }
+                }
+                ForkField::Start => {
+                    if matches!(
+                        code,
+                        KeyCode::Right | KeyCode::Left | KeyCode::Char(' ' | 'l' | 'h')
+                    ) {
+                        f.start = !f.start;
+                    }
+                }
+            },
+        }
+        self.mode = Mode::Dialog(Dialog::Fork(f));
     }
 }
 

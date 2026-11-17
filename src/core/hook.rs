@@ -263,11 +263,12 @@ fn apply_tx(
         bool,
         String,
         (i64, i64),
+        Option<String>,
     );
     let row: Option<Row> = tx
         .query_row(
             "SELECT status, status_source, status_detail, parent_id, tool_session_id, tool_resumable, title, \
-             launch_gen, ended_gen FROM sessions WHERE id = ?1",
+             launch_gen, ended_gen, fork_from FROM sessions WHERE id = ?1",
             [session_id],
             |r| {
                 Ok((
@@ -279,6 +280,7 @@ fn apply_tx(
                     r.get(5)?,
                     r.get(6)?,
                     (r.get(7)?, r.get(8)?),
+                    r.get(9)?,
                 ))
             },
         )
@@ -292,6 +294,7 @@ fn apply_tx(
         resumable,
         title,
         (launch_gen, ended_gen),
+        fork_from,
     )) = row
     else {
         return Ok(Applied::UnknownSession);
@@ -316,14 +319,43 @@ fn apply_tx(
     }
 
     let mut changed = false;
-    let new_tool_sid = o.tool_session_id.clone().or(tool_sid.clone());
-    let new_resumable = o.resumable.unwrap_or(resumable);
-    if new_tool_sid != tool_sid || new_resumable != resumable {
-        tx.prepare_cached(
-            "UPDATE sessions SET tool_session_id = ?2, tool_resumable = ?3 WHERE id = ?1",
-        )?
-        .execute(params![session_id, new_tool_sid, new_resumable])?;
-        changed = true;
+    if let Some(origin) = fork_from.as_deref() {
+        // A fork learns its own conversation id from the first hook that
+        // carries an id other than the one it forks (SessionStart, source
+        // `fork`): that becomes its conversation (resumable: a copy of one
+        // that was) and the fork origin is cleared, so later starts resume
+        // it. The origin's id is never taken as the fork's own: until its
+        // own is known, a fork's next start forks again instead of
+        // resuming the source's transcript.
+        if let Some(id) = o
+            .tool_session_id
+            .as_deref()
+            .filter(|id| !id.eq_ignore_ascii_case(origin))
+        {
+            tx.prepare_cached(
+                "UPDATE sessions SET tool_session_id = ?2, tool_resumable = 1, fork_from = NULL \
+                 WHERE id = ?1",
+            )?
+            .execute(params![session_id, id])?;
+            db::insert_event_tx(
+                tx,
+                Some(session_id),
+                "forked",
+                Some(&format!("{origin} -> {id}")),
+                now,
+            )?;
+            changed = true;
+        }
+    } else {
+        let new_tool_sid = o.tool_session_id.clone().or(tool_sid.clone());
+        let new_resumable = o.resumable.unwrap_or(resumable);
+        if new_tool_sid != tool_sid || new_resumable != resumable {
+            tx.prepare_cached(
+                "UPDATE sessions SET tool_session_id = ?2, tool_resumable = ?3 WHERE id = ?1",
+            )?
+            .execute(params![session_id, new_tool_sid, new_resumable])?;
+            changed = true;
+        }
     }
 
     if let Some(to) = o.status {
@@ -910,6 +942,104 @@ mod tests {
             db.get_session("child").unwrap().unwrap().status,
             Status::Idle
         );
+    }
+
+    const SRC: &str = "aaaaaaaa-0000-4000-8000-000000000001";
+    const OWN: &str = "bbbbbbbb-0000-4000-8000-000000000002";
+
+    /// A fork (no conversation of its own yet, `fork_from` set) starting.
+    fn with_fork(db: &Db) {
+        let mut f = sample("fork", "worker-fork");
+        f.tool = Tool::Claude;
+        f.fork_from = Some(SRC.into());
+        db.insert_session(&f).unwrap();
+        assert!(
+            db.mark_starting("fork", None, false, 1, Some("forking"), 1)
+                .unwrap()
+        );
+    }
+
+    /// A fork learns its own conversation id from the first hook that
+    /// carries one other than the conversation it forks; the source's id
+    /// is never taken as its own.
+    #[test]
+    fn a_fork_learns_its_own_conversation_id() {
+        let db = setup();
+        with_fork(&db);
+        let fork = || db.get_session("fork").unwrap().unwrap();
+        for p in [
+            format!(r#"{{"session_id":"{SRC}","source":"resume"}}"#),
+            format!(r#"{{"session_id":"{}"}}"#, SRC.to_uppercase()),
+            "{}".to_string(),
+        ] {
+            let o = map_event(HookEvent::SessionStart, &payload(&p));
+            apply(&db, "fork", Some(1), HookEvent::SessionStart, &o, 10).unwrap();
+            assert_eq!(fork().fork_from.as_deref(), Some(SRC), "{p}");
+            assert_eq!(fork().tool_session_id, None, "{p}");
+            assert!(!fork().tool_resumable, "{p}");
+        }
+        let p = format!(r#"{{"session_id":"{OWN}","source":"fork"}}"#);
+        let o = map_event(HookEvent::SessionStart, &payload(&p));
+        assert_eq!(
+            apply(&db, "fork", Some(1), HookEvent::SessionStart, &o, 11).unwrap(),
+            Applied::Updated
+        );
+        let s = fork();
+        assert_eq!(s.fork_from, None);
+        assert_eq!(s.tool_session_id.as_deref(), Some(OWN));
+        assert!(s.tool_resumable);
+        assert_eq!(s.status, Status::Idle);
+        assert_eq!(db.count_events("fork", "forked").unwrap(), 1);
+        // a peer, not a child: its completion reaches no inbox
+        let o = map_event(
+            HookEvent::Stop,
+            &payload(r#"{"last_assistant_message":"===AGENT_SWARM_DONE=== status=ok summary=x"}"#),
+        );
+        apply(&db, "fork", Some(1), HookEvent::Stop, &o, 12).unwrap();
+        assert!(db.pending_wakes().unwrap().is_empty());
+        // from now on an ordinary session (a /clear moves it on)
+        let p = r#"{"session_id":"cccccccc-0000-4000-8000-000000000003","source":"clear"}"#;
+        let o = map_event(HookEvent::SessionStart, &payload(p));
+        apply(&db, "fork", Some(1), HookEvent::SessionStart, &o, 13).unwrap();
+        assert_eq!(
+            fork().tool_session_id.as_deref(),
+            Some("cccccccc-0000-4000-8000-000000000003")
+        );
+    }
+
+    /// Any hook of the fork's launch with its new id teaches it (should
+    /// SessionStart name the source); a hook of a launch whose end is
+    /// recorded teaches nothing: the next start forks again.
+    #[test]
+    fn a_fork_learns_its_id_only_from_its_current_launch() {
+        let db = setup();
+        with_fork(&db);
+        db.mark_stopped_by_user("fork", "stopped by user", 2)
+            .unwrap();
+        let p = format!(r#"{{"session_id":"{OWN}","source":"fork"}}"#);
+        let o = map_event(HookEvent::SessionStart, &payload(&p));
+        assert_eq!(
+            apply(&db, "fork", Some(1), HookEvent::SessionStart, &o, 3).unwrap(),
+            Applied::Stale
+        );
+        let s = db.get_session("fork").unwrap().unwrap();
+        assert_eq!(s.fork_from.as_deref(), Some(SRC));
+        assert_eq!(s.tool_session_id, None);
+        // the next launch: its first prompt carries the new id
+        assert!(
+            db.mark_starting("fork", None, false, 2, Some("forking"), 4)
+                .unwrap()
+        );
+        let o = map_event(
+            HookEvent::UserPromptSubmit,
+            &payload(&format!(r#"{{"session_id":"{OWN}"}}"#)),
+        );
+        apply(&db, "fork", Some(2), HookEvent::UserPromptSubmit, &o, 5).unwrap();
+        let s = db.get_session("fork").unwrap().unwrap();
+        assert_eq!(s.fork_from, None);
+        assert_eq!(s.tool_session_id.as_deref(), Some(OWN));
+        assert!(s.tool_resumable);
+        assert_eq!(s.status, Status::Running);
     }
 
     /// A mistyped field reads as absent on its own; a lone surrogate escape

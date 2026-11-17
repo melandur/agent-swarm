@@ -2351,6 +2351,7 @@ fn mk_session(tool: Tool, account: Option<&str>, conv: Option<&str>) -> Session 
         launch_pane_id: None,
         launch_pane_pid: None,
         launch_pane_start: None,
+        fork_from: None,
     }
 }
 

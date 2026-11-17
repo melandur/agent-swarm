@@ -21,7 +21,7 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 use crate::core::model::Status;
 use crate::core::util::format_age;
-use crate::tui::app::{App, Confirm, Dialog, Mode, NewField, NewForm, Prompt};
+use crate::tui::app::{App, Confirm, Dialog, ForkField, ForkForm, Mode, NewField, NewForm, Prompt};
 use crate::tui::input::TextInput;
 use crate::tui::keys::Cmd;
 use crate::tui::layout::{self, Areas};
@@ -737,6 +737,7 @@ fn render_dialog(app: &App, f: &mut Frame<'_>, area: Rect, d: &Dialog) {
     match d {
         Dialog::Confirm(c) => render_confirm(f, area, c),
         Dialog::New(form) => render_new(app, f, area, form),
+        Dialog::Fork(form) => render_fork(f, area, form),
         Dialog::Rename(p) => {
             render_prompt(f, area, p, "Rename", "title", "Enter save · Esc cancel")
         }
@@ -867,52 +868,59 @@ fn choice_spans(value: &str, w: usize, focused: bool) -> Spans<'static> {
     s.clip(w)
 }
 
-fn render_new(app: &App, f: &mut Frame<'_>, area: Rect, form: &NewForm) {
-    let w = 78u16.min(area.width);
-    let error = error_lines(form.error.as_ref(), popup_inner_width(w));
+/// Width of the form dialogs (new session, fork) in `area`.
+fn form_width(area: Rect) -> u16 {
+    78u16.min(area.width)
+}
+
+/// A field of a form dialog.
+enum FormField<'a> {
+    /// Label, the text field, what it shows while empty.
+    Input(&'static str, &'a TextInput, &'static str),
+    /// Label, the chosen value.
+    Choice(&'static str, String),
+}
+
+/// A form dialog (new session, fork).
+struct Form<'a> {
+    title: String,
+    fields: Vec<FormField<'a>>,
+    /// The focused field; none while a request is in flight.
+    focus: Option<usize>,
+    error: Option<&'a String>,
+    /// Shown while a request is in flight.
+    busy: Option<&'static str>,
+    /// The keys line.
+    keys: &'static str,
+}
+
+/// A form dialog: its fields (a row apart where there is room, so each
+/// reads as a field of its own), a blank row, the status (or the error),
+/// the keys.
+fn render_form(f: &mut Frame<'_>, area: Rect, form: &Form<'_>) {
+    let w = form_width(area);
+    let error = error_lines(form.error, popup_inner_width(w));
     let extra = u16::try_from(error.len().saturating_sub(1)).unwrap_or(u16::MAX);
-    // the fields (a row apart where there is room, so each reads as a
-    // field of its own), a blank row, the status (or the error), the keys
-    let fields = u16::try_from(NewField::ALL.len()).unwrap_or(u16::MAX);
+    let fields = u16::try_from(form.fields.len()).unwrap_or(u16::MAX);
     let rows = (fields + 3).saturating_add(extra);
     let spaced = area.height >= rows + fields - 1 + 4;
     let rows = if spaced { rows + fields - 1 } else { rows };
-    let title = match &form.parent {
-        Some((_, p)) => format!(
-            "New child of '{}'",
-            truncate(p, usize::from(w.saturating_sub(26)))
-        ),
-        None => "New session".to_string(),
-    };
-    let inner = popup_for(f, area, (w, rows), &title, Popup::Create);
+    let inner = popup_for(f, area, (w, rows), &form.title, Popup::Create);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
     let field_w = usize::from(inner.width).saturating_sub(FIELD_HEAD_W).max(1);
     let mut lines: Vec<Line<'_>> = Vec::new();
     let mut cursor: Option<(u16, u16)> = None;
-    for (i, field) in NewField::ALL.iter().enumerate() {
+    for (i, field) in form.fields.iter().enumerate() {
         if spaced && i > 0 {
             lines.push(Line::from(""));
         }
         let row = lines.len();
-        let focused = form.focus == *field && form.busy.is_none();
-        let label = match field {
-            NewField::Title => "Name",
-            NewField::Path => "Path",
-            NewField::Group => "Group",
-            NewField::Tool => "Tool",
-            NewField::Account => "Account",
-            NewField::Start => "Start",
-        };
-        let mut spans = field_head(label, focused);
+        let focused = form.focus == Some(i);
         match field {
-            NewField::Title | NewField::Path | NewField::Group => {
-                let (input, placeholder) = match field {
-                    NewField::Title => (&form.title, "optional: defaults to the directory name"),
-                    NewField::Path => (&form.path, ""),
-                    _ => (&form.group, "none"),
-                };
+            FormField::Input(label, input, placeholder) => {
+                let mut spans = field_head(label, focused);
                 let (s, c) = input_spans(input, field_w, focused, placeholder);
                 spans.extend(s);
                 if focused {
@@ -924,47 +932,126 @@ fn render_new(app: &App, f: &mut Frame<'_>, area: Rect, form: &NewForm) {
                         .saturating_add(u16::try_from(row).unwrap_or(u16::MAX));
                     cursor = Some((x, y));
                 }
+                lines.push(spans.line());
             }
-            NewField::Tool | NewField::Account | NewField::Start => {
-                let value = match field {
-                    NewField::Tool => app
-                        .settings
-                        .tools
-                        .get(form.tool)
-                        .cloned()
-                        .unwrap_or_default(),
-                    NewField::Account => match form.account.checked_sub(1) {
-                        None => match &app.settings.default_account {
-                            Some(a) => format!("default ({a})"),
-                            None => "default".into(),
-                        },
-                        Some(i) => app.settings.accounts.get(i).cloned().unwrap_or_default(),
-                    },
-                    _ => if form.start { "yes" } else { "no" }.to_string(),
-                };
-                spans.extend(choice_spans(&value, field_w, focused));
+            FormField::Choice(label, value) => {
+                let mut spans = field_head(label, focused);
+                spans.extend(choice_spans(value, field_w, focused));
+                lines.push(spans.line());
             }
         }
-        lines.push(spans.line());
     }
     lines.push(Line::from(""));
     if !error.is_empty() {
         lines.extend(error);
-    } else if form.busy.is_some() {
-        lines.push(Line::styled("creating…", theme::busy()));
+    } else if let Some(busy) = form.busy {
+        lines.push(Line::styled(busy, theme::busy()));
     } else {
         lines.push(Line::from(""));
     }
-    lines.push(Line::styled(
-        "Tab/↑↓ field · ←→ change · Enter create · Esc cancel",
-        theme::secondary(),
-    ));
+    lines.push(Line::styled(form.keys, theme::secondary()));
     f.render_widget(Paragraph::new(lines), inner);
     if let Some((x, y)) = cursor {
         if x < inner.x + inner.width && y < inner.y + inner.height {
             f.set_cursor_position(Position::new(x, y));
         }
     }
+}
+
+fn yes_no(b: bool) -> String {
+    if b { "yes" } else { "no" }.to_string()
+}
+
+fn render_new(app: &App, f: &mut Frame<'_>, area: Rect, form: &NewForm) {
+    let w = form_width(area);
+    let title = match &form.parent {
+        Some((_, p)) => format!(
+            "New child of '{}'",
+            truncate(p, usize::from(w.saturating_sub(26)))
+        ),
+        None => "New session".to_string(),
+    };
+    let fields = NewField::ALL
+        .iter()
+        .map(|field| match field {
+            NewField::Title => FormField::Input(
+                "Name",
+                &form.title,
+                "optional: defaults to the directory name",
+            ),
+            NewField::Path => FormField::Input("Path", &form.path, ""),
+            NewField::Group => FormField::Input("Group", &form.group, "none"),
+            NewField::Tool => FormField::Choice(
+                "Tool",
+                app.settings
+                    .tools
+                    .get(form.tool)
+                    .cloned()
+                    .unwrap_or_default(),
+            ),
+            NewField::Account => FormField::Choice(
+                "Account",
+                match form.account.checked_sub(1) {
+                    None => match &app.settings.default_account {
+                        Some(a) => format!("default ({a})"),
+                        None => "default".into(),
+                    },
+                    Some(i) => app.settings.accounts.get(i).cloned().unwrap_or_default(),
+                },
+            ),
+            NewField::Start => FormField::Choice("Start", yes_no(form.start)),
+        })
+        .collect();
+    render_form(
+        f,
+        area,
+        &Form {
+            title,
+            fields,
+            focus: form
+                .busy
+                .is_none()
+                .then(|| NewField::ALL.iter().position(|x| *x == form.focus))
+                .flatten(),
+            error: form.error.as_ref(),
+            busy: form.busy.map(|_| "creating…"),
+            keys: "Tab/↑↓ field · ←→ change · Enter create · Esc cancel",
+        },
+    );
+}
+
+/// The fork dialog: like the new-session dialog, with the name and group
+/// prefilled (the fork has its source's path, tool and account).
+fn render_fork(f: &mut Frame<'_>, area: Rect, form: &ForkForm) {
+    let w = form_width(area);
+    let title = format!(
+        "Fork '{}'",
+        truncate(&form.source.1, usize::from(w.saturating_sub(14)))
+    );
+    let fields = ForkField::ALL
+        .iter()
+        .map(|field| match field {
+            ForkField::Title => FormField::Input("Name", &form.title, "default: <title>-fork"),
+            ForkField::Group => FormField::Input("Group", &form.group, "none"),
+            ForkField::Start => FormField::Choice("Start", yes_no(form.start)),
+        })
+        .collect();
+    render_form(
+        f,
+        area,
+        &Form {
+            title,
+            fields,
+            focus: form
+                .busy
+                .is_none()
+                .then(|| ForkField::ALL.iter().position(|x| *x == form.focus))
+                .flatten(),
+            error: form.error.as_ref(),
+            busy: form.busy.map(|_| "forking…"),
+            keys: "Tab/↑↓ field · ←→ change · Enter fork · Esc cancel",
+        },
+    );
 }
 
 /// A dialog's error message, wrapped to the dialog's content width `w`

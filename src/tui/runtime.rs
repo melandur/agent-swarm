@@ -37,7 +37,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use crate::core::util::now_ms;
-use crate::core::{Context, Error, NewSession, PassExtras, perf, recover};
+use crate::core::{Context, Error, ForkOptions, NewSession, PassExtras, perf, recover};
 use crate::tui::TuiOptions;
 use crate::tui::ansi;
 use crate::tui::app::{
@@ -526,6 +526,31 @@ fn perform_with(
                         attach: None,
                     },
                 }
+            }
+        }
+        Action::Fork(r) => {
+            let src = ctx.get_session(&r.source)?;
+            let s = ctx.fork_session(
+                &r.source,
+                ForkOptions {
+                    title: r.title,
+                    group: r.group,
+                },
+            )?;
+            let forked = format!("forked {} as {}", src.title, s.title);
+            let (message, warning) = if !r.start {
+                (forked, false)
+            } else {
+                match ctx.start_session(&s.id) {
+                    Ok(_) => (format!("{forked} and started it"), false),
+                    Err(e) => (format!("{forked}, but starting it failed: {e}"), true),
+                }
+            };
+            ActionOk {
+                message: Some(message),
+                warning,
+                select: Some(s.id),
+                attach: None,
             }
         }
         Action::StartThenAttach(id) => ActionOk {
@@ -1022,6 +1047,57 @@ mod tests {
                 .is_empty()
         );
         assert!(perform(&ctx, Action::Stop(id)).is_err());
+    }
+
+    #[test]
+    fn the_fork_action_maps_onto_the_core_api() {
+        // (no start: no tmux server is involved)
+        let (dir, ctx) = crate::core::manager::tests::test_ctx();
+        let src = ctx
+            .add_session(NewSession {
+                path: dir.path().to_path_buf(),
+                title: Some("api".into()),
+                group: Some("g".into()),
+                tool: Some("claude".into()),
+                no_parent: true,
+                ..NewSession::default()
+            })
+            .unwrap();
+        ctx.db
+            .set_tool_session(&src.id, Some("0a1b2c3d-1111-4222-8333-444455556666"), true)
+            .unwrap();
+        let fork = |title: Option<&str>, group: Option<Option<&str>>| {
+            perform(
+                &ctx,
+                Action::Fork(crate::tui::app::ForkRequest {
+                    source: src.id.clone(),
+                    title: title.map(str::to_string),
+                    group: group.map(|g| g.map(str::to_string)),
+                    start: false,
+                }),
+            )
+        };
+        let ok = fork(None, None).unwrap();
+        assert_eq!(ok.message.as_deref(), Some("forked api as api-fork"));
+        assert!(!ok.warning && ok.attach.is_none());
+        let f = ctx.get_session(ok.select.as_deref().unwrap()).unwrap();
+        assert_eq!(f.group.as_deref(), Some("g"));
+        assert_eq!(
+            f.fork_from.as_deref(),
+            Some("0a1b2c3d-1111-4222-8333-444455556666")
+        );
+        // a name taken in the group is an error (shown in the dialog)
+        assert_eq!(
+            fork(Some("api-fork"), None).unwrap_err().to_string(),
+            "a session titled 'api-fork' already exists in group 'g'"
+        );
+        let ok = fork(None, Some(None)).unwrap();
+        let f = ctx.get_session(ok.select.as_deref().unwrap()).unwrap();
+        assert_eq!((f.title.as_str(), f.group), ("api-fork", None));
+        assert_eq!(
+            fork(None, None).unwrap().message.as_deref(),
+            Some("forked api as api-fork-2")
+        );
     }
 
     /// Titles are unique per group: the dialogs' actions succeed for the

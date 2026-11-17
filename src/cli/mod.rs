@@ -18,7 +18,7 @@ use crate::core::config::{Config, TEMPLATE};
 use crate::core::model::{Session, Status};
 use crate::core::paths::Paths;
 use crate::core::util::{now_ms, short_id, write_atomic};
-use crate::core::{Context, ListFilter, NewSession, gc};
+use crate::core::{Context, ForkOptions, ListFilter, NewSession, gc};
 
 use args::{AddArgs, Cli, Cmd, ConfigCmd, GroupCmd, ImportCmd, InboxCmd, SessionCmd};
 
@@ -425,6 +425,41 @@ fn cmd_session(ctx: &Context, sc: SessionCmd, json: bool) -> Result<ExitCode> {
             let s = ctx.resolve(&target)?;
             let s = ctx.restart_session(&s.id)?;
             print_session(&s, json, "restarted")?;
+        }
+        SessionCmd::Fork {
+            target,
+            title,
+            group,
+            no_start,
+        } => {
+            let src = ctx.resolve(&target)?;
+            let s = ctx.fork_session(
+                &src.id,
+                ForkOptions {
+                    title,
+                    // An empty (or blank) group ungroups.
+                    group: group.map(|g| Some(g).filter(|g| !g.trim().is_empty())),
+                },
+            )?;
+            let forked = format!(
+                "forked {} as {} ({})",
+                output::clean(&src.qualified_title()),
+                output::clean(&s.qualified_title()),
+                short_id(&s.id)
+            );
+            let s = if no_start {
+                s
+            } else {
+                ctx.start_session(&s.id)
+                    .map_err(|e| anyhow!("{forked}, but starting it failed: {e}"))?
+            };
+            if json {
+                print_json(&s)?;
+            } else if no_start {
+                println!("{forked}");
+            } else {
+                println!("{forked} and started it");
+            }
         }
         SessionCmd::Attach { target, no_start } => {
             if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {

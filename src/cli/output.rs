@@ -273,6 +273,9 @@ pub fn session_details(s: &Session, pane: &PaneState, deaths: &[DeathRecord], no
             format!("{t}{}", if s.tool_resumable { " (resumable)" } else { "" }),
         );
     }
+    if let Some(f) = &s.fork_from {
+        kv("fork of", format!("{f} (its next start forks it)"));
+    }
     kv("created", format!("{} ago", format_age(s.created_at, now)));
     if let Some(a) = s.last_activity_at {
         kv("last activity", format!("{} ago", format_age(a, now)));

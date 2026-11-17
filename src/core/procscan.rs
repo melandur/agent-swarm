@@ -39,20 +39,41 @@ pub fn as_uuid(s: &str) -> Option<String> {
     Some(s.to_ascii_lowercase())
 }
 
+/// The flag that makes `--resume <uuid>` read a conversation into a new one
+/// (a fork) instead of continuing it: such a process does not hold `<uuid>`.
+const FORK_SESSION: &str = "--fork-session";
+
+/// Flags whose value is a conversation the process opens: `--session-id`
+/// always, `--resume`/`-r` unless the command line forks (`--fork-session`).
+fn opening_flags(forks: bool) -> &'static [&'static str] {
+    if forks {
+        &["--session-id"]
+    } else {
+        &["--resume", "-r", "--session-id"]
+    }
+}
+
 /// Conversation ids a command line opens: `--resume <uuid>`, `-r <uuid>`,
 /// `--session-id <uuid>` (also `--flag=<uuid>`), whether given as separate
-/// arguments or inside one `sh -c "..."` string.
+/// arguments or inside one `sh -c "..."` string. With `--fork-session` the
+/// resumed conversation is only read (copied into a new one), so it does not
+/// count.
 pub fn conversations_in_cmdline<S: AsRef<str>>(args: &[S]) -> Vec<String> {
     let mut words: Vec<&str> = Vec::new();
     for a in args {
         words.extend(a.as_ref().split_whitespace());
     }
+    let flags = opening_flags(
+        words
+            .iter()
+            .any(|w| w.trim_matches(|c| c == '"' || c == '\'') == FORK_SESSION),
+    );
     let mut out = Vec::new();
     for (i, w) in words.iter().enumerate() {
         let w = w.trim_matches(|c| c == '"' || c == '\'');
         let value = if let Some((flag, v)) = w.split_once('=') {
-            matches!(flag, "--resume" | "--session-id").then_some(v)
-        } else if matches!(w, "--resume" | "-r" | "--session-id") {
+            (flag != "-r" && flags.contains(&flag)).then_some(v)
+        } else if flags.contains(&w) {
             words.get(i + 1).copied()
         } else {
             None
@@ -71,14 +92,17 @@ pub fn conversations_in_cmdline<S: AsRef<str>>(args: &[S]) -> Vec<String> {
 
 /// Conversation ids a command line opens as separate arguments only
 /// (`--resume <uuid>` as two argv elements, or `--resume=<uuid>`), not
-/// mentioned inside a longer argument such as a `sh -c` script.
+/// mentioned inside a longer argument such as a `sh -c` script; with
+/// `--fork-session` the resumed one does not count (see
+/// [`conversations_in_cmdline`]).
 pub fn conversations_as_args<S: AsRef<str>>(args: &[S]) -> Vec<String> {
+    let flags = opening_flags(args.iter().any(|a| a.as_ref() == FORK_SESSION));
     let mut out = Vec::new();
     for (i, a) in args.iter().enumerate() {
         let a = a.as_ref();
         let value = if let Some((flag, v)) = a.split_once('=') {
-            matches!(flag, "--resume" | "--session-id").then_some(v)
-        } else if matches!(a, "--resume" | "-r" | "--session-id") {
+            (flag != "-r" && flags.contains(&flag)).then_some(v)
+        } else if flags.contains(&a) {
             args.get(i + 1).map(AsRef::as_ref)
         } else {
             None
@@ -280,6 +304,35 @@ mod tests {
         assert!(ids(&["claude", "--continue"]).is_empty());
         assert!(ids(&["less", U]).is_empty());
         assert!(ids(&["claude", "--model", U]).is_empty());
+    }
+
+    /// A fork (`--resume <uuid> --fork-session`) only reads `<uuid>` into a
+    /// new conversation: it does not hold it. A `--session-id` still counts.
+    #[test]
+    fn a_forking_command_line_does_not_hold_what_it_resumes() {
+        const N: &str = "99999999-1111-4222-8333-444455556666";
+        let ids = |a: &[&str]| conversations_in_cmdline(a);
+        let direct = |a: &[&str]| conversations_as_args(a);
+        for argv in [
+            vec!["claude", "--resume", U, "--fork-session"],
+            vec!["claude", "--fork-session", "-r", U, "--settings", "x"],
+            vec!["claude", &format!("--resume={U}"), "--fork-session"],
+        ] {
+            assert!(ids(&argv).is_empty(), "{argv:?}");
+            assert!(direct(&argv).is_empty(), "{argv:?}");
+        }
+        let wrapped = format!("exec claude --resume '{U}' --fork-session");
+        assert!(ids(&["sh", "-c", &wrapped]).is_empty());
+        assert_eq!(
+            ids(&["claude", "--resume", U, "--fork-session", "--session-id", N]),
+            vec![N.to_string()]
+        );
+        assert_eq!(
+            direct(&["claude", "--resume", U, "--fork-session", "--session-id", N]),
+            vec![N.to_string()]
+        );
+        // without the flag the resumed conversation is held, as before
+        assert_eq!(direct(&["claude", "--resume", U]), vec![U.to_string()]);
     }
 
     #[test]

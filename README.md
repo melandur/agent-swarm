@@ -12,7 +12,7 @@ status pass**.
 
 > Status: core library, CLI, terminal UI (`agent-swarm` with no arguments,
 > see [The TUI](#the-tui)), `import agent-deck`, archiving, parent
-> notifications, `send` between sessions, plus the robustness work that makes
+> notifications, `send` between sessions, [forks](#forking), plus the robustness work that makes
 > it a daily driver: [death records](#death-records) (why every session
 > ended), [`recover`](#recovering-after-a-reboot-or-server-exit) after a
 > reboot or server exit, and a tmux server in
@@ -274,6 +274,7 @@ Running `agent-swarm` without a subcommand opens the [TUI](#the-tui);
 | `session start <s>` | Start a stopped session. Claude resumes its conversation when one exists. The session is now meant to be running (`recover` brings it back after a server exit). |
 | `session stop <s>` | Kill the tmux session and mark it `stopped`. It is no longer meant to be running. |
 | `session restart <s>` | Stop if running, then start (claude: `--resume`). |
+| `session fork <s> [-t title] [-g group] [--no-start]` | A new Claude session whose conversation starts as a copy of this one's; started unless `--no-start`. Prints `forked <group/title> as <group/title> (<id>)`; `--json` the new session. See [Forking](#forking). |
 | `session attach <s> [--no-start]` | Attach this terminal; starts the session first unless `--no-start`. Inside a client of the same server it switches instead of nesting. After detaching, a finished turn is acknowledged. |
 | `session send <s> "msg" [--message-file f\|-] [--no-enter] [--raw]` | Paste text (multi-line safe; it may start with `-`), then press Enter, into the pane the session was launched in (never into another pane you split off; a session started by an older agent-swarm that has several panes is refused until restarted). A pane in copy mode (you scrolled back) or another tmux mode is taken out of it before Enter, so the text is submitted. Sent from inside another agent-swarm session to a non-shell session, the text is prefixed with `[agent-swarm from:<sender id>] ` (`--raw` turns that off). |
 | `session output <s> [-n 50] [--escapes]` | Last lines of the pane (lines, not screen rows: a long wrapped line counts once and is never cut). When the session is not running: the last lines recorded when it ended (with a note on stderr). |
@@ -291,6 +292,47 @@ Running `agent-swarm` without a subcommand opens the [TUI](#the-tui);
 | `config path \| show \| init [--force]` | Config helpers. |
 | `version`, `completion <shell>` | |
 | `hook <event>` (hidden) | Claude Code hook entry point. See below. |
+
+## Forking
+
+A fork is a **new** session whose Claude conversation starts as a copy of
+another session's; from there the two diverge (agent-deck's `f`/`F`). It
+is a peer of its source, not a child: it has no parent, so nothing it does
+reaches the source's inbox.
+
+```sh
+agent-swarm session fork api                        # work/api-fork, started
+agent-swarm session fork api -t spike -g lab --no-start
+```
+
+* **Defaults:** the source's path, account and group; the title
+  `<title>-fork`, or `-fork-2`, `-fork-3`, ... when the group has it (an
+  explicit `--title` must be free in the group). `--group ""` makes it
+  ungrouped.
+* **How:** the fork's first start runs `claude --resume <source
+  conversation> --fork-session` (Claude copies the conversation into a new
+  one and leaves the source's transcript untouched). Its first hook
+  (`SessionStart`, source `fork`) reports the new conversation id, which
+  becomes the fork's own: every later start is an ordinary `--resume` of
+  it. Until then (`session show` says `fork of <id>`), every start forks
+  again: a fork whose first launch failed, or was stopped before its id
+  was known, never resumes the source's conversation as its own.
+* **What can be forked:** a Claude session whose conversation has content
+  (it can be resumed), also while it runs (forking only reads its
+  transcript), also an archived one (the fork is not archived), also an
+  imported one. Not a shell or other tool, not a Claude session that has
+  not talked yet, and not a fork that has not learned its own conversation
+  yet. Its account must still be configured and its directory exist.
+* **The conversation guard:** a process running `--resume <id>
+  --fork-session` does not hold `<id>`, so neither the fork's start nor a
+  restart of its source is refused because of the other. The fork's own
+  conversation is guarded like any other once its id is known. (During
+  its first launch the fork's process does not name its new id on its
+  command line, so the command-line scan cannot see that it holds it.)
+* **TUI:** `f` forks the selected session with the defaults and starts the
+  fork in the background (the selection moves to it); `F` opens a dialog
+  like the new-session dialog, with the name and group prefilled and a
+  Start choice. Both are offered only for a session that can be forked.
 
 ## How status works
 
@@ -364,6 +406,7 @@ Sessions with the `claude` tool are launched like this:
 claude [args] --session-id <uuid>  --settings <runtime>/claude-settings-<gen>.json \
               --append-system-prompt-file <runtime>/identity.md
 claude [args] --resume <uuid>  ...                      # on start/restart once the conversation has content
+claude [args] --resume <source uuid> --fork-session ... # a fork's start until it knows its own id
 ```
 
 with `AGENT_SWARM_SESSION_ID`, `AGENT_SWARM_SOCKET`, `AGENT_SWARM_BIN` (and
@@ -425,7 +468,8 @@ been accepted yet. Until you accept it, the session shows as `starting`, then
 
 **One conversation, one process.** Before `claude --resume <uuid>`, agent-swarm
 looks for another process that has the same conversation open (a
-`--resume`/`--session-id <uuid>` argument in `/proc/*/cmdline`; Linux only).
+`--resume`/`--session-id <uuid>` argument in `/proc/*/cmdline`; Linux only;
+with `--fork-session` the resumed `<uuid>` is only read, so it does not count).
 tmux servers and clients are ignored (a tmux server keeps, for its whole
 life, the command line of the client that started it), and a conversation
 only mentioned inside a shell wrapper's command string (`sh -c "claude
@@ -557,7 +601,8 @@ default to it, `recover` is limited to it).
   for it and only what it takes: on a group `fold` (or `expand`), `new
   session here`, `delete group`; on a session `attach` (`start+attach` when
   it is not running), `start` or `stop` and `restart` as its state allows,
-  `ack` only for a finished turn, `new`, `child`, `rename`, `move`,
+  `ack` only for a finished turn, `new`, `child`, `fork` and `fork…` only
+  for a session that can be [forked](#forking), `rename`, `move`,
   `delete` (an action in flight hides what would be refused); with nothing
   selected just `new`. Then the list's (`filter`, `status`, `waiting` while
   a session waits, `archived`), then `keys` and `quit` at the right edge.
@@ -591,6 +636,8 @@ unbound action disappears everywhere. The defaults:
 | `attach` | `enter` | attach (detach with `[tmux] detach_key`, default `C-q`); on a stopped session it offers to start it first; on a group it folds |
 | `new` | `n` | new session (dialog: name, path, group, tool, account, start now; the name is optional and defaults to the directory's) |
 | `new_child` | `c` | new session as a **child** of the selected one |
+| `fork` | `f` | [fork](#forking) the selected session with the defaults and start the fork |
+| `fork_options` | `F` | fork with options (dialog: name, group, start now) |
 | `start` / `stop` / `restart` | `s` / `x` / `r` | |
 | `delete` | `d` `delete` | delete the session or the (empty or not) group, asks first |
 | `rename` | `R` | |
@@ -805,13 +852,16 @@ Consequences:
   another process").
 * A recorded death of a child is posted to its parent's inbox, also when a
   Claude hook (`SessionEnd`) had already marked the child `stopped`.
-* Storage: schema v5, migrated in place by the first command after the
+* Storage: schema v6, migrated in place by the first command after the
   upgrade (v3: new columns on `sessions`, a new `session_deaths` table; no
   row or value is changed, sessions that were live become "meant to be
   running"; v4: the launch's pane id, pid and start time, unknown for
   sessions launched before; v5: titles unique per group instead of
-  globally, an index swap in one transaction that changes no row).
-  `doctor` reads a v2, v3 or v4 database without migrating it. Sessions
+  globally, an index swap in one transaction that changes no row; v6:
+  `fork_from`, the conversation a [fork](#forking) forks until it knows its
+  own, empty for every existing session). All steps run in one
+  transaction: a failure leaves the store as it was.
+  `doctor` reads a v2 to v5 database without migrating it. Sessions
   launched before the upgrade have no launch facts (start time, boot id,
   server start), so their end is classified with less detail (no reboot
   detection, no uptime).
@@ -1129,8 +1179,10 @@ of `reconcile`, death classification, clock jumps, recover, wakes) and
 documents a defect not fixed yet is `#[ignore = "BUG: ..."]`.
 
 The integration tests (`tests/cli.rs`, `tests/import.rs`, `tests/parity.rs`,
-`tests/lifecycle.rs`, `tests/tui_e2e.rs`, `tests/review_findings.rs`) drive
-the real binary; `tests/review_findings.rs` holds the regression tests of an
+`tests/lifecycle.rs`, `tests/fork.rs`, `tests/tui_e2e.rs`,
+`tests/review_findings.rs`) drive
+the real binary (`tests/fork.rs`: forks, their first launch, retries and the
+conversation guard); `tests/review_findings.rs` holds the regression tests of an
 independent review (unreachable servers, split panes, conversation guards,
 restart/stop races, concurrent starts, tmux argument rewriting, reaping,
 hook bounds, file modes, broken pipes).

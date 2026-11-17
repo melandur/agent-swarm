@@ -70,6 +70,27 @@ pub struct NewSession {
     pub no_parent: bool,
 }
 
+/// Request for [`Context::fork_session`]. The fork gets the source's path,
+/// tool and account; no parent (a fork is a peer of its source, not its
+/// child: nothing it does reaches the source's inbox).
+#[derive(Debug, Clone, Default)]
+pub struct ForkOptions {
+    /// Defaults to `<source title>-fork` (de-duplicated within the group
+    /// with `-2`, `-3`, ...); an explicit title must be free in the group.
+    pub title: Option<String>,
+    /// `None`: the source's group; `Some(None)`: ungrouped.
+    pub group: Option<Option<String>>,
+}
+
+/// Suffix of a fork's default title.
+pub const FORK_SUFFIX: &str = "-fork";
+
+/// A fork's default title, before de-duplication: `<source title>-fork`
+/// (the source title shortened to keep it within the title limit).
+pub fn default_fork_title(source_title: &str) -> String {
+    crate::core::db::with_suffix(source_title, FORK_SUFFIX, MAX_TITLE)
+}
+
 /// Filter for [`Context::list_sessions`].
 #[derive(Debug, Clone, Default)]
 pub struct ListFilter {
@@ -316,6 +337,45 @@ fn shell_marker(tmux_name: &str) -> Vec<String> {
     ]
 }
 
+/// A new session row with a fresh id, never started (`stopped`, detail
+/// `created`), ungrouped, without account, parent or conversation.
+fn created_row(title: String, path: String, tool: Tool) -> Session {
+    let id = uuid::Uuid::new_v4().to_string();
+    let now = now_ms();
+    Session {
+        tmux_session: tmux_name_for(&id),
+        id,
+        title,
+        path,
+        group: None,
+        tool,
+        account: None,
+        status: Status::Stopped,
+        status_source: StatusSource::System,
+        status_detail: Some("created".into()),
+        status_updated_at: now,
+        status_rev: 0,
+        tool_session_id: None,
+        tool_resumable: false,
+        parent_id: None,
+        created_at: now,
+        last_activity_at: None,
+        archived_at: None,
+        launch_gen: 0,
+        desired_running: false,
+        ended_gen: 0,
+        started_at: None,
+        launch_boot_id: None,
+        launch_server_start: None,
+        launch_unit: None,
+        launch_server_unit: None,
+        launch_pane_id: None,
+        launch_pane_pid: None,
+        launch_pane_start: None,
+        fork_from: None,
+    }
+}
+
 /// tmux session name for a session id.
 pub fn tmux_name_for(id: &str) -> String {
     let hex: String = id
@@ -461,38 +521,11 @@ impl Context {
                 )
             }
         };
-        let id = uuid::Uuid::new_v4().to_string();
-        let now = now_ms();
         let s = Session {
-            tmux_session: tmux_name_for(&id),
-            id,
-            title,
-            path: path.to_string_lossy().into_owned(),
             group,
-            tool,
             account,
-            status: Status::Stopped,
-            status_source: StatusSource::System,
-            status_detail: Some("created".into()),
-            status_updated_at: now,
-            status_rev: 0,
-            tool_session_id: None,
-            tool_resumable: false,
             parent_id,
-            created_at: now,
-            last_activity_at: None,
-            archived_at: None,
-            launch_gen: 0,
-            desired_running: false,
-            ended_gen: 0,
-            started_at: None,
-            launch_boot_id: None,
-            launch_server_start: None,
-            launch_unit: None,
-            launch_server_unit: None,
-            launch_pane_id: None,
-            launch_pane_pid: None,
-            launch_pane_start: None,
+            ..created_row(title, path.to_string_lossy().into_owned(), tool)
         };
         let s = self.db.insert_session_titled(s, dedupe)?;
         log::info!(
@@ -501,6 +534,61 @@ impl Context {
             s.title,
             s.tool,
             s.path
+        );
+        Ok(s)
+    }
+
+    /// Fork session `id`: register a new Claude session (not started)
+    /// whose first start runs `claude --resume <source conversation>
+    /// --fork-session`, so its conversation begins as a copy of the
+    /// source's and the two diverge from there. Same path and account as
+    /// the source, its group unless `opts` says otherwise, no parent. The
+    /// source is only read (it may be running, or archived). Refused for a
+    /// session that cannot be forked ([`Session::fork_refusal`]).
+    pub fn fork_session(&self, id: &str, opts: ForkOptions) -> Result<Session> {
+        let src = self.get_session(id)?;
+        if let Some(why) = src.fork_refusal() {
+            return Err(Error::Invalid(why));
+        }
+        if let Some(a) = &src.account {
+            if !self.config.accounts.contains_key(a) {
+                return Err(Error::Invalid(format!(
+                    "'{}' uses account '{a}', which is not configured (define [accounts.{a}] in \
+                     config)",
+                    src.title
+                )));
+            }
+        }
+        if !Path::new(&src.path).is_dir() {
+            return Err(Error::Invalid(format!(
+                "working directory {} of '{}' no longer exists",
+                src.path, src.title
+            )));
+        }
+        let group = match opts.group {
+            None => src.group.clone(),
+            Some(g) => g.as_deref().map(validate_group).transpose()?,
+        };
+        // Like `add`: an explicit title must be free in the group, the
+        // default one is de-duplicated (`-fork-2`, ...) atomically.
+        let (title, dedupe) = match &opts.title {
+            Some(t) => (validate_title(t)?, false),
+            None => (default_fork_title(&src.title), true),
+        };
+        let s = Session {
+            group,
+            account: src.account.clone(),
+            fork_from: src.tool_session_id.clone(),
+            ..created_row(title, src.path.clone(), Tool::Claude)
+        };
+        let s = self.db.insert_session_titled(s, dedupe)?;
+        log::info!(
+            "forked session {} ({}) as {} ({}) from conversation {}",
+            src.short_id(),
+            src.title,
+            s.short_id(),
+            s.title,
+            s.fork_from.as_deref().unwrap_or("?")
         );
         Ok(s)
     }
@@ -815,7 +903,14 @@ impl Context {
             )?;
             return Err(Error::Invalid(msg));
         }
-        let mode = if s.tool == Tool::Claude && s.tool_session_id.is_some() && s.tool_resumable {
+        let mode = if s.tool == Tool::Claude && s.fork_from.is_some() {
+            // Until a fork has learned its own conversation id, every start
+            // forks again: never a plain resume of the source's. Its source
+            // may be running: forking only reads that transcript, so the
+            // guards below (for the conversation a start opens) do not
+            // apply to it.
+            LaunchMode::Fork
+        } else if s.tool == Tool::Claude && s.tool_session_id.is_some() && s.tool_resumable {
             LaunchMode::Resume
         } else {
             LaunchMode::Fresh
@@ -853,6 +948,7 @@ impl Context {
         let detail = match spec.mode {
             LaunchMode::Fresh => "launching",
             LaunchMode::Resume => "resuming",
+            LaunchMode::Fork => "forking",
         };
         // DB first: a hook from a fast-starting tool must land *after* this.
         // A compare-and-set on the generation: of two concurrent starts of
@@ -1938,6 +2034,221 @@ pub(crate) mod tests {
             .unwrap();
         let dry = ctx.status_pass_dry().unwrap();
         assert!(dry.changes.is_empty(), "{:?}", dry.changes);
+    }
+
+    const CONV: &str = "0a1b2c3d-1111-4222-8333-444455556666";
+
+    /// A Claude session whose conversation has content (as hooks leave it).
+    fn claude_with_conversation(
+        ctx: &Context,
+        dir: &Path,
+        title: &str,
+        group: Option<&str>,
+    ) -> Session {
+        let s = ctx
+            .add_session(NewSession {
+                path: dir.to_path_buf(),
+                title: Some(title.into()),
+                group: group.map(str::to_string),
+                tool: Some("claude".into()),
+                no_parent: true,
+                ..NewSession::default()
+            })
+            .unwrap();
+        ctx.db.set_tool_session(&s.id, Some(CONV), true).unwrap();
+        ctx.get_session(&s.id).unwrap()
+    }
+
+    fn fork(
+        ctx: &Context,
+        id: &str,
+        title: Option<&str>,
+        group: Option<Option<&str>>,
+    ) -> Result<Session> {
+        ctx.fork_session(
+            id,
+            ForkOptions {
+                title: title.map(str::to_string),
+                group: group.map(|g| g.map(str::to_string)),
+            },
+        )
+    }
+
+    #[test]
+    fn a_fork_is_a_peer_with_the_source_defaults_and_a_unique_title() {
+        let (dir, mut ctx) = test_ctx();
+        ctx.config
+            .accounts
+            .insert("work".into(), crate::core::config::AccountConfig::default());
+        let boss = add(&ctx, dir.path(), Some("boss"));
+        let src = ctx
+            .add_session(NewSession {
+                path: dir.path().to_path_buf(),
+                title: Some("api".into()),
+                group: Some("team".into()),
+                tool: Some("claude".into()),
+                account: Some("work".into()),
+                parent: Some(boss.id.clone()),
+                ..NewSession::default()
+            })
+            .unwrap();
+        ctx.db.set_tool_session(&src.id, Some(CONV), true).unwrap();
+        let src = ctx.get_session(&src.id).unwrap();
+
+        let f = fork(&ctx, &src.id, None, None).unwrap();
+        assert_eq!(f.title, "api-fork");
+        assert_eq!(f.group.as_deref(), Some("team"));
+        assert_eq!(f.path, src.path);
+        assert_eq!(f.tool, Tool::Claude);
+        assert_eq!(f.account.as_deref(), Some("work"));
+        assert_eq!(f.parent_id, None, "a peer, not a child (of anyone)");
+        assert_eq!(f.fork_from.as_deref(), Some(CONV));
+        assert_eq!(f.tool_session_id, None);
+        assert!(!f.tool_resumable);
+        assert_eq!(f.status, Status::Stopped);
+        assert_eq!(f.launch_gen, 0);
+        assert!(!f.desired_running);
+        assert_ne!(f.id, src.id);
+        assert_ne!(f.tmux_session, src.tmux_session);
+        // the default title is made unique within its group
+        assert_eq!(fork(&ctx, &src.id, None, None).unwrap().title, "api-fork-2");
+        assert_eq!(fork(&ctx, &src.id, None, None).unwrap().title, "api-fork-3");
+        let other = fork(&ctx, &src.id, None, Some(Some(" other "))).unwrap();
+        assert_eq!(
+            (other.title.as_str(), other.group.as_deref()),
+            ("api-fork", Some("other"))
+        );
+        let loose = fork(&ctx, &src.id, None, Some(None)).unwrap();
+        assert_eq!((loose.title.as_str(), loose.group), ("api-fork", None));
+        // an explicit title must be free in its group
+        let e = fork(&ctx, &src.id, Some("api-fork"), None).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "a session titled 'api-fork' already exists in group 'team'"
+        );
+        let named = fork(&ctx, &src.id, Some(" spike "), None).unwrap();
+        assert_eq!(named.title, "spike");
+        // a fork of a fork that has its own conversation forks that one
+        ctx.db
+            .set_tool_session(
+                &named.id,
+                Some("99999999-1111-4222-8333-444455556666"),
+                true,
+            )
+            .unwrap();
+        ctx.db
+            .write(|tx| {
+                tx.execute(
+                    "UPDATE sessions SET fork_from = NULL WHERE id = ?1",
+                    [&named.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let again = fork(&ctx, &named.id, None, None).unwrap();
+        assert_eq!(again.title, "spike-fork");
+        assert_eq!(
+            again.fork_from.as_deref(),
+            Some("99999999-1111-4222-8333-444455556666")
+        );
+        // the source is only read
+        assert_eq!(ctx.get_session(&src.id).unwrap(), src);
+        assert!(ctx.children(&src.id).unwrap().is_empty());
+        // a long title keeps the suffix within the limit
+        let long = "x".repeat(MAX_TITLE);
+        let lsrc = claude_with_conversation(&ctx, dir.path(), &long, None);
+        let lf = fork(&ctx, &lsrc.id, None, None).unwrap();
+        assert_eq!(lf.title.chars().count(), MAX_TITLE);
+        assert!(lf.title.ends_with("-fork"), "{}", lf.title);
+    }
+
+    #[test]
+    fn only_claude_sessions_with_a_conversation_can_be_forked() {
+        let (dir, mut ctx) = test_ctx();
+        let count = |ctx: &Context| {
+            ctx.list_sessions(&ListFilter {
+                include_archived: true,
+                ..ListFilter::default()
+            })
+            .unwrap()
+            .len()
+        };
+        let shell = add(&ctx, dir.path(), Some("sh"));
+        let e = fork(&ctx, &shell.id, None, None).unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "only Claude sessions can be forked; 'sh' is a shell session"
+        );
+        let fresh = ctx
+            .add_session(NewSession {
+                path: dir.path().to_path_buf(),
+                title: Some("fresh".into()),
+                tool: Some("claude".into()),
+                no_parent: true,
+                ..NewSession::default()
+            })
+            .unwrap();
+        let e = fork(&ctx, &fresh.id, None, None).unwrap_err().to_string();
+        assert!(
+            e.contains("'fresh' has no Claude conversation to fork yet"),
+            "{e}"
+        );
+        // an id without content (a new conversation nobody wrote to yet)
+        ctx.db
+            .set_tool_session(&fresh.id, Some(CONV), false)
+            .unwrap();
+        let e = fork(&ctx, &fresh.id, None, None).unwrap_err().to_string();
+        assert!(e.contains("has no Claude conversation to fork yet"), "{e}");
+        // a fork that has not learned its own conversation yet
+        let src = claude_with_conversation(&ctx, dir.path(), "src", None);
+        let pending = fork(&ctx, &src.id, None, None).unwrap();
+        let e = fork(&ctx, &pending.id, None, None).unwrap_err().to_string();
+        assert!(
+            e.contains("'src-fork' is a fork without a conversation of its own yet"),
+            "{e}"
+        );
+        // an archived source can be forked (the fork is not archived)
+        ctx.archive_session(&src.id, false).unwrap();
+        let f = fork(&ctx, &src.id, None, None).unwrap();
+        assert_eq!(f.archived_at, None);
+        assert_eq!(f.title, "src-fork-2");
+        // an invalid explicit title or group
+        assert!(fork(&ctx, &src.id, Some("  "), None).is_err());
+        assert!(fork(&ctx, &src.id, None, Some(Some(" "))).is_err());
+        // an account no longer configured
+        ctx.config
+            .accounts
+            .insert("gone".into(), crate::core::config::AccountConfig::default());
+        let acc = ctx
+            .add_session(NewSession {
+                path: dir.path().to_path_buf(),
+                title: Some("acc".into()),
+                tool: Some("claude".into()),
+                account: Some("gone".into()),
+                no_parent: true,
+                ..NewSession::default()
+            })
+            .unwrap();
+        ctx.db.set_tool_session(&acc.id, Some(CONV), true).unwrap();
+        ctx.config.accounts.remove("gone");
+        let e = fork(&ctx, &acc.id, None, None).unwrap_err().to_string();
+        assert!(e.contains("account 'gone', which is not configured"), "{e}");
+        // a working directory that is gone
+        let work = dir.path().join("vanishing");
+        std::fs::create_dir(&work).unwrap();
+        let v = claude_with_conversation(&ctx, &work, "v", None);
+        std::fs::remove_dir(&work).unwrap();
+        let e = fork(&ctx, &v.id, None, None).unwrap_err().to_string();
+        assert!(e.contains("no longer exists"), "{e}");
+        assert!(matches!(
+            fork(&ctx, "no-such-id", None, None),
+            Err(Error::SessionNotFound(_))
+        ));
+        // refusals create nothing
+        let before = count(&ctx);
+        let _ = fork(&ctx, &shell.id, None, None);
+        let _ = fork(&ctx, &src.id, Some("src-fork"), None);
+        assert_eq!(count(&ctx), before);
     }
 
     #[test]

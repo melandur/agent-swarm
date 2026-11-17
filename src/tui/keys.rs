@@ -61,6 +61,8 @@ pub enum Cmd {
     Attach,
     New,
     NewChild,
+    Fork,
+    ForkOptions,
     Start,
     Stop,
     Restart,
@@ -117,7 +119,7 @@ const fn def(
 /// of conflict resolution): the command, its `[keys]` name, its label, its
 /// scope and its default keys.
 #[rustfmt::skip]
-pub static ACTIONS: [ActionDef; 34] = {
+pub static ACTIONS: [ActionDef; 36] = {
     use Scope::{Filter, List};
     [
         def(Cmd::Down,           "down",            "Move down",                   List,   &["j", "down", "ctrl+n"]),
@@ -134,6 +136,8 @@ pub static ACTIONS: [ActionDef; 34] = {
         def(Cmd::Attach,         "attach",          "Attach (fold a group)",       List,   &["enter"]),
         def(Cmd::New,            "new",             "New session",                 List,   &["n"]),
         def(Cmd::NewChild,       "new_child",       "New child session",           List,   &["c"]),
+        def(Cmd::Fork,           "fork",            "Fork session",                List,   &["f"]),
+        def(Cmd::ForkOptions,    "fork_options",    "Fork with options",           List,   &["F"]),
         def(Cmd::Start,          "start",           "Start",                       List,   &["s"]),
         def(Cmd::Stop,           "stop",            "Stop",                        List,   &["x"]),
         def(Cmd::Restart,        "restart",         "Restart",                     List,   &["r"]),

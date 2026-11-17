@@ -226,6 +226,11 @@ pub struct Session {
     /// Start time of that process (clock ticks since boot; guards against
     /// pid reuse).
     pub launch_pane_start: Option<i64>,
+    /// A fork that has no conversation of its own yet: the Claude
+    /// conversation its next start forks (`--resume <id> --fork-session`).
+    /// Cleared once a hook reports the fork's own conversation id (then
+    /// stored in `tool_session_id`), so later starts resume that one.
+    pub fork_from: Option<String>,
 }
 
 impl Session {
@@ -236,6 +241,33 @@ impl Session {
     /// The current launch has started and its end is not recorded yet.
     pub fn launch_open(&self) -> bool {
         self.launch_gen > self.ended_gen
+    }
+
+    /// Why this session cannot be forked (`None`: it can). Only a Claude
+    /// session whose conversation has content (can be resumed) can: a
+    /// fork starts as a copy of that conversation. A fork that has not
+    /// learned its own conversation id yet cannot be forked either.
+    pub fn fork_refusal(&self) -> Option<String> {
+        if self.tool != Tool::Claude {
+            return Some(format!(
+                "only Claude sessions can be forked; '{}' is a {} session",
+                self.title, self.tool
+            ));
+        }
+        if self.fork_from.is_some() {
+            return Some(format!(
+                "'{}' is a fork without a conversation of its own yet: start it first, or fork \
+                 the session it was forked from",
+                self.title
+            ));
+        }
+        if self.tool_session_id.is_none() || !self.tool_resumable {
+            return Some(format!(
+                "'{}' has no Claude conversation to fork yet: start it and send it a message first",
+                self.title
+            ));
+        }
+        None
     }
 
     /// `<group>/<title>`, or `/<title>` for an ungrouped session: titles

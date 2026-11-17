@@ -210,6 +210,21 @@ pub enum SessionCmd {
     Stop { target: String },
     /// Stop and start again.
     Restart { target: String },
+    /// Fork a Claude session: a new session whose conversation starts as a
+    /// copy of this one's (`claude --resume <id> --fork-session`); started
+    /// unless --no-start.
+    Fork {
+        target: String,
+        /// Title (default: `<title>-fork`, `-fork-2`, ... if taken in the group).
+        #[arg(short, long)]
+        title: Option<String>,
+        /// Group (default: the source's; "" for ungrouped).
+        #[arg(short, long)]
+        group: Option<String>,
+        /// Create it, but do not start it.
+        #[arg(long)]
+        no_start: bool,
+    },
     /// Attach this terminal (starts the session first if needed).
     Attach {
         target: String,

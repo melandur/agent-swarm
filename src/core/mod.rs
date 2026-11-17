@@ -4,7 +4,7 @@
 //!
 //! * [`Context`] — owns [`Paths`], [`Config`], [`Db`] and [`Tmux`]. Build one
 //!   with [`Context::load`]. Session operations are methods on it (see
-//!   [`manager`]): `list_sessions`, `resolve`, `add_session`, `start_session`,
+//!   [`manager`]): `list_sessions`, `resolve`, `add_session`, `fork_session`, `start_session`,
 //!   `stop_session`, `restart_session`, `remove_session`, `rename_session`,
 //!   `send_text`, `capture_output`, `attach`, `acknowledge`, groups and inbox.
 //! * [`StatusEngine`] — `Context::status_pass()` runs one status pass
@@ -50,7 +50,7 @@ pub use config::Config;
 pub use db::Db;
 pub use death::{Cause, DeathRecord};
 pub use error::{Error, Result};
-pub use manager::{ListFilter, NewSession, SessionUpdate};
+pub use manager::{ForkOptions, ListFilter, NewSession, SessionUpdate};
 pub use model::{Group, InboxItem, Session, Status, StatusSource, Tool};
 pub use paths::Paths;
 pub use status::{Change, PassExtras, PassReport, StatusEngine};

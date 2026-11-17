@@ -104,6 +104,7 @@ fn row(i: usize, tool: Tool, status: Status, updated: i64) -> Session {
         launch_pane_id: None,
         launch_pane_pid: None,
         launch_pane_start: None,
+        fork_from: None,
     }
 }
 

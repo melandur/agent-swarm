@@ -428,7 +428,7 @@ pub(super) struct Hint {
 /// (the selection's most useful actions, then filter and status, ...), and
 /// `keys` and `quit` stay as long as anything does.
 fn prio(cmd: Cmd) -> u8 {
-    const ORDER: [Cmd; 16] = [
+    const ORDER: [Cmd; 18] = [
         Cmd::Keys,
         Cmd::Quit,
         Cmd::Attach,
@@ -444,6 +444,8 @@ fn prio(cmd: Cmd) -> u8 {
         Cmd::Rename,
         Cmd::Move,
         Cmd::NewChild,
+        Cmd::Fork,
+        Cmd::ForkOptions,
         Cmd::ToggleArchived,
     ];
     // (folding a group with another key ranks as Enter does)
@@ -492,6 +494,8 @@ fn selection_hints(app: &App) -> Vec<(Cmd, &'static str)> {
                 (&[Cmd::Ack], "ack"),
                 (&[Cmd::New], "new"),
                 (&[Cmd::NewChild], "child"),
+                (&[Cmd::Fork], "fork"),
+                (&[Cmd::ForkOptions], "fork…"),
                 (&[Cmd::Rename], "rename"),
                 (&[Cmd::Move], "move"),
                 (&[Cmd::Delete], "delete"),

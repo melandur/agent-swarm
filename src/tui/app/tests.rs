@@ -2257,3 +2257,210 @@ fn ended_sessions_preview_their_recorded_last_lines() {
     relaunched.launch_gen = 4;
     assert!(h.app.last_death(&relaunched).is_none());
 }
+
+// ----- forks -------------------------------------------------------------------
+
+/// `api` (work) can be forked: Claude with a conversation; `plain` (a
+/// Claude session that never talked) cannot.
+fn forkable() -> Vec<Session> {
+    let mut api = sess("a", "api", Some("work"), Status::Idle);
+    api.tool_session_id = Some("0a1b2c3d-1111-4222-8333-444455556666".into());
+    api.tool_resumable = true;
+    vec![api, sess("p", "plain", Some("work"), Status::Stopped)]
+}
+
+#[test]
+fn f_forks_the_selected_session_and_selects_the_fork() {
+    let mut h = H::new(forkable(), vec![group("work")]);
+    h.select_title("api");
+    assert!(h.app.offers(Cmd::Fork) && h.app.offers(Cmd::ForkOptions));
+    let fx = h.key('f');
+    assert_eq!(
+        runs(&fx),
+        vec![&Action::Fork(ForkRequest {
+            source: "a".into(),
+            title: None,
+            group: None,
+            start: true,
+        })]
+    );
+    assert_eq!(h.app.mode, Mode::Normal, "no dialog");
+    assert!(h.app.flash.as_ref().unwrap().text.contains("forking api"));
+    // the source is not busy: forking only reads it
+    assert!(h.app.pending.is_empty());
+    h.done(
+        req_of(&fx),
+        Ok(ActionOk {
+            message: Some("forked api as api-fork and started it".into()),
+            select: Some("f".into()),
+            ..ActionOk::default()
+        }),
+    );
+    let mut all = forkable();
+    all.push(sess("f", "api-fork", Some("work"), Status::Starting));
+    h.status(all, vec![group("work")]);
+    assert_eq!(h.selected(), "api-fork");
+    // a fork without a conversation of its own yet cannot be forked again
+    all = forkable();
+    let mut pending = sess("f", "api-fork", Some("work"), Status::Starting);
+    pending.fork_from = Some("0a1b2c3d-1111-4222-8333-444455556666".into());
+    all.push(pending);
+    h.status(all, vec![group("work")]);
+    assert_eq!(h.selected(), "api-fork");
+    assert!(!h.app.offers(Cmd::Fork));
+    // what cannot be forked is not offered, and says why
+    h.select_title("plain");
+    assert!(!h.app.offers(Cmd::Fork) && !h.app.offers(Cmd::ForkOptions));
+    assert!(runs(&h.key('f')).is_empty());
+    assert!(
+        h.app
+            .flash
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("'plain' has no Claude conversation to fork yet")
+    );
+    assert!(runs(&h.key('F')).is_empty());
+    assert_eq!(h.app.mode, Mode::Normal);
+    // nor on a group header
+    h.key('g');
+    assert_eq!(h.selected(), "[work]");
+    assert!(!h.app.offers(Cmd::Fork));
+    assert!(runs(&h.key('f')).is_empty());
+    assert!(
+        h.app
+            .flash
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("select the session to fork")
+    );
+}
+
+#[test]
+fn shift_f_opens_a_prefilled_fork_dialog() {
+    let mut h = H::new(forkable(), vec![group("work")]);
+    h.select_title("api");
+    h.key('F');
+    let Mode::Dialog(Dialog::Fork(f)) = &h.app.mode else {
+        panic!("expected the fork dialog, got {:?}", h.app.mode);
+    };
+    assert_eq!(f.source, ("a".to_string(), "api".to_string()));
+    assert_eq!(f.title.value(), "api-fork");
+    assert_eq!(f.group.value(), "work");
+    assert!(f.start);
+    assert_eq!(f.focus, ForkField::Title);
+    // as prefilled: the defaults (the core makes the name unique)
+    let fx = h.code(KeyCode::Enter);
+    assert_eq!(
+        runs(&fx),
+        vec![&Action::Fork(ForkRequest {
+            source: "a".into(),
+            title: None,
+            group: Some(Some("work".into())),
+            start: true,
+        })]
+    );
+    // a failure stays in the dialog
+    h.done(
+        req_of(&fx),
+        Err("a session titled 'spike' already exists in group 'work'".into()),
+    );
+    let Mode::Dialog(Dialog::Fork(f)) = &h.app.mode else {
+        panic!()
+    };
+    assert_eq!(
+        f.error.as_deref(),
+        Some("a session titled 'spike' already exists in group 'work'")
+    );
+    assert!(f.busy.is_none());
+    assert!(h.app.flash.is_none(), "error shown in the dialog only");
+    // a typed name, no group, not started; Tab goes around the fields
+    h.ctrl('u');
+    h.typ("spike");
+    h.code(KeyCode::Tab);
+    h.ctrl('u');
+    h.code(KeyCode::Tab);
+    h.key(' ');
+    let focus = |h: &H| match &h.app.mode {
+        Mode::Dialog(Dialog::Fork(f)) => f.focus,
+        m => panic!("{m:?}"),
+    };
+    assert_eq!(focus(&h), ForkField::Start);
+    h.code(KeyCode::Tab);
+    assert_eq!(focus(&h), ForkField::Title);
+    h.code(KeyCode::Up);
+    assert_eq!(focus(&h), ForkField::Start);
+    let fx = h.code(KeyCode::Enter);
+    assert_eq!(
+        runs(&fx),
+        vec![&Action::Fork(ForkRequest {
+            source: "a".into(),
+            title: Some("spike".into()),
+            group: Some(None),
+            start: false,
+        })]
+    );
+    // success closes it and selects the fork once listed
+    h.done(
+        req_of(&fx),
+        Ok(ActionOk {
+            message: Some("forked api as spike".into()),
+            select: Some("s".into()),
+            ..ActionOk::default()
+        }),
+    );
+    assert_eq!(h.app.mode, Mode::Normal);
+    let mut all = forkable();
+    all.push(sess("s", "spike", None, Status::Stopped));
+    h.status(all, vec![group("work")]);
+    assert_eq!(h.selected(), "spike");
+    // an emptied name is the default too; pasting goes to the focused field
+    h.select_title("api");
+    h.key('F');
+    h.ctrl('u');
+    h.code(KeyCode::Tab);
+    h.app.update(Msg::Paste("-two".into()), h.now);
+    let fx = h.code(KeyCode::Enter);
+    match runs(&fx).as_slice() {
+        [Action::Fork(r)] => {
+            assert_eq!(r.title, None);
+            assert_eq!(r.group, Some(Some("work-two".into())));
+        }
+        other => panic!("{other:?}"),
+    }
+    // Esc closes without forking
+    h.done(req_of(&fx), Ok(ActionOk::default()));
+    h.key('F');
+    assert!(runs(&h.code(KeyCode::Esc)).is_empty());
+    assert_eq!(h.app.mode, Mode::Normal);
+}
+
+#[test]
+fn fork_keys_follow_the_keymap() {
+    let mut h = H::new(forkable(), vec![group("work")]);
+    h.app.set_keymap(keymap(
+        r#"
+fork = "ctrl+f"
+fork_options = ""
+"#,
+    ));
+    assert!(h.app.flash.is_none(), "no problems");
+    h.select_title("api");
+    // the old keys do nothing, the new one forks
+    assert!(h.key('f').is_empty());
+    assert!(h.key('F').is_empty());
+    assert_eq!(h.app.mode, Mode::Normal);
+    match runs(&h.press("ctrl+f")).as_slice() {
+        [Action::Fork(r)] => assert_eq!(r.source, "a"),
+        other => panic!("{other:?}"),
+    }
+    // rebound on the keybinding screen: Fork with options gets 'o'
+    h.keys_at(Cmd::ForkOptions);
+    let fx = h.key('o');
+    assert_eq!(saves(&fx), vec![vec![edit("fork_options", Some(&["o"]))]]);
+    h.code(KeyCode::Esc);
+    assert_eq!(h.app.mode, Mode::Normal);
+    h.key('o');
+    assert!(matches!(h.app.mode, Mode::Dialog(Dialog::Fork(_))));
+}

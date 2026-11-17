@@ -618,6 +618,122 @@ fn child_dialog_names_the_parent() {
     assert!(s.contains("New child of '日本語"), "{s}");
 }
 
+/// The sample sessions with `api` given a conversation it can be forked
+/// from.
+fn sample_with_conversation() -> (Vec<Session>, Vec<Group>) {
+    let (mut s, g) = sample_sessions();
+    s[0].tool_session_id = Some("0a1b2c3d-1111-4222-8333-444455556666".into());
+    s[0].tool_resumable = true;
+    (s, g)
+}
+
+fn select_title(mut app: App, title: &str) -> App {
+    while app.selected_session().is_none_or(|x| x.title != title) {
+        key(&mut app, KeyCode::Down);
+    }
+    app
+}
+
+#[test]
+fn fork_dialog_shows_the_prefilled_name_group_and_start() {
+    let (s, g) = sample_with_conversation();
+    let mut app = select_title(app_with(s, g, (120, 30)), "api");
+    key(&mut app, KeyCode::Char('F'));
+    let rows = popup_rows(&draw(&app, 120, 30));
+    let all = rows.join("\n");
+    let row = |label: &str| {
+        rows.iter()
+            .find(|r| r.contains(label))
+            .unwrap_or_else(|| panic!("no {label}:\n{all}"))
+            .split_whitespace()
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(row("Name"), ["▌", "Name", "api-fork"]);
+    assert_eq!(row("Group"), ["Group", "work"]);
+    assert_eq!(row("Start"), ["Start", "yes"]);
+    assert!(all.contains("Enter fork · Esc cancel"), "{all}");
+    let s = screen(&draw(&app, 120, 30));
+    assert!(s.contains("Fork 'api'"), "{s}");
+    // an emptied name shows what it defaults to
+    app.update(
+        Msg::Key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)),
+        now(),
+    );
+    let all = popup_rows(&draw(&app, 120, 30)).join("\n");
+    assert!(all.contains("default: <title>-fork"), "{all}");
+}
+
+/// The fork chips are offered after `child` for a session that can be
+/// forked (Claude, with a conversation), never for one that cannot; they
+/// follow `[keys]` like every chip.
+#[test]
+fn fork_chips_only_for_sessions_that_can_be_forked() {
+    let (s, g) = sample_with_conversation();
+    let app = select_title(app_with(s.clone(), g.clone(), (220, 30)), "api");
+    assert_eq!(
+        footer_chips(&app, 220, 30)[0],
+        [
+            "⏎ attach",
+            "x stop",
+            "r restart",
+            "n new",
+            "c child",
+            "f fork",
+            "F fork…",
+            "R rename",
+            "m move",
+            "d delete"
+        ]
+    );
+    // a stopped one too (forking does not need it running)
+    let mut stopped = s.clone();
+    stopped[0].status = Status::Stopped;
+    let app = select_title(app_with(stopped, g.clone(), (220, 30)), "api");
+    assert!(footer_chips(&app, 220, 30)[0].contains(&"f fork".to_string()));
+    // api-tests has no conversation: no fork chips
+    let app = select_title(app_with(s.clone(), g.clone(), (220, 30)), "api-tests");
+    let chips = footer_chips(&app, 220, 30);
+    assert!(!chips[0].iter().any(|c| c.contains("fork")), "{chips:?}");
+    // rebound and unbound
+    let app = select_title(
+        with_keys(
+            app_with(s.clone(), g.clone(), (220, 30)),
+            "fork = \"ctrl+f\"\nfork_options = \"\"",
+        ),
+        "api",
+    );
+    let chips = footer_chips(&app, 220, 30);
+    assert!(chips[0].contains(&"^f fork".to_string()), "{chips:?}");
+    assert!(!chips[0].iter().any(|c| c.contains("fork…")), "{chips:?}");
+    // on a narrow footer the fork chips go before `child`
+    let app = select_title(app_with(s, g, (100, 30)), "api");
+    let hints = bars::footer_hints(&app);
+    let prio = |label: &str| hints.iter().find(|h| h.label == label).unwrap().prio;
+    assert!(prio("fork") > prio("child") && prio("fork…") > prio("fork"));
+    assert!(prio("archived") > prio("fork…"));
+}
+
+#[test]
+fn the_keys_screen_lists_both_fork_actions() {
+    let mut app = sample_app((120, 70));
+    key(&mut app, KeyCode::Char('?'));
+    let rows = popup_rows(&draw(&app, 120, 70));
+    let fork = keys_row(&rows, "fork");
+    assert!(
+        fork.contains("Fork session") && fork.contains(" f "),
+        "{fork}"
+    );
+    let options = keys_row(&rows, "fork_options");
+    assert!(
+        options.contains("Fork with options") && options.contains(" F "),
+        "{options}"
+    );
+    // listed right after the new child
+    let at = |id: &str| rows.iter().position(|r| r == keys_row(&rows, id)).unwrap();
+    assert_eq!(at("fork"), at("new_child") + 1);
+    assert_eq!(at("fork_options"), at("fork") + 1);
+}
+
 /// Cells of row `y` whose symbol is in `needle`'s text, as (x, cell).
 fn cells_of<'b>(buf: &'b Buffer, y: u16, needle: &str) -> Vec<&'b ratatui::buffer::Cell> {
     let line = &text(buf)[usize::from(y)];

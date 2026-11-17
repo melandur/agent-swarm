@@ -20,21 +20,28 @@ pub const BIN: &str = env!("CARGO_BIN_EXE_agent-swarm");
 /// `--settings` file like Claude would, echoes input lines. Its shebang is
 /// prepended by [`shared`]: the interpreter is a `claude-sh` symlink to
 /// `/bin/sh`, so tmux's `pane_current_command` (argv[0]) is not a shell name,
-/// like the real Claude Code's.
+/// like the real Claude Code's. `--resume <id> --fork-session` continues
+/// under a new conversation id (SessionStart source `fork`). Two switches
+/// (files in the data dir) make a launch end with status 7
+/// (`fake-fail-before-hooks`) or hang (`fake-silent`) before any hook.
 const FAKE_CLAUDE: &str = r#"
 [ "$1" = "--probe" ] && exit 0
 log="$AGENT_SWARM_DATA_DIR/fake-args-$AGENT_SWARM_SESSION_ID"
 printf '%s\n' "$@" > "$log"
 env | grep -E '^(AGENT_SWARM|CLAUDE_CONFIG_DIR)' | sort > "$log.env"
-settings=""; sid=""; source="startup"
+[ -e "$AGENT_SWARM_DATA_DIR/fake-fail-before-hooks" ] && { echo "fake: failing before any hook"; exit 7; }
+[ -e "$AGENT_SWARM_DATA_DIR/fake-silent" ] && { echo "fake: no hooks"; while :; do sleep 1; done; }
+settings=""; sid=""; source="startup"; fork=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --settings) settings="$2"; shift 2;;
     --session-id) sid="$2"; shift 2;;
     --resume) sid="$2"; source="resume"; shift 2;;
+    --fork-session) fork=1; shift;;
     *) shift;;
   esac
 done
+if [ -n "$fork" ]; then sid=$(cat /proc/sys/kernel/random/uuid); source="fork"; fi
 hook() {
   cmd=$(grep '"command":' "$settings" | grep " hook $1 " | sed 's/^ *"command": "//; s/",\{0,1\} *$//')
   out=$(printf '%s' "$2" | sh -c "$cmd")

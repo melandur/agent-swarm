@@ -1100,6 +1100,7 @@ fn plan(
             launch_pane_id: None,
             launch_pane_pid: None,
             launch_pane_start: None,
+            fork_from: None,
         };
         e.action = Action::Imported;
         e.title = Some(title);

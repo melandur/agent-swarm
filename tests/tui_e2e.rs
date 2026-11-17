@@ -560,7 +560,7 @@ fn tui_keys_come_from_the_config_and_the_keybinding_screen_saves_them() {
     // rebind stop on the keybinding screen: select it, press the new key
     host.keys(&["?"]);
     host.wait_for("Key bindings");
-    let down = vec!["Down"; 15];
+    let down = vec!["Down"; agent_swarm::tui::keys::Cmd::Stop as usize];
     host.keys(&down);
     host.wait("Stop selected", |s| s.contains("▶ Stop"));
     host.wait_for("Press a key to bind it to 'Stop'.");
@@ -600,6 +600,59 @@ fn tui_reports_bad_keys_and_still_starts() {
     assert!(s.contains("stop: 'ctrl+' is not a key"), "{s}");
     host.keys(&["Escape"]);
     host.wait("keys screen closed", |s| !s.contains("Key bindings"));
+    host.quit_and_check_restored();
+}
+
+/// `f` forks the selected Claude session (it has a conversation) and
+/// starts the fork in the background; the selection moves to the fork,
+/// whose first launch forks the source's conversation.
+#[test]
+fn tui_f_forks_the_selected_session() {
+    let env = Env::new();
+    let work = dir(&env, "a");
+    let o = env.json(&[
+        "launch",
+        &work,
+        "-t",
+        "alpha",
+        "-c",
+        "claude",
+        "--message",
+        "hello",
+    ]);
+    assert_eq!(o["message_sent"], true);
+    env.wait_status("alpha", "waiting", secs(15));
+    let conv = env.show("alpha")["tool_session_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let host = Host::start(&env, 220, 30);
+    let s = host.wait("the fork chips", |s| {
+        Host::selected(s).contains("alpha") && footer(s).contains(" f  fork ")
+    });
+    assert!(
+        footer(&s).contains(" c  child   f  fork   F  fork…   R  rename"),
+        "{s}"
+    );
+    host.keys(&["f"]);
+    host.wait_for("forked alpha as alpha-fork and started it");
+    host.wait_selected("alpha-fork");
+    let fid = env.show("alpha-fork")["id"].as_str().unwrap().to_string();
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let f = env.show(&fid);
+        if f["fork_from"].is_null() && f["tool_session_id"].is_string() {
+            assert_ne!(f["tool_session_id"], conv.as_str());
+            break;
+        }
+        assert!(Instant::now() < deadline, "{f:#}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(
+        env.fake_args(&fid)[..3],
+        ["--resume", conv.as_str(), "--fork-session"]
+    );
+    assert_eq!(env.show("alpha")["tool_session_id"], conv.as_str());
     host.quit_and_check_restored();
 }
 
