@@ -187,7 +187,7 @@ fn main_screen_shows_groups_sessions_preview_and_summary() {
     assert!(s.contains("▾ work (3)"), "{s}");
     assert!(s.contains("▾ personal (1)"), "{s}");
     // the first session is selected and marked
-    let sel = lines.iter().find(|l| l.contains('›')).unwrap();
+    let sel = lines.iter().find(|l| l.contains('▶')).unwrap();
     assert!(sel.contains("日本語"), "{sel}");
     // sessions hang off their group as a tree, the child one level deeper
     let api = lines.iter().position(|l| l.contains("├─ ● api ")).unwrap();
@@ -486,7 +486,7 @@ fn renders_at_every_size_without_panicking() {
 fn tiny_terminal_still_shows_the_selection() {
     let app = sample_app((12, 3));
     let s = screen(&draw(&app, 12, 3));
-    assert!(s.contains('›'), "{s}");
+    assert!(s.contains('▶'), "{s}");
 }
 
 #[test]
@@ -865,7 +865,7 @@ fn the_selection_is_a_bar_that_keeps_the_glyph_colour() {
     let buf = draw(&app, 100, 30);
     let a = app.areas();
     let y = row_of(&buf, "├─ ● api ");
-    assert_eq!(buf[(0, y)].symbol(), "›");
+    assert_eq!(buf[(0, y)].symbol(), "▶");
     let glyph_cell = cells_of(&buf, y, "●")[0];
     assert_eq!(glyph_cell.fg, Color::Green, "glyph keeps its colour");
     assert!(!glyph_cell.modifier.contains(Modifier::REVERSED));
@@ -1536,7 +1536,7 @@ fn no_color_keeps_states_distinguishable() {
             .modifier
             .contains(Modifier::BOLD)
     );
-    let y = row_of(&buf, "›");
+    let y = row_of(&buf, "▶");
     assert!(
         cells_of(&buf, y, "日本語")[0]
             .modifier
@@ -2420,7 +2420,7 @@ fn chrome_cells(app: &App, buf: &Buffer) -> Vec<(u16, u16)> {
 fn agent_deck_draws_every_cell_from_its_palette() {
     use crate::tui::theme::{AGENT_DECK, colours, contrast, tokyo_night};
     let palette = colours(&AGENT_DECK);
-    let glyphs = ["◌", "●", "◐", "○", "■", "✕"];
+    let glyphs = ["⟳", "●", "◐", "○", "■", "✕"];
     let mut popups = 0;
     for (name, mut app) in deck_states() {
         for (w, h) in [(120u16, 35u16), (60, 20), (40, 12)] {
@@ -2487,7 +2487,7 @@ fn agent_deck_selection_chips_and_names() {
     let y = row_of(&buf, "├─ ● api ");
     // the marker, the guide and the glyph stay on the background
     let (marker, guide) = (&buf[(0, y)], &buf[(1, y)]);
-    assert_eq!(marker.symbol(), "›");
+    assert_eq!(marker.symbol(), "▶");
     assert_eq!((marker.fg, marker.bg), (ACCENT, BG));
     assert!(marker.modifier.contains(Modifier::BOLD));
     assert_eq!((guide.fg, guide.bg), (TEXT, BG));
@@ -2554,7 +2554,7 @@ fn agent_deck_selection_chips_and_names() {
     let buf = draw(&app, 120, 35);
     let r = popup_rect(&buf).unwrap();
     assert_eq!((buf[(r.x, r.y)].fg, buf[(r.x, r.y)].bg), (PURPLE, SURFACE));
-    let y = row_of(&buf, "› Move down");
+    let y = row_of(&buf, "▶ Move down");
     let cap = cells_of(&buf, y, " j ");
     assert!(cap.iter().all(|c| (c.fg, c.bg) == (ACCENT, SURFACE_DARK)));
     assert!(
@@ -2957,7 +2957,7 @@ fn the_keys_screen_has_a_selection_bar_and_a_filled_prompt() {
             let bar = theme::in_bar(theme::text());
             let cap = theme::key_chip_in_bar();
             let y = (c.y..c.y + c.height)
-                .find(|y| buf[(c.x, *y)].symbol() == "›")
+                .find(|y| buf[(c.x, *y)].symbol() == "▶")
                 .unwrap_or_else(|| panic!("no selected row: {at}"));
             assert!(text(&buf)[usize::from(y)].contains("Go to the t"), "{at}");
             for x in c.x + 1..c.x + c.width {
@@ -3010,5 +3010,269 @@ fn the_keys_screen_has_a_selection_bar_and_a_filled_prompt() {
                 }
             }
         }
+    }
+}
+
+// ----- agent-deck's glyphs: the marker, the logo, starting ------------------
+
+/// The column where `needle` starts on row `y`.
+fn col_of(buf: &Buffer, y: u16, needle: &str) -> u16 {
+    let line = &text(buf)[usize::from(y)];
+    let start = line
+        .find(needle)
+        .unwrap_or_else(|| panic!("{needle:?} not in {line:?}"));
+    u16::try_from(width(&line[..start])).unwrap()
+}
+
+/// The rows of `r` that show the selection marker.
+fn marked_rows(buf: &Buffer, r: Rect) -> Vec<u16> {
+    (r.y..r.y + r.height)
+        .filter(|y| (r.x..r.x + r.width).any(|x| buf[(x, *y)].symbol() == theme::MARKER))
+        .collect()
+}
+
+/// `▶`, in the marker's style, sits in the gutter of the selected row and
+/// nowhere else: on group and session rows of the list, and on the
+/// keybinding screen.
+#[test]
+fn the_marker_is_on_the_selected_row_only() {
+    for t in Theme::ALL {
+        let mut app = sample_app((120, 30));
+        app.settings.theme = t;
+        for _ in 0..app.rows.len() {
+            let buf = draw(&app, 120, 30);
+            let a = app.areas();
+            let at = format!("{} row {}:\n{}", t.name(), app.selected, screen(&buf));
+            let h = usize::from(a.list_inner.height);
+            let y = a.list_inner.y + u16::try_from(app.selected - list_scroll(&app, h)).unwrap();
+            assert_eq!(marked_rows(&buf, buf.area), vec![y], "{at}");
+            let marker = &buf[(a.list_inner.x, y)];
+            assert_eq!(marker.symbol(), "▶", "{at}");
+            let _palette = theme::apply(t);
+            let style = theme::marker();
+            assert_eq!(marker.fg, style.fg.unwrap_or(Color::Reset), "{at}");
+            assert!(marker.modifier.contains(style.add_modifier), "{at}");
+            drop(_palette);
+            // the gutter of every other row is blank
+            for row in a.list_inner.y..a.list_inner.y + a.list_inner.height {
+                if row != y {
+                    assert_eq!(buf[(a.list_inner.x, row)].symbol(), " ", "{row}: {at}");
+                }
+            }
+            key(&mut app, KeyCode::Down);
+        }
+        // the keybinding screen: the selected action only
+        key(&mut app, KeyCode::Char('?'));
+        for _ in 0..4 {
+            let buf = draw(&app, 120, 30);
+            let at = format!("{}:\n{}", t.name(), screen(&buf));
+            let r = popup_rect(&buf).unwrap_or_else(|| panic!("{at}"));
+            let c = popup_content(r, false);
+            let rows = marked_rows(&buf, c);
+            assert_eq!(rows.len(), 1, "{at}");
+            assert_eq!(buf[(c.x, rows[0])].symbol(), "▶", "{at}");
+            let Mode::Keys(v) = &app.mode else {
+                panic!("the keybinding screen closed")
+            };
+            let label = v.cmd().label();
+            assert!(
+                text(&buf)[usize::from(rows[0])].contains(&format!("▶ {label}")),
+                "{label}: {at}"
+            );
+            key(&mut app, KeyCode::Down);
+        }
+    }
+}
+
+/// The header starts with agent-deck's logo, "●◐○" right before the name:
+/// a dot is lit (its status colour) while a session has its status, else
+/// unlit, in both themes; before the first status pass all are unlit.
+#[test]
+fn the_header_logo_lights_a_dot_per_status_present() {
+    use crate::tui::theme::tokyo_night::{BG, COMMENT, DIM, GREEN, YELLOW};
+    let mixes: [&[Status]; 8] = [
+        &[],
+        &[Status::Running],
+        &[Status::Waiting],
+        &[Status::Idle],
+        &[Status::Running, Status::Idle, Status::Idle],
+        &[Status::Waiting, Status::Stopped],
+        // none of the logo's statuses: all unlit
+        &[Status::Starting, Status::Stopped, Status::Error],
+        &[
+            Status::Running,
+            Status::Waiting,
+            Status::Idle,
+            Status::Error,
+        ],
+    ];
+    for t in Theme::ALL {
+        let (lit, unlit, bg) = match t {
+            Theme::AgentDeck => ([GREEN, YELLOW, DIM], COMMENT, BG),
+            Theme::Terminal => (
+                [Color::Green, Color::Yellow, Color::Reset],
+                Color::DarkGray,
+                Color::Reset,
+            ),
+        };
+        let check = |app: &App, present: &[Status]| {
+            let buf = draw(app, 120, 30);
+            let top = &text(&buf)[0];
+            let at = format!("{} {present:?}: {top}", t.name());
+            assert!(top.starts_with(" ●◐○ agent-swarm  "), "{at}");
+            for (i, st) in theme::LOGO.iter().enumerate() {
+                let c = &buf[(1 + u16::try_from(i).unwrap(), 0)];
+                assert_eq!(c.symbol(), glyph(*st), "{at}");
+                let want = if present.contains(st) { lit[i] } else { unlit };
+                assert_eq!(c.fg, want, "{st}: {at}");
+                assert_eq!(c.bg, bg, "{st}: {at}");
+                assert!(
+                    !c.modifier.intersects(Modifier::REVERSED | Modifier::DIM),
+                    "{at}"
+                );
+            }
+            // the name right after it, as agent-deck's "●◐○ Agent Deck"
+            assert_eq!(col_of(&buf, 0, "agent-swarm"), 5, "{at}");
+        };
+        let mut loading = App::new(settings(), (120, 30), now());
+        loading.settings.theme = t;
+        check(&loading, &[]);
+        for mix in mixes {
+            let sessions = mix
+                .iter()
+                .enumerate()
+                .map(|(i, st)| sess(&format!("s{i}"), &format!("t{i}"), None, *st))
+                .collect();
+            let mut app = app_with(sessions, vec![], (120, 30));
+            app.settings.theme = t;
+            check(&app, mix);
+        }
+    }
+}
+
+/// The logo is the first part of the header to go: it shows only with
+/// everything else (the status words, pass time, version, health); just
+/// below that width the rest is still whole. No width panics.
+#[test]
+fn a_narrow_header_drops_the_logo_first() {
+    let version = concat!("v", env!("CARGO_PKG_VERSION"));
+    let parts = [
+        "◐ 1 waiting",
+        "● 1 running",
+        "○ 1 idle",
+        "✕ 1 error",
+        "■ 1 stopped",
+        "pass 2.3ms",
+        "tmux ✓",
+        version,
+    ];
+    for t in Theme::ALL {
+        // a chips line and none (the header shows the active filter)
+        for (h, keys) in [(30u16, vec![]), (12, vec![KeyCode::Tab])] {
+            let mut app = sample_app((120, h));
+            app.settings.theme = t;
+            for k in keys {
+                key(&mut app, k);
+            }
+            let mut first: Option<u16> = None;
+            let mut prev = String::new();
+            for w in 0..=160u16 {
+                app.update(Msg::Resize(w, h), now());
+                let buf = draw(&app, w, h);
+                let top = text(&buf).into_iter().next().unwrap_or_default();
+                let at = format!("{} {w}x{h}: {top:?}", t.name());
+                let logo = top.starts_with(" ●◐○ agent-swarm");
+                match first {
+                    None if logo => {
+                        first = Some(w);
+                        // one cell less: everything but the logo
+                        assert!(prev.starts_with(" agent-swarm"), "{at}\n{prev:?}");
+                        for p in parts {
+                            assert!(prev.contains(p), "{p}: {prev:?}");
+                        }
+                    }
+                    None => assert!(!top.contains("◐○"), "{at}"),
+                    Some(_) => assert!(logo, "the logo came and went: {at}"),
+                }
+                if logo {
+                    for p in parts {
+                        assert!(top.contains(p), "{p}: {at}");
+                    }
+                }
+                prev = top;
+            }
+            let first = first.unwrap_or_else(|| panic!("{} {h}: no logo", t.name()));
+            assert!(
+                (100..=130).contains(&first),
+                "{} {h}: from {first}",
+                t.name()
+            );
+        }
+    }
+}
+
+/// `⟳` and `▶` take one cell like every other glyph: with a starting
+/// session selected, the list's columns (glyph, title, tool, divider) and
+/// the preview's (field values, the chips at the right edge) line up.
+#[test]
+fn the_starting_glyph_and_the_marker_keep_the_columns_aligned() {
+    let s = vec![
+        sess("b1", "booting", Some("g"), Status::Starting),
+        sess("r1", "running", Some("g"), Status::Running),
+        sess("i1", "resting", Some("g"), Status::Idle),
+    ];
+    for t in Theme::ALL {
+        let mut app = app_with(s.clone(), vec![group("g")], (120, 30));
+        app.settings.theme = t;
+        while app.selected_session().is_none_or(|x| x.title != "booting") {
+            key(&mut app, KeyCode::Down);
+        }
+        let buf = draw(&app, 120, 30);
+        let at = format!("{}:\n{}", t.name(), screen(&buf));
+        let a = app.areas();
+        let rows = [
+            (row_of(&buf, "⟳ booting"), "⟳"),
+            (row_of(&buf, "● running"), "●"),
+            (row_of(&buf, "○ resting"), "○"),
+        ];
+        assert_eq!(buf[(0, rows[0].0)].symbol(), "▶", "{at}");
+        assert_eq!(buf[(0, rows[1].0)].symbol(), " ", "{at}");
+        let glyph_x = col_of(&buf, rows[0].0, "⟳");
+        let tool_x = col_of(&buf, rows[0].0, "claude");
+        let d = a.divider.unwrap().x;
+        for (y, g) in rows {
+            assert_eq!(col_of(&buf, y, g), glyph_x, "{g}: {at}");
+            assert_eq!(buf[(glyph_x + 1, y)].symbol(), " ", "{g}: {at}");
+            assert_ne!(buf[(glyph_x + 2, y)].symbol(), " ", "{g}: {at}");
+            assert_eq!(col_of(&buf, y, "claude"), tool_x, "{g}: {at}");
+            assert_eq!(buf[(d, y)].symbol(), "│", "{g}: {at}");
+        }
+        // the bar runs from the title to the list's edge
+        let _palette = theme::apply(t);
+        let bar = theme::in_bar(theme::text());
+        for x in glyph_x + 2..a.list.width {
+            let c = &buf[(x, rows[0].0)];
+            assert_eq!(c.bg, bar.bg.unwrap_or(Color::Reset), "{x}: {at}");
+            assert!(c.modifier.contains(bar.add_modifier), "{x}: {at}");
+        }
+        drop(_palette);
+        // the preview: its title with the status, chips flush right; the
+        // field values in one column
+        let p = a.preview.unwrap().header;
+        let title = &text(&buf)[usize::from(p.y)];
+        assert!(title.contains("booting  ⟳ starting"), "{at}");
+        let right = p.x + p.width - 1;
+        assert_eq!(buf[(right - 1, p.y)].symbol(), "g", "{at}");
+        let status = row_of(&buf, "Status        ⟳ starting");
+        let path = row_of(&buf, "/work/booting");
+        assert_eq!(
+            col_of(&buf, status, "⟳ starting"),
+            col_of(&buf, path, "/work/booting"),
+            "{at}"
+        );
+        // the header and chips count it
+        let lines = text(&buf);
+        assert!(lines[0].contains("⟳ 1 starting"), "{at}");
+        assert!(lines[1].contains(" ⟳ 1 "), "{at}");
     }
 }

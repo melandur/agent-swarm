@@ -484,7 +484,7 @@ fn row_line<'a>(app: &'a App, row: &'a Row, selected: bool, ctx: &RowCtx) -> Lin
     let w = ctx.w;
     let mut head = Spans::default();
     head.push(
-        if selected { "›" } else { " " },
+        if selected { theme::MARKER } else { " " },
         if selected {
             theme::marker()
         } else {

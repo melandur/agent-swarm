@@ -10,8 +10,8 @@
 //!   surface), with agent-deck's roles: accent-blue headings, key chips and
 //!   selection bar, cyan group names, status colours on the glyphs, orange
 //!   Claude. Text has a WCAG contrast of at least 4.5 on what it is drawn
-//!   on; only decoration (rules, separators) and status glyphs use the
-//!   dimmer colours, as in agent-deck.
+//!   on; only decoration (rules, separators, the logo's unlit dots) and
+//!   status glyphs use the dimmer colours, as in agent-deck.
 //! * `terminal`: only the terminal's own ANSI palette and modifiers — never
 //!   RGB or 256-colour indices, no background — so the UI follows the
 //!   terminal theme. Within that palette only colours that read on both
@@ -23,7 +23,7 @@
 //!
 //! `NO_COLOR` and terminals that do not advertise 24-bit colour get the
 //! `terminal` theme. Nothing essential relies on colour alone: statuses
-//! differ by glyph, emphasis uses bold, the selection has a `›` marker.
+//! differ by glyph, emphasis uses bold, the selection has a `▶` marker.
 //! Pane previews keep the colours of the captured pane.
 
 use std::cell::Cell;
@@ -196,6 +196,9 @@ pub struct Palette {
     pub key_chip_in_bar: Style,
     /// The selection marker.
     pub marker: Style,
+    /// A dot of the header logo while no session has its status (a lit one
+    /// is in the status colour).
+    pub logo_unlit: Style,
     /// The selection bar (what is in it keeps only bold and italic).
     pub bar: Style,
     /// The text of a chip filled with a colour; `None`: reverse video in
@@ -260,6 +263,8 @@ pub mod tokyo_night {
     pub const TEXT: Color = Color::from_u32(0xc0caf5);
     pub const TEXT_SECONDARY: Color = Color::from_u32(0xa9b1d6);
     pub const DIM: Color = Color::from_u32(0x787c99);
+    /// Tokyo Night's comment colour: an unlit dot of the header logo.
+    pub const COMMENT: Color = Color::from_u32(0x565f89);
     pub const ACCENT: Color = Color::from_u32(0x7aa2f7);
     pub const PURPLE: Color = Color::from_u32(0xbb9af7);
     pub const CYAN: Color = Color::from_u32(0x7dcfff);
@@ -305,6 +310,7 @@ pub static TERMINAL: Palette = {
         key_chip: bold(Color::Blue).add_modifier(Modifier::REVERSED),
         key_chip_in_bar: bold(Color::Blue).add_modifier(Modifier::REVERSED),
         marker: bold(Color::Blue),
+        logo_unlit: fg(Color::DarkGray),
         bar: plain.add_modifier(Modifier::REVERSED),
         chip_text: None,
         chip_fill: plain,
@@ -365,6 +371,7 @@ pub static AGENT_DECK: Palette = {
         key_chip: bold(BG).bg(ACCENT),
         key_chip_in_bar: bold(ACCENT).bg(SURFACE_DARK),
         marker: bold(ACCENT),
+        logo_unlit: fg(COMMENT),
         bar: Style::new().fg(BG).bg(ACCENT),
         chip_text: Some(BG),
         chip_fill: Style::new().bg(SURFACE),
@@ -456,9 +463,10 @@ pub const ALLOWED_FG: [Color; 8] = [
     Color::DarkGray,
 ];
 
+/// The glyph of a status, as agent-deck draws it.
 pub fn glyph(s: Status) -> &'static str {
     match s {
-        Status::Starting => "◌",
+        Status::Starting => "⟳",
         Status::Running => "●",
         Status::Waiting => "◐",
         Status::Idle => "○",
@@ -469,6 +477,24 @@ pub fn glyph(s: Status) -> &'static str {
 
 pub fn status_color(s: Status) -> Color {
     palette().status[status_index(s)]
+}
+
+/// The selection marker in the left gutter of a list (the sessions, the
+/// keybinding screen), as agent-deck draws it.
+pub const MARKER: &str = "▶";
+
+/// The statuses of the header logo's dots, left to right ("●◐○", their
+/// glyphs, as agent-deck draws it).
+pub const LOGO: [Status; 3] = [Status::Running, Status::Waiting, Status::Idle];
+
+/// A dot of the header logo ([`LOGO`]): lit in the status colour while a
+/// session has the status, else in the theme's unlit colour.
+pub fn logo(s: Status, lit: bool) -> Style {
+    if lit {
+        Style::new().fg(status_color(s))
+    } else {
+        palette().logo_unlit
+    }
 }
 
 /// Statuses that need the user: drawn bold everywhere.
@@ -757,6 +783,7 @@ pub(crate) fn colours(p: &Palette) -> Vec<Color> {
         key_chip,
         key_chip_in_bar,
         marker,
+        logo_unlit,
         bar,
         chip_text,
         chip_fill,
@@ -802,6 +829,7 @@ pub(crate) fn colours(p: &Palette) -> Vec<Color> {
         *key_chip,
         *key_chip_in_bar,
         *marker,
+        *logo_unlit,
         *bar,
         *chip_fill,
         *error,

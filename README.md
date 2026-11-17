@@ -501,11 +501,11 @@ unchanged.
 default to it, `recover` is limited to it).
 
 ```
- agent-swarm  ◐ 1 waiting · ● 2 running · ○ 3 idle        pass 2.3ms · tmux ✓ · v0.1.0
+ ●◐○ agent-swarm  ◐ 1 waiting · ● 2 running · ○ 3 idle    pass 2.3ms · tmux ✓ · v0.1.0
   All 6   ◐ 1   ● 2   ○ 3   ✕ 0   ■ 0   /api   Esc clears
  SESSIONS 6 ───────────────────────┬─ PREVIEW ─────────────────────────────────────────
  ▾ work (3)                  ◐1 ●1 │ api  ● running                      claude   work
-›├─ ● api                   claude │
+▶├─ ● api                   claude │
  │  └─ ◐ api-tests          claude │ Status        ● running · 2m ago
  └─ ○ docs                   shell │ Path          ~/code/api
  ▾ personal (3)                    │ …
@@ -515,12 +515,14 @@ default to it, `recover` is limited to it).
   ⏎  attach   x  stop   n  new  │   /  filter   ⇥  status        │   ?  keys   q  quit
 ```
 
-* **Header.** The app name (and the `-g` group), the sessions per status,
-  and on the right the time of the last status pass, the health of tmux
-  (`tmux ✓`, `tmux: no server`, `tmux ✗ <error>`) and the database, and the
-  version. `⚠ [keys]` marks problems in the [`[keys]`](#keys) table until
-  they are fixed. On a narrow terminal the least useful parts go first;
-  health always stays.
+* **Header.** agent-deck's logo, `●◐○` (a dot lit in its status colour
+  while a session is running, waiting or idle, dim while none is), the app
+  name (and the `-g` group), the sessions per status, and on the right the
+  time of the last status pass, the health of tmux (`tmux ✓`, `tmux: no
+  server`, `tmux ✗ <error>`) and the database, and the version. `⚠ [keys]`
+  marks problems in the [`[keys]`](#keys) table until they are fixed. On a
+  narrow terminal the least useful parts go first, the logo first; health
+  always stays.
 * **Status filter chips** (second line): `All` and one chip per status with
   its count; the active one is filled (reverse video in the `terminal`
   theme). The text filter (`/api`), the key that clears the filters and
@@ -530,10 +532,11 @@ default to it, `recover` is limited to it).
 * **Sessions** (left): groups with their counts and status badges (`▾`
   expanded, `▸` collapsed, remembered in the database), sessions hanging off
   them as a tree (`├─`, `└─`, children under their parent). A row shows the
-  status glyph, the title (bold when the session waits or failed), why it
-  waits or how it died, and the tool at the row's end (narrow rows shorten
-  the title first; the times are in the preview). The
-  selection is a bar (reverse video in the `terminal` theme) with a `›` in
+  status glyph (agent-deck's: `⟳` starting, `●` running, `◐` waiting, `○`
+  idle, `■` stopped, `✕` error), the title (bold when the session waits or
+  failed), why it waits or how it died, and the tool at the row's end
+  (narrow rows shorten the title first; the times are in the preview). The
+  selection is a bar (reverse video in the `terminal` theme) with a `▶` in
   the gutter; archived sessions are italic. The title says how many
   sessions are listed (`3/9` while filtering) and how many rows are
   scrolled off (`↑2 ↓5`).
@@ -717,7 +720,7 @@ still applies until the TUI exits and the error is shown.
   colour; tool names orange for Claude; purple tool and cyan group chips
   in the preview; purple frames for prompts and the keybinding screen,
   green for new sessions, yellow for questions, red for deleting; rules
-  and separators in `#414868`. Behind a popup the screen is drawn in
+  and separators in `#414868`, the logo's unlit dots in `#565f89`. Behind a popup the screen is drawn in
   `#787c99` on `#16161e`; its fields are filled with `#16161e`, the focused
   one with `#2e3c64`. Text is drawn with a WCAG contrast of at least 4.5 on
   what it is on, so where agent-deck writes in its dim greys (versions,
@@ -726,7 +729,7 @@ still applies until the TUI exits and the error is shown.
 * **`terminal`**: only the terminal's own palette (no RGB, no 256-colour
   indices) and its own background, so the UI follows the terminal theme;
   only colours that read on dark and light backgrounds; the selection and
-  chips in reverse video. Behind a popup the screen is dim; fields are
+  chips in reverse video, the logo's unlit dots dark grey. Behind a popup the screen is dim; fields are
   underlined, the focused one in reverse video.
 
 The TUI falls back to `terminal` when **`NO_COLOR`** is set (and non-empty)
@@ -739,7 +742,7 @@ included; the selection (reverse video) and the status glyphs remain.
 Pane previews keep the colours of the captured pane; in `agent-deck` its
 default colours are the theme's text and background. In every theme
 nothing relies on colour alone: one glyph per status, bold for sessions
-that want you, the `›` marker on the selection.
+that want you, the `▶` marker on the selection.
 
 ## Death records
 

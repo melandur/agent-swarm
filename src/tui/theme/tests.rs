@@ -375,6 +375,7 @@ fn agent_deck_text_has_enough_contrast() {
         TEXT,
         TEXT_SECONDARY,
         DIM,
+        COMMENT,
         ACCENT,
         PURPLE,
         CYAN,
@@ -386,6 +387,68 @@ fn agent_deck_text_has_enough_contrast() {
     for c in colours(&AGENT_DECK) {
         assert!(tokyo.contains(&c), "{c:?}");
     }
+}
+
+/// agent-deck's glyphs: one per status, the selection marker, the logo's
+/// dots. Each is one cell, measured as the TUI measures every glyph
+/// (`unicode-width`), and laid out so by ratatui.
+#[test]
+fn glyphs_are_agent_decks_and_one_cell_wide() {
+    use ratatui::buffer::CellWidth;
+    use ratatui::text::Span;
+    let table = [
+        (Status::Starting, "⟳"),
+        (Status::Running, "●"),
+        (Status::Waiting, "◐"),
+        (Status::Idle, "○"),
+        (Status::Stopped, "■"),
+        (Status::Error, "✕"),
+    ];
+    for (s, g) in table {
+        assert_eq!(glyph(s), g, "{s}");
+    }
+    let mut distinct: Vec<&str> = STATUSES.iter().map(|s| glyph(*s)).collect();
+    distinct.sort_unstable();
+    distinct.dedup();
+    assert_eq!(distinct.len(), STATUSES.len(), "one glyph per status");
+    assert_eq!(MARKER, "▶");
+    let logo: String = LOGO.iter().map(|s| glyph(*s)).collect();
+    assert_eq!(logo, "●◐○");
+    for g in STATUSES.iter().map(|s| glyph(*s)).chain([MARKER]) {
+        assert_eq!(crate::tui::text::width(g), 1, "{g}");
+        assert_eq!(crate::core::text::width(g), 1, "{g} in a terminal");
+        let laid: usize = Span::raw(g)
+            .styled_graphemes(Style::default())
+            .map(|c| usize::from(c.symbol.cell_width()))
+            .sum();
+        assert_eq!(laid, 1, "{g} in ratatui's buffer");
+    }
+}
+
+/// A dot of the header logo is lit in its status colour, else unlit (the
+/// comment colour in agent-deck, `DarkGray` in the terminal theme): never
+/// the same colour, so a lit dot is told apart from an unlit one.
+#[test]
+fn logo_dots_are_lit_in_their_status_colour() {
+    for (theme, lit, unlit) in [
+        (Theme::AgentDeck, [GREEN, YELLOW, DIM], COMMENT),
+        (
+            Theme::Terminal,
+            [Color::Green, Color::Yellow, Color::Reset],
+            Color::DarkGray,
+        ),
+    ] {
+        let _t = apply(theme);
+        for (s, c) in LOGO.into_iter().zip(lit) {
+            assert_eq!(logo(s, true), Style::new().fg(c), "{} {s}", theme.name());
+            assert_eq!(logo(s, true).fg, Some(status_color(s)));
+            assert_eq!(logo(s, false), Style::new().fg(unlit), "{}", theme.name());
+            assert_ne!(logo(s, true), logo(s, false), "{} {s}", theme.name());
+        }
+    }
+    // the unlit dots are decoration: dimmer than the dimmest lit one
+    let _t = apply(Theme::AgentDeck);
+    assert!(contrast(COMMENT, BG) < contrast(DIM, BG));
 }
 
 /// agent-deck's roles: the colours it gives the same things.

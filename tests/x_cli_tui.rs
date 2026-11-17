@@ -564,7 +564,7 @@ impl Host {
     fn selected(screen: &str) -> String {
         screen
             .lines()
-            .find(|l| l.contains('›'))
+            .find(|l| l.contains('▶'))
             .unwrap_or("")
             .to_string()
     }
@@ -4124,7 +4124,7 @@ mod render_props {
                     let buf = draw(&app);
                     let s = screen(&buf);
                     assert!(
-                        s.contains('›'),
+                        s.contains('▶'),
                         "{w}x{h} down={down}: no selection marker\n{s}"
                     );
                     if let Some(sel) = app.selected_session() {
@@ -5007,7 +5007,7 @@ fn tui_rows_line_up_in_a_real_terminal() {
         let line = host
             .capture_escapes()
             .lines()
-            .find(|l| l.contains('›'))
+            .find(|l| l.contains('▶'))
             .unwrap()
             .to_string();
         // one run: no hole before the divider

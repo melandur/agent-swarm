@@ -164,7 +164,7 @@ fn action_row(
     };
     let mut s = Spans::default();
     s.push(
-        if selected { "›" } else { " " },
+        if selected { theme::MARKER } else { " " },
         if selected {
             theme::marker()
         } else {

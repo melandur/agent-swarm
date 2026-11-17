@@ -1,5 +1,5 @@
-//! The bars around the panes: the header (app name, counts per status,
-//! health), the status filter chips, the section titles with the divider,
+//! The bars around the panes: the header (logo and app name, counts per
+//! status, health), the status filter chips, the section titles with the divider,
 //! and the footer below its rule (key hints, messages, the filter input).
 //!
 //! The footer is the one place for key hints, in three groups: what the
@@ -59,10 +59,18 @@ pub(super) fn render_header(app: &App, f: &mut Frame<'_>, a: &Areas) {
 }
 
 /// "agent-swarm · group", plus the active filters when there is no chips
-/// line to show them.
-fn brand(app: &App, with_filters: bool) -> Spans<'static> {
+/// line to show them; with `logo` (the counts per status) agent-deck's
+/// logo before the name: "●◐○ agent-swarm", each dot lit while a session
+/// has its status (running, waiting, idle).
+fn brand(app: &App, with_filters: bool, logo: Option<&Counts>) -> Spans<'static> {
     let mut s = Spans::default();
     s.push(" ", theme::text());
+    if let Some(counts) = logo {
+        for st in theme::LOGO {
+            s.push(glyph(st), theme::logo(st, counts[status_index(st)] > 0));
+        }
+        s.push(" ", theme::text());
+    }
     s.push("agent-swarm", theme::heading());
     if let Some(g) = &app.settings.scope_group {
         s.push(" · ", theme::muted());
@@ -168,11 +176,19 @@ fn right_side(health: &Spans<'static>, pass: Option<&str>, version: bool) -> Spa
 }
 
 fn header_line(app: &App, counts: &Counts, w: usize, one_line: bool) -> Line<'static> {
-    let left = brand(app, one_line);
     let health = health(app);
     let pass = app.pass_ms.map(|ms| format!("pass {ms:.1}ms"));
-    // Drop the least useful parts first: pass time, version, then the
-    // status words; health always stays.
+    // Drop the least useful parts first: the logo (shown only with
+    // everything else), pass time, version, then the status words; health
+    // always stays.
+    let left = brand(app, one_line, Some(counts));
+    let words = count_spans(app, counts, true);
+    let right = right_side(&health, pass.as_deref(), true);
+    let need = left.width + 2 + words.width + 2 + right.width + 1;
+    if need <= w {
+        return assemble(left, Some(words), right, w);
+    }
+    let left = brand(app, one_line, None);
     for full in [true, false] {
         let counts = count_spans(app, counts, full);
         let variants: &[(bool, bool)] = if full {

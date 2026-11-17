@@ -138,11 +138,11 @@ impl Host {
         self.wait(needle, |s| s.contains(needle))
     }
 
-    /// The selected list row (marked with `›`).
+    /// The selected list row (marked with `▶`).
     fn selected(screen: &str) -> String {
         screen
             .lines()
-            .find(|l| l.contains('›'))
+            .find(|l| l.contains('▶'))
             .unwrap_or("")
             .to_string()
     }
@@ -562,7 +562,7 @@ fn tui_keys_come_from_the_config_and_the_keybinding_screen_saves_them() {
     host.wait_for("Key bindings");
     let down = vec!["Down"; 15];
     host.keys(&down);
-    host.wait("Stop selected", |s| s.contains("› Stop"));
+    host.wait("Stop selected", |s| s.contains("▶ Stop"));
     host.wait_for("Press a key to bind it to 'Stop'.");
     host.text("X");
     let s = host.wait_for("saved to");
