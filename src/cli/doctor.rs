@@ -87,7 +87,7 @@ pub fn run(json: bool, reset_perf: bool) -> Result<ExitCode> {
             paths.log_file().display(),
             config.effective_log_level(),
             config.log.max_size_mb,
-            config.log.max_files + 1
+            u64::from(config.log.max_files) + 1
         ),
     );
 
@@ -148,6 +148,15 @@ pub fn run(json: bool, reset_perf: bool) -> Result<ExitCode> {
             Level::Info,
             format!(
                 "{} does not exist yet (created by the first command)",
+                paths.db_file().display()
+            ),
+        );
+    } else if std::fs::metadata(paths.db_file()).is_ok_and(|m| m.len() == 0) {
+        add(
+            "database",
+            Level::Info,
+            format!(
+                "{} is empty (initialised by the next command)",
                 paths.db_file().display()
             ),
         );

@@ -74,6 +74,12 @@ impl Default for ReconcileOptions {
     }
 }
 
+/// How far a timestamp may lie in the future (another process's clock
+/// read, rounding) before it is taken as written by a clock that was since
+/// stepped back: such a time is outside every grace and activity window
+/// (waiting for the clock to catch up could take hours).
+pub const CLOCK_SLACK_MS: i64 = 1_000;
+
 /// One row update computed by [`reconcile`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Change {
@@ -145,7 +151,10 @@ fn derived_live_status(tool: &Tool, pane: &PaneInfo, now: i64, opts: &ReconcileO
             }
         }
         Tool::Custom(_) => {
-            if now - pane.activity * 1000 <= opts.activity_window_ms {
+            // Activity "in the future" (the clock was stepped back since)
+            // is not fresh output.
+            let since = now - pane.activity * 1000;
+            if (-CLOCK_SLACK_MS..=opts.activity_window_ms).contains(&since) {
                 Status::Running
             } else {
                 Status::Idle
@@ -166,11 +175,22 @@ pub fn reconcile(
     // The launch's end has not been recorded yet. A live status without an
     // open launch (rows from before death records) counts too.
     let is_open = |row: &Session| row.launch_open() || row.status.is_live();
+    // A start writes `starting` before it creates the tmux session: a
+    // missing session is not an end yet, for a while. Not once the start
+    // recorded the pane tmux created (the session existed and is gone), and
+    // not for a status written "in the future" (the clock was stepped back
+    // since: waiting for it to catch up could take hours).
+    let starting_grace = |row: &Session| {
+        row.status == Status::Starting
+            && row.launch_pane_id.is_none()
+            && (-CLOCK_SLACK_MS..opts.starting_grace_ms).contains(&(now - row.status_updated_at))
+    };
     // Open launches whose tmux session vanished, per server they ran on:
-    // several at once means the server went away under them.
+    // several at once means the server went away under them. (A start
+    // still in its grace has not vanished.)
     let mut vanished: HashMap<Option<i64>, usize> = HashMap::new();
     for row in rows {
-        if is_open(row) && snap.get(&row.tmux_session).is_none() {
+        if is_open(row) && snap.get(&row.tmux_session).is_none() && !starting_grace(row) {
             *vanished.entry(row.launch_server_start).or_insert(0) += 1;
         }
     }
@@ -182,7 +202,7 @@ pub fn reconcile(
         let mut reopen = false;
         let target: Option<(Status, Option<String>)> = match pane {
             None => match row.status {
-                Status::Starting if age < opts.starting_grace_ms => None,
+                _ if starting_grace(row) => None,
                 _ if open => {
                     let end = PaneEnd::Missing {
                         server_running: snap.server_running,
@@ -216,6 +236,13 @@ pub fn reconcile(
                 }
             }
             Some(p) => match row.status {
+                // Claude reported its end (SessionEnd) and its process is
+                // still exiting (MCP servers shutting down, a wrapper
+                // script): the pane's death will close the launch. Adopting
+                // it back first would show stopped -> idle -> stopped.
+                Status::Stopped if row.status_source == StatusSource::Hook && row.launch_open() => {
+                    None
+                }
                 Status::Stopped => (age >= opts.adopt_grace_ms).then(|| {
                     reopen = true;
                     (
@@ -260,9 +287,12 @@ pub fn reconcile(
             },
         };
 
+        // (activity "in the future", from before the clock was stepped
+        // back, is not stored: later activity could not replace it)
         let pane_activity_ms = pane
             .filter(|p| !p.dead && p.activity > 0)
-            .map(|p| p.activity * 1000);
+            .map(|p| p.activity * 1000)
+            .filter(|a| *a <= now + CLOCK_SLACK_MS);
         let prev_activity = row.last_activity_at.unwrap_or(0);
         match target {
             Some((to, detail)) => out.push(Change {
@@ -865,6 +895,48 @@ pub fn plan_wakes(
     plans
 }
 
+/// `meta` key: when `[inbox] wake_parents` was turned (back) on, ms.
+pub const META_WAKE_SINCE: &str = "wake_parents_since";
+
+/// `meta` key: a status pass ran with `[inbox] wake_parents` off (ms).
+pub const META_WAKES_OFF: &str = "wake_parents_off";
+
+/// Inbox items posted before this (ms) are never typed. When waking is
+/// turned (back) on after passes ran with it off, that is now: turning
+/// `[inbox] wake_parents` on never types a backlog of old items into
+/// parents. Without such a pass (it was always on), every pending item
+/// counts.
+fn wake_epoch(db: &Db) -> Result<i64> {
+    if db.get_meta(META_WAKES_OFF)?.is_none() {
+        return Ok(db
+            .get_meta(META_WAKE_SINCE)?
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(i64::MIN));
+    }
+    let now = now_ms();
+    db.write(|tx| {
+        tx.execute("DELETE FROM meta WHERE key = ?1", [META_WAKES_OFF])?;
+        tx.execute(
+            "INSERT INTO meta(key, value) VALUES (?1, ?2) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![META_WAKE_SINCE, now.to_string()],
+        )?;
+        Ok(())
+    })?;
+    log::info!("[inbox] wake_parents was turned on: older inbox items are not typed");
+    Ok(now)
+}
+
+/// A pass with `[inbox] wake_parents` off: remember that, so turning it on
+/// later starts a new epoch ([`wake_epoch`]). One read; a write only on the
+/// first such pass.
+pub fn wakes_disabled(db: &Db) -> Result<()> {
+    if db.get_meta(META_WAKES_OFF)?.is_none() {
+        db.meta_or_insert(META_WAKES_OFF, &now_ms().to_string())?;
+    }
+    Ok(())
+}
+
 /// Join the notices of one wake into a single line of bounded length.
 pub fn compose_wake_line(texts: &[&str]) -> String {
     let mut line = String::new();
@@ -901,7 +973,7 @@ pub fn wake_parents(
     if report.tmux_error.is_some() {
         return Ok(0);
     }
-    let pending = db.pending_wakes()?;
+    let pending = db.pending_wakes_since(wake_epoch(db)?)?;
     if pending.is_empty() {
         return Ok(0);
     }
@@ -1686,5 +1758,81 @@ mod tests {
             db.pending_wakes().unwrap()[0].notice.as_deref(),
             Some("stopped tmux session gone")
         );
+    }
+
+    /// A start that recorded the pane tmux created is past the window the
+    /// starting grace covers: its vanished session is ended at once.
+    #[test]
+    fn starting_grace_only_until_the_pane_is_recorded() {
+        let mut r = row("a", Tool::Claude, Status::Starting, NOW - 1_000);
+        r.launch_gen = 1;
+        assert!(reconcile(&[r.clone()], &snap(vec![]), NOW, &opts()).is_empty());
+        r.launch_pane_id = Some("%3".into());
+        let c = reconcile(&[r], &snap(vec![]), NOW, &opts());
+        assert_eq!(statuses(&c), vec![("a".into(), Some(Status::Stopped))]);
+        assert!(c[0].death.is_some());
+    }
+
+    /// Rows still in their starting grace have not vanished: they never make
+    /// another row's end look like "several sessions vanished at once".
+    #[test]
+    fn a_start_in_its_grace_is_not_a_vanished_session() {
+        let mut gone = row("a", Tool::Shell, Status::Idle, NOW - 60_000);
+        gone.launch_gen = 1;
+        gone.started_at = Some(NOW - 60_000);
+        gone.launch_server_start = Some(1);
+        let mut starting = row("b", Tool::Shell, Status::Starting, NOW - 1_000);
+        starting.launch_gen = 1;
+        starting.launch_server_start = Some(1);
+        let mut s = snap(vec![]);
+        s.server_running = false;
+        let c = reconcile(&[gone, starting], &s, NOW, &opts());
+        assert_eq!(c.len(), 1);
+        let d = c[0].death.as_ref().unwrap();
+        assert_eq!(d.verdict.cause, death::Cause::SessionGone, "{d:?}");
+    }
+
+    /// Claude said it ended (SessionEnd) while its process is still exiting:
+    /// the live pane is not adopted back (stopped -> idle -> stopped); its
+    /// death is recorded when the pane dies. A closed launch with a live
+    /// pane is still adopted.
+    #[test]
+    fn a_claude_that_reported_its_end_is_not_adopted_while_exiting() {
+        let mut r = row("a", Tool::Claude, Status::Stopped, NOW - 60_000);
+        r.status_source = StatusSource::Hook;
+        r.launch_gen = 1;
+        r.ended_gen = 0;
+        let live = snap(vec![pane("as-a", false, None, "claude", NOW / 1000)]);
+        assert!(reconcile(&[r.clone()], &live, NOW, &opts()).is_empty());
+        let dead = snap(vec![pane("as-a", true, Some(0), "claude", NOW / 1000)]);
+        let c = reconcile(&[r.clone()], &dead, NOW, &opts());
+        assert!(c[0].death.is_some(), "{c:?}");
+        r.ended_gen = 1;
+        let c = reconcile(&[r], &live, NOW, &opts());
+        assert!(c[0].reopen, "{c:?}");
+    }
+
+    /// Turning `[inbox] wake_parents` on after passes ran with it off never
+    /// types the backlog: only items posted since are pending.
+    #[test]
+    fn enabling_wakes_later_skips_older_items() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session(&sample("p", "parent")).unwrap();
+        db.insert_session(&sample("c", "child")).unwrap();
+        db.push_inbox("p", Some("c"), "done", "old", 1).unwrap();
+        // always on: every pending item counts
+        assert_eq!(wake_epoch(&db).unwrap(), i64::MIN);
+        // a pass with waking off, then on again
+        wakes_disabled(&db).unwrap();
+        let epoch = wake_epoch(&db).unwrap();
+        assert!(epoch > 1);
+        assert!(db.pending_wakes_since(epoch).unwrap().is_empty());
+        db.push_inbox("p", Some("c"), "done", "new", now_ms() + 1)
+            .unwrap();
+        let pending = db.pending_wakes_since(wake_epoch(&db).unwrap()).unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].body, "new");
+        // the epoch stays until waking is turned off again
+        assert_eq!(wake_epoch(&db).unwrap(), epoch);
     }
 }

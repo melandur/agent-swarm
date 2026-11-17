@@ -9,6 +9,24 @@ use crate::core::model::{Session, Status};
 use crate::core::text::{pad_right, truncate, truncate_start, width};
 use crate::core::util::{format_age, format_duration_ms, no_color, short_id, tilde_home};
 
+/// `s` with every control character shown as an escape (`\u{1b}`):
+/// titles, paths, group names and recorded text can contain anything, and
+/// must never reach the terminal as escape sequences.
+pub fn clean(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.chars().any(char::is_control) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// Whether to emit ANSI colours on stdout.
 pub fn color_enabled() -> bool {
     !no_color() && std::io::stdout().is_terminal()
@@ -96,16 +114,16 @@ pub fn sessions_table(
         .map(|s| {
             let cell = |v: String| (v.clone(), v);
             let status_plain = s.status.as_str().to_string();
-            let why = reason(s, last_deaths.get(&s.id));
+            let why = clean(&reason(s, last_deaths.get(&s.id))).into_owned();
             vec![
                 cell(short_id(&s.id).to_string()),
-                cell(truncate(&s.title, 40).into_owned()),
-                cell(s.group.clone().unwrap_or_else(|| "-".into())),
-                cell(s.tool.as_str().to_string()),
+                cell(truncate(&clean(&s.title), 40).into_owned()),
+                cell(clean(s.group.as_deref().unwrap_or("-")).into_owned()),
+                cell(clean(s.tool.as_str()).into_owned()),
                 (status_plain, status_colored(s.status, color)),
                 cell(if why.is_empty() { "-".into() } else { why }),
                 cell(format_age(s.status_updated_at, now)),
-                cell(truncate_start(&tilde_home(&s.path), 50).into_owned()),
+                cell(truncate_start(&clean(&tilde_home(&s.path)), 50).into_owned()),
             ]
         })
         .collect();
@@ -129,9 +147,9 @@ pub fn deaths_section(deaths: &[DeathRecord], now: i64, with_tail: bool) -> Stri
             "  {} ago  launch #{}  {}{}\n",
             format_age(d.at(), now),
             d.launch_gen,
-            d.summary,
+            clean(&d.summary),
             match &d.unit {
-                Some(u) => format!("  [{u}]"),
+                Some(u) => format!("  [{}]", clean(u)),
                 None => String::new(),
             }
         ));
@@ -139,7 +157,7 @@ pub fn deaths_section(deaths: &[DeathRecord], now: i64, with_tail: bool) -> Stri
             if let Some(t) = d.tail.as_deref().filter(|t| !t.trim().is_empty()) {
                 out.push_str("  last output:\n");
                 for l in t.lines() {
-                    out.push_str(&format!("  │ {l}\n"));
+                    out.push_str(&format!("  │ {}\n", clean(l)));
                 }
             }
         }
@@ -150,7 +168,7 @@ pub fn deaths_section(deaths: &[DeathRecord], now: i64, with_tail: bool) -> Stri
 /// Multi-line detail view of one session.
 pub fn session_details(s: &Session, now: i64) -> String {
     let mut out = String::new();
-    let mut kv = |k: &str, v: String| out.push_str(&format!("{k:<14} {v}\n"));
+    let mut kv = |k: &str, v: String| out.push_str(&format!("{k:<14} {}\n", clean(&v)));
     kv("id", s.id.clone());
     kv("title", s.title.clone());
     kv(
@@ -254,11 +272,11 @@ pub fn import_report(r: &ImportReport, config_file: &std::path::Path) -> String 
             details.extend(e.notes.iter().cloned());
             vec![
                 cell(action.to_string()),
-                cell(truncate(&title, 40).into_owned()),
-                cell(e.source_tool.clone()),
-                cell(e.group.clone().unwrap_or_else(|| "-".into())),
+                cell(truncate(&clean(&title), 40).into_owned()),
+                cell(clean(&e.source_tool).into_owned()),
+                cell(clean(e.group.as_deref().unwrap_or("-")).into_owned()),
                 cell(conv),
-                cell(details.join("; ")),
+                cell(clean(&details.join("; ")).into_owned()),
             ]
         })
         .collect();
@@ -280,7 +298,7 @@ pub fn import_report(r: &ImportReport, config_file: &std::path::Path) -> String 
     if !r.warnings.is_empty() {
         out.push_str("\nwarnings:\n");
         for w in &r.warnings {
-            out.push_str(&format!("  - {w}\n"));
+            out.push_str(&format!("  - {}\n", clean(w)));
         }
     }
     let s = &r.summary;

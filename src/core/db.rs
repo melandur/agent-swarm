@@ -156,6 +156,18 @@ const MIGRATIONS: &[&str] = &[
     "#,
 ];
 
+/// Longest session title, in characters.
+pub const MAX_TITLE_CHARS: usize = 200;
+
+/// `base` followed by `suffix`, `base` shortened (by characters) so the
+/// result has at most `max` characters.
+pub fn with_suffix(base: &str, suffix: &str, max: usize) -> String {
+    let keep = max.saturating_sub(suffix.chars().count());
+    let mut out: String = base.chars().take(keep).collect();
+    out.push_str(suffix);
+    out
+}
+
 /// Current schema version understood by this binary.
 pub const SCHEMA_VERSION: i64 = MIGRATIONS.len() as i64;
 
@@ -241,6 +253,143 @@ pub struct Db {
     cols: String,
     /// Schema version at open (after migrating, for writable opens).
     schema: i64,
+    /// A read-only connection to a cleanly closed WAL store: remove the
+    /// `-wal`/`-shm` files it leaves behind when it is dropped.
+    tidy_on_drop: bool,
+}
+
+impl Drop for Db {
+    fn drop(&mut self) {
+        if !self.tidy_on_drop {
+            return;
+        }
+        // Close this (read-only) connection first, then clean up.
+        let Ok(placeholder) = Connection::open_in_memory() else {
+            return;
+        };
+        drop(std::mem::replace(&mut self.conn, placeholder));
+        tidy_side_files(&self.path);
+    }
+}
+
+/// How long a connection waits for another one's lock.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Switch to WAL (a no-op when it already is). Changing the journal mode
+/// needs an exclusive lock and SQLite does not call the busy handler for
+/// it: when many processes open a fresh store at once, all but one get
+/// SQLITE_BUSY. Retried with backoff for up to [`BUSY_TIMEOUT`].
+fn set_wal(conn: &Connection) -> Result<()> {
+    let mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    if mode.eq_ignore_ascii_case("wal") {
+        return Ok(());
+    }
+    let deadline = Instant::now() + BUSY_TIMEOUT;
+    let mut pause = Duration::from_millis(1);
+    loop {
+        // journal_mode returns a row; query it instead of execute.
+        match conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0)) {
+            Ok(_) => return Ok(()),
+            Err(rusqlite::Error::SqliteFailure(f, _))
+                if matches!(
+                    f.code,
+                    rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+                ) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// `path` with `suffix` appended (`-wal`, `-shm`, `-journal`).
+fn sibling(path: &Path, suffix: &str) -> PathBuf {
+    let mut p = path.as_os_str().to_owned();
+    p.push(suffix);
+    PathBuf::from(p)
+}
+
+/// A `file:` URI for `path` (every byte outside the unreserved set and `/`
+/// percent-encoded), with `query`.
+fn file_uri(path: &Path, query: &str) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut s = String::from("file:");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || b"/-._~".contains(&b) {
+            s.push(char::from(b));
+        } else {
+            s.push_str(&format!("%{b:02X}"));
+        }
+    }
+    s.push('?');
+    s.push_str(query);
+    s
+}
+
+/// Whether the database file's header says WAL mode (file format
+/// read/write versions 2).
+fn is_wal_file(path: &Path) -> bool {
+    use std::io::Read;
+    let mut h = [0u8; 20];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut h))
+        .is_ok_and(|()| h.starts_with(b"SQLite format 3\0") && h[18] == 2 && h[19] == 2)
+}
+
+/// Whether a cleanly closed WAL-mode database: SQLite would create
+/// `-wal`/`-shm` files next to it even for a read-only connection, and
+/// leave them behind (only the last connection that can write deletes
+/// them). In WAL mode every connection keeps the `-wal` file open, so
+/// without one nobody has the database open.
+fn closed_wal(path: &Path) -> bool {
+    is_wal_file(path) && !sibling(path, "-wal").exists() && !sibling(path, "-shm").exists()
+}
+
+/// Open an existing SQLite database strictly read-only (`query_only`),
+/// `immutable` when `immutable`.
+fn read_only_conn(path: &Path, busy: Duration, immutable: bool) -> rusqlite::Result<Connection> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = if immutable {
+        Connection::open_with_flags(
+            file_uri(path, "immutable=1"),
+            flags | OpenFlags::SQLITE_OPEN_URI,
+        )?
+    } else {
+        Connection::open_with_flags(path, flags)?
+    };
+    conn.busy_timeout(busy)?;
+    conn.execute_batch("PRAGMA query_only=ON;")?;
+    Ok(conn)
+}
+
+/// Open another program's SQLite database (agent-deck's) strictly
+/// read-only, creating no files next to it: a cleanly closed WAL-mode
+/// database (see [`closed_wal`]) is opened `immutable` (a writer arriving
+/// meanwhile writes to its own new `-wal`, not to the file read here). A
+/// rollback-journal database creates no files for readers and is opened
+/// normally, with locking.
+pub fn open_read_only_conn(path: &Path, busy: Duration) -> rusqlite::Result<Connection> {
+    read_only_conn(path, busy, closed_wal(path))
+}
+
+/// Remove the `-wal`/`-shm` files a read-only connection left next to a
+/// WAL-mode database, the way SQLite's last connection does: open it
+/// read-write (never created), read the header, close. When another
+/// connection has it open by then, nothing is removed (the files are in
+/// use); a WAL holding another process's committed frames is checkpointed
+/// first, as by any agent-swarm command. Best effort.
+fn tidy_side_files(path: &Path) {
+    let Ok(conn) = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) else {
+        return;
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(200));
+    let _ = conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+    let _ = conn.close();
 }
 
 /// Make the database and its WAL files private (0600): they hold pane
@@ -248,9 +397,7 @@ pub struct Db {
 fn restrict_files(path: &Path) {
     use std::os::unix::fs::PermissionsExt;
     for suffix in ["", "-wal", "-shm"] {
-        let mut p = path.as_os_str().to_owned();
-        p.push(suffix);
-        let p = PathBuf::from(p);
+        let p = sibling(path, suffix);
         if let Ok(m) = std::fs::metadata(&p) {
             if m.permissions().mode() & 0o077 != 0 {
                 let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
@@ -292,8 +439,9 @@ impl Db {
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_URI,
-        )?;
-        let db = Db::init(conn, path.to_path_buf())?;
+        )
+        .map_err(|e| Error::from(e).at_db(path))?;
+        let db = Db::init(conn, path.to_path_buf()).map_err(|e| e.at_db(path))?;
         restrict_files(path);
         perf::record("db.open", t.elapsed());
         Ok(db)
@@ -324,6 +472,7 @@ impl Db {
             path: path.to_path_buf(),
             cols: SESSION_COLS.to_string(),
             schema: v,
+            tidy_on_drop: false,
         }))
     }
 
@@ -332,20 +481,32 @@ impl Db {
     /// older schema is accepted (reads of v1 columns work); a newer one is
     /// rejected. Used by `doctor` and `import --dry-run`.
     pub fn open_read_only(path: &Path) -> Result<Db> {
+        Db::open_read_only_inner(path).map_err(|e| e.at_db(path))
+    }
+
+    fn open_read_only_inner(path: &Path) -> Result<Db> {
         let t = Instant::now();
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        conn.busy_timeout(Duration::from_secs(5))?;
-        conn.execute_batch("PRAGMA query_only=ON;")?;
+        // (doctor and dry runs must create no files next to the store: see
+        // `tidy_on_drop`; it is our own store, so the read takes locks as
+        // usual instead of reading it `immutable` under busy writers)
+        let tidy_on_drop = closed_wal(path);
+        let conn = read_only_conn(path, BUSY_TIMEOUT, false)?;
         let mut db = Db {
             conn,
             path: path.to_path_buf(),
             cols: SESSION_COLS.to_string(),
             schema: SCHEMA_VERSION,
+            tidy_on_drop,
         };
         let v = db.schema_version()?;
+        if v == 0 && !db.has_table("sessions")? {
+            // An empty store (a 0-byte file, or one whose creation is
+            // under way): nothing to read; the next writing command
+            // initialises it. An empty in-memory store stands in.
+            let mut empty = Db::open_in_memory()?;
+            empty.path = path.to_path_buf();
+            return Ok(empty);
+        }
         if v > SCHEMA_VERSION {
             return Err(Error::SchemaTooNew {
                 path: db.path.clone(),
@@ -375,6 +536,14 @@ impl Db {
         self.schema >= 3
     }
 
+    /// Whether a table named `table` exists.
+    pub fn has_table(&self, table: &str) -> Result<bool> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?;
+        Ok(stmt.exists([table])?)
+    }
+
     /// Whether `table` has a column named `column` (used to read databases
     /// that are older than this binary without migrating them).
     pub fn has_column(&self, table: &str, column: &str) -> Result<bool> {
@@ -391,9 +560,18 @@ impl Db {
     }
 
     fn init(conn: Connection, path: PathBuf) -> Result<Db> {
-        conn.busy_timeout(Duration::from_secs(5))?;
-        // journal_mode returns a row; query it instead of execute.
-        let _mode: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        // A database of a newer agent-swarm is refused before anything is
+        // written to it (switching it to WAL rewrites its header).
+        let v: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v > SCHEMA_VERSION {
+            return Err(Error::SchemaTooNew {
+                path,
+                found: v,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        set_wal(&conn)?;
         conn.execute_batch(
             "PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;",
         )?;
@@ -402,6 +580,7 @@ impl Db {
             path,
             cols: SESSION_COLS.to_string(),
             schema: SCHEMA_VERSION,
+            tidy_on_drop: false,
         };
         db.migrate()?;
         Ok(db)
@@ -428,6 +607,10 @@ impl Db {
                 found: v,
                 supported: SCHEMA_VERSION,
             });
+        }
+        if v == SCHEMA_VERSION {
+            // (not "migrated from v4 to v4")
+            return Ok(());
         }
         let start = usize::try_from(v).unwrap_or(0);
         for (i, sql) in MIGRATIONS.iter().enumerate().skip(start) {
@@ -488,7 +671,7 @@ impl Db {
                         s.title
                     )));
                 }
-                s.title = format!("{requested}-{n}");
+                s.title = with_suffix(&requested, &format!("-{n}"), MAX_TITLE_CHARS);
                 n += 1;
             }
             insert_session_tx(tx, &s)
@@ -962,12 +1145,17 @@ impl Db {
     /// Inbox items from another session that have not been typed into the
     /// recipient's pane yet (oldest first).
     pub fn pending_wakes(&self) -> Result<Vec<PendingWake>> {
+        self.pending_wakes_since(i64::MIN)
+    }
+
+    /// [`Db::pending_wakes`] posted at or after `since` (ms).
+    pub fn pending_wakes_since(&self, since: i64) -> Result<Vec<PendingWake>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT id, session_id, from_session_id, kind, body, notice, created_at FROM inbox \
-             WHERE woke_at IS NULL AND from_session_id IS NOT NULL ORDER BY id",
+             WHERE woke_at IS NULL AND from_session_id IS NOT NULL AND created_at >= ?1 ORDER BY id",
         )?;
         let rows = stmt
-            .query_map([], |r| {
+            .query_map([since], |r| {
                 Ok(PendingWake {
                     id: r.get(0)?,
                     session_id: r.get(1)?,
@@ -1088,6 +1276,18 @@ impl Db {
                 params![key, value],
             )?;
             Ok(())
+        })
+    }
+
+    /// The value of `key`, storing `value` first when there is none (the
+    /// first writer wins). Returns the stored value.
+    pub fn meta_or_insert(&self, key: &str, value: &str) -> Result<String> {
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO meta(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO NOTHING",
+                params![key, value],
+            )?;
+            Ok(tx.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))?)
         })
     }
 
@@ -2020,5 +2220,76 @@ pub(crate) mod tests {
         for h in handles {
             assert_eq!(h.join().unwrap().unwrap(), SCHEMA_VERSION);
         }
+    }
+
+    #[test]
+    fn deduplicated_titles_stay_within_the_limit() {
+        assert_eq!(with_suffix("abc", "-2", 200), "abc-2");
+        assert_eq!(with_suffix("abcdef", "-12", 5), "ab-12");
+        let long = "é".repeat(MAX_TITLE_CHARS);
+        let db = Db::open_in_memory().unwrap();
+        db.insert_session_titled(sample("a", &long), true).unwrap();
+        let b = db.insert_session_titled(sample("b", &long), true).unwrap();
+        assert_eq!(b.title.chars().count(), MAX_TITLE_CHARS);
+        assert!(b.title.ends_with("é-2"), "{}", b.title);
+    }
+
+    /// A database of a newer agent-swarm is refused before anything is
+    /// written to it; errors name the file once, without repetitions.
+    #[test]
+    fn a_too_new_store_is_refused_untouched_and_errors_name_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("new.db");
+        {
+            let c = Connection::open(&p).unwrap();
+            c.execute_batch("CREATE TABLE future (x); PRAGMA user_version = 99;")
+                .unwrap();
+        }
+        let before = std::fs::read(&p).unwrap();
+        let e = Db::open(&p).unwrap_err();
+        assert!(matches!(e, Error::SchemaTooNew { found: 99, .. }), "{e}");
+        assert_eq!(std::fs::read(&p).unwrap(), before);
+        let bad = dir.path().join("text.db");
+        std::fs::write(&bad, "precious notes, not a database\n").unwrap();
+        let msg = Db::open(&bad).unwrap_err().to_string();
+        assert!(msg.contains(&bad.display().to_string()), "{msg}");
+        assert_eq!(msg.matches("file is not a database").count(), 1, "{msg}");
+    }
+
+    /// Read-only opens create no files next to a cleanly closed WAL store,
+    /// and an empty (0-byte) store reads as empty.
+    #[test]
+    fn read_only_opens_create_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("odd ?#%name.db");
+        {
+            let db = Db::open(&p).unwrap();
+            db.insert_session(&sample("a", "one")).unwrap();
+        }
+        assert!(is_wal_file(&p));
+        let files = || -> Vec<String> {
+            let mut v: Vec<String> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            v.sort();
+            v
+        };
+        let before = files();
+        {
+            let ro = Db::open_read_only(&p).unwrap();
+            assert_eq!(ro.list_sessions(true).unwrap().len(), 1);
+            assert!(ro.set_meta("k", "v").is_err());
+        }
+        assert_eq!(files(), before);
+        let empty = dir.path().join("empty.db");
+        std::fs::write(&empty, b"").unwrap();
+        let ro = Db::open_read_only(&empty).unwrap();
+        assert!(ro.list_sessions(true).unwrap().is_empty());
+        assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
+        assert_eq!(
+            file_uri(Path::new("/a b/%x?.db"), "immutable=1"),
+            "file:/a%20b/%25x%3F.db?immutable=1"
+        );
     }
 }

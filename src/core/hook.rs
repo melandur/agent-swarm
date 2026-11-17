@@ -70,24 +70,37 @@ impl HookEvent {
     }
 }
 
-/// The subset of the hook stdin JSON we use. Unknown fields are ignored.
+/// The subset of the hook stdin JSON we use. Unknown fields are ignored;
+/// a known field of another type than string reads as absent (see
+/// [`HookPayload::from_json`]).
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default)]
 pub struct HookPayload {
+    #[serde(deserialize_with = "lenient_str")]
     pub session_id: Option<String>,
+    #[serde(deserialize_with = "lenient_str")]
     pub hook_event_name: Option<String>,
+    #[serde(deserialize_with = "lenient_str")]
     pub transcript_path: Option<String>,
+    #[serde(deserialize_with = "lenient_str")]
     pub cwd: Option<String>,
     /// Notification: permission_prompt, idle_prompt, elicitation_dialog, ...
+    #[serde(deserialize_with = "lenient_str")]
     pub notification_type: Option<String>,
+    #[serde(deserialize_with = "lenient_str")]
     pub message: Option<String>,
     /// SessionStart: startup | resume | clear | compact | fork
+    #[serde(deserialize_with = "lenient_str")]
     pub source: Option<String>,
     /// SessionEnd: clear | resume | logout | prompt_input_exit | other
+    #[serde(deserialize_with = "lenient_str")]
     pub reason: Option<String>,
+    #[serde(deserialize_with = "lenient_str")]
     pub last_assistant_message: Option<String>,
     /// StopFailure: rate_limit, overloaded, ...
+    #[serde(deserialize_with = "lenient_str")]
     pub error: Option<String>,
+    #[serde(deserialize_with = "lenient_str")]
     pub tool_name: Option<String>,
 }
 
@@ -117,6 +130,10 @@ pub const KIND_URGENT: &str = "urgent";
 
 /// Longest urgent text kept from the child's message.
 const URGENT_MAX: usize = 300;
+
+/// Longest child text (a done summary, an urgent or error message) in a
+/// parent's inbox item.
+const PARENT_TEXT_MAX: usize = 500;
 
 /// agent-deck parity: a child's final message asks for the parent when it has
 /// a line starting with `NEED:` or (unless it carries the completion
@@ -336,13 +353,15 @@ fn apply_tx(
         if parent_exists {
             if let Some(d) = &o.done {
                 let status = if d.ok { "ok" } else { "fail" };
+                // bounded like the other items (the summary is one line of
+                // the child's message, of any length)
+                let summary = truncate(&d.summary, PARENT_TEXT_MAX);
                 let body = format!(
-                    "child {} ({}) done status={status}: {}",
+                    "child {} ({}) done status={status}: {summary}",
                     title,
                     short_id(session_id),
-                    d.summary
                 );
-                let notice = format!("done status={status} summary={}", d.summary);
+                let notice = format!("done status={status} summary={summary}");
                 db::insert_inbox_notice_tx(
                     tx,
                     parent,
@@ -355,7 +374,7 @@ fn apply_tx(
                 changed = true;
             }
             if let Some((kind, msg)) = &o.notify_parent {
-                let msg = truncate(msg, 500);
+                let msg = truncate(msg, PARENT_TEXT_MAX);
                 let body = format!("child {} ({}): {msg}", title, short_id(session_id));
                 let notice = format!("{kind} {msg}");
                 db::insert_inbox_notice_tx(
@@ -498,10 +517,86 @@ fn read_payload() -> HookPayload {
     if buf.iter().all(u8::is_ascii_whitespace) {
         return HookPayload::default();
     }
-    serde_json::from_slice(&buf).unwrap_or_else(|e| {
-        log::debug!("hook payload is not valid JSON: {e}");
-        HookPayload::default()
+    HookPayload::from_json(&buf)
+}
+
+impl HookPayload {
+    /// Parse a hook's stdin leniently: a field of an unexpected type is
+    /// ignored on its own (the others are kept), and a lone UTF-16
+    /// surrogate escape (`\ud83d`, what `JSON.stringify` emits for a string
+    /// cut inside a surrogate pair) becomes U+FFFD instead of failing the
+    /// whole payload. Anything else that is not JSON gives an empty payload.
+    pub fn from_json(buf: &[u8]) -> HookPayload {
+        match serde_json::from_slice(buf) {
+            Ok(p) => p,
+            Err(e) => match repair_surrogates(buf).map(|b| serde_json::from_slice(&b)) {
+                Some(Ok(p)) => p,
+                _ => {
+                    log::debug!("hook payload is not valid JSON: {e}");
+                    HookPayload::default()
+                }
+            },
+        }
+    }
+}
+
+/// A payload field: its string, or `None` for any other JSON type (so one
+/// mistyped field never fails the whole payload).
+fn lenient_str<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    Ok(match serde_json::Value::deserialize(d)? {
+        serde_json::Value::String(s) => Some(s),
+        _ => None,
     })
+}
+
+/// `buf` with every unpaired UTF-16 surrogate escape (`\uD800`-`\uDFFF`
+/// not forming a pair) replaced by the escape of U+FFFD; `None` when there was none.
+/// Backslashes only occur inside JSON strings, so escapes are found by a
+/// plain scan (`\\` is skipped as a pair).
+fn repair_surrogates(buf: &[u8]) -> Option<Vec<u8>> {
+    fn hex4(b: &[u8]) -> Option<u16> {
+        let s = std::str::from_utf8(b.get(..4)?).ok()?;
+        u16::from_str_radix(s, 16).ok()
+    }
+    let unicode_escape = |i: usize| -> Option<u16> {
+        (buf.get(i) == Some(&b'\\') && buf.get(i + 1) == Some(&b'u'))
+            .then(|| hex4(&buf[i + 2..]))
+            .flatten()
+    };
+    let mut out = Vec::with_capacity(buf.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < buf.len() {
+        if buf[i] != b'\\' {
+            out.push(buf[i]);
+            i += 1;
+            continue;
+        }
+        match unicode_escape(i) {
+            Some(0xD800..=0xDBFF) => {
+                if matches!(unicode_escape(i + 6), Some(0xDC00..=0xDFFF)) {
+                    out.extend_from_slice(&buf[i..i + 12]);
+                    i += 12;
+                } else {
+                    out.extend_from_slice(b"\\uFFFD");
+                    changed = true;
+                    i += 6;
+                }
+            }
+            Some(0xDC00..=0xDFFF) => {
+                out.extend_from_slice(b"\\uFFFD");
+                changed = true;
+                i += 6;
+            }
+            _ => {
+                // any other escape: copy it whole (`\\` must not start one)
+                let end = (i + 2).min(buf.len());
+                out.extend_from_slice(&buf[i..end]);
+                i = end;
+            }
+        }
+    }
+    changed.then_some(out)
 }
 
 #[cfg(test)]
@@ -814,6 +909,57 @@ mod tests {
         assert_eq!(
             db.get_session("child").unwrap().unwrap().status,
             Status::Idle
+        );
+    }
+
+    /// A mistyped field reads as absent on its own; a lone surrogate escape
+    /// becomes U+FFFD; anything else that is not JSON is an empty payload.
+    #[test]
+    fn payloads_are_parsed_leniently() {
+        let p = HookPayload::from_json(
+            br#"{"session_id":"s","tool_name":{"a":1},"reason":[1],"last_assistant_message":"NEED: x"}"#,
+        );
+        assert_eq!(p.session_id.as_deref(), Some("s"));
+        assert_eq!(p.tool_name, None);
+        assert_eq!(p.reason, None);
+        assert_eq!(p.last_assistant_message.as_deref(), Some("NEED: x"));
+        let p = HookPayload::from_json(
+            br#"{"session_id":"s","last_assistant_message":"cut \ud83d|\udc00|\ud83d\ude00|\\ud83d"}"#,
+        );
+        assert_eq!(p.session_id.as_deref(), Some("s"));
+        assert_eq!(
+            p.last_assistant_message.as_deref(),
+            Some("cut \u{fffd}|\u{fffd}|\u{1f600}|\\ud83d")
+        );
+        assert_eq!(repair_surrogates(br#"{"a":"\ud83d\ude00 \\u12"}"#), None);
+        assert_eq!(HookPayload::from_json(b"{\"session_id\":").session_id, None);
+    }
+
+    /// A done summary of any length is bounded in the parent's inbox.
+    #[test]
+    fn done_summaries_are_bounded() {
+        let db = setup();
+        let msg = format!(
+            "===AGENT_SWARM_DONE=== status=ok summary={}",
+            "s".repeat(10_000)
+        );
+        let p = HookPayload {
+            last_assistant_message: Some(msg),
+            ..HookPayload::default()
+        };
+        let o = map_event(HookEvent::Stop, &p);
+        apply(&db, "child", None, HookEvent::Stop, &o, 10).unwrap();
+        let item = &db.pending_wakes().unwrap()[0];
+        assert!(
+            item.body.chars().count() < PARENT_TEXT_MAX + 100,
+            "{}",
+            item.body.len()
+        );
+        let notice = item.notice.as_deref().unwrap();
+        assert!(
+            notice.chars().count() < PARENT_TEXT_MAX + 50,
+            "{}",
+            notice.len()
         );
     }
 

@@ -1,9 +1,37 @@
-//! Display-width helpers for the TUI: re-exports of [`crate::core::text`]
-//! (shared with the CLI tables) and the `~` path helper from
-//! [`crate::core::util`].
+//! Display-width helpers for the TUI: [`crate::core::text`] measured the
+//! way ratatui lays text out in its buffer ([`Cells::Ratatui`]), and the
+//! `~` path helper from [`crate::core::util`].
+//!
+//! ratatui gives a halfwidth katakana sound mark (U+FF9E/U+FF9F) a cell
+//! more than a terminal draws. Measuring like the buffer keeps every
+//! column within its area there; on screen the crossterm backend moves the
+//! cursor before the cell after any wide cluster, so the extra cell does
+//! not shift the rest of the row.
 
-pub use crate::core::text::{fit, truncate, truncate_start, width};
+use std::borrow::Cow;
+
+use crate::core::text::Cells;
 pub use crate::core::util::tilde;
+
+/// Display width of `s` in buffer cells (control characters count 0).
+pub fn width(s: &str) -> usize {
+    Cells::Ratatui.width(s)
+}
+
+/// [`Cells::truncate`] in buffer cells.
+pub fn truncate(s: &str, max: usize) -> Cow<'_, str> {
+    Cells::Ratatui.truncate(s, max)
+}
+
+/// [`Cells::truncate_start`] in buffer cells.
+pub fn truncate_start(s: &str, max: usize) -> Cow<'_, str> {
+    Cells::Ratatui.truncate_start(s, max)
+}
+
+/// [`Cells::fit`] in buffer cells.
+pub fn fit(s: &str, w: usize) -> String {
+    Cells::Ratatui.fit(s, w)
+}
 
 /// [`width`] with a fast path for printable ASCII (one cell per byte):
 /// the view measures every span it draws, and most are ASCII.
@@ -30,6 +58,7 @@ mod tests {
         assert_eq!(width("a\u{1b}b"), 2);
         assert_eq!(width(""), 0);
         assert_eq!(width("e\u{301}"), 1); // combining accent
+        assert_eq!(width("ｶﾞ"), 3); // as ratatui lays it out
     }
 
     #[test]
@@ -48,9 +77,9 @@ mod tests {
         }
     }
 
-    /// The core implementation must agree with what ratatui draws.
+    /// The TUI's widths must agree with what ratatui draws.
     #[test]
-    fn core_width_matches_ratatui() {
+    fn width_matches_ratatui() {
         let corpus = [
             "plain ascii",
             "日本語のタイトル",
@@ -87,6 +116,7 @@ mod tests {
         assert_eq!(fit("ab", 4), "ab  ");
         assert_eq!(fit("abcdef", 4), "abc…");
         assert_eq!(width(&fit("日本語", 5)), 5);
+        assert_eq!(width(&fit("ｶﾞｷﾞ", 4)), 4);
     }
 
     #[test]

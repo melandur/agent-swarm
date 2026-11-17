@@ -87,12 +87,7 @@ impl Context {
     pub fn from_parts(paths: Paths, config: Config) -> Result<Context> {
         paths.ensure_dirs()?;
         let db = Db::open(&paths.db_file())?;
-        let socket = config.effective_socket_name();
-        let tmux = Tmux::new(
-            &config.tmux.binary,
-            &socket,
-            std::time::Duration::from_millis(config.tmux.command_timeout_ms),
-        );
+        let tmux = tmux_client(&config);
         let exe = current_exe();
         Ok(Context {
             paths,
@@ -113,12 +108,7 @@ impl Context {
         } else {
             Db::open_in_memory()?
         };
-        let socket = config.effective_socket_name();
-        let tmux = Tmux::new(
-            &config.tmux.binary,
-            &socket,
-            std::time::Duration::from_millis(config.tmux.command_timeout_ms),
-        );
+        let tmux = tmux_client(&config);
         Ok(Context {
             paths,
             config,
@@ -184,6 +174,8 @@ impl Context {
             if let Err(e) = status::wake_parents(&self.db, &self.tmux, &report, delay) {
                 ::log::warn!("waking parents failed: {e}");
             }
+        } else if let Err(e) = status::wakes_disabled(&self.db) {
+            ::log::warn!("{e}");
         }
         Ok(report)
     }
@@ -199,6 +191,17 @@ impl Context {
     pub fn flush_perf(&self) {
         perf::flush(&self.db);
     }
+}
+
+/// The tmux client for `config`: the configured binary (a leading `~`
+/// expanded, like tool commands) on the effective socket.
+fn tmux_client(config: &Config) -> Tmux {
+    let binary = util::expand_tilde(config.tmux.binary.trim(), util::home_dir().as_deref());
+    Tmux::new(
+        &binary.to_string_lossy(),
+        &config.effective_socket_name(),
+        std::time::Duration::from_millis(config.tmux.command_timeout_ms),
+    )
 }
 
 /// The absolute path of the running binary. Falls back to the bare name

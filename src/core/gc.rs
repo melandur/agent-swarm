@@ -56,7 +56,14 @@ impl GcReport {
 
 /// Entries of the runtime directory (name, path).
 fn runtime_entries(ctx: &Context) -> Vec<(String, PathBuf)> {
-    let Ok(rd) = std::fs::read_dir(ctx.paths.runtime_root()) else {
+    let root = ctx.paths.runtime_root();
+    // A `runtime` that is a symlink points at somebody else's directory:
+    // never clean that.
+    if std::fs::symlink_metadata(&root).is_ok_and(|m| m.file_type().is_symlink()) {
+        log::warn!("{} is a symlink; gc leaves it alone", root.display());
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(&root) else {
         return Vec::new();
     };
     rd.filter_map(|e| e.ok())

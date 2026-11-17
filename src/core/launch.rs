@@ -166,7 +166,18 @@ pub fn build(inp: &LaunchInputs<'_>) -> Result<LaunchSpec> {
         if s.tool == Tool::Claude {
             if let Some(dir) = inp.config.account_claude_dir(acc_name, inp.home) {
                 let is_default = inp.home.is_some_and(|h| dir == h.join(".claude"));
-                if !is_default {
+                // `~/...` without a HOME stays unexpanded: exported, Claude
+                // would use a directory literally named `~` under the
+                // session's working directory.
+                let unresolved = dir.to_string_lossy().starts_with('~');
+                if unresolved {
+                    log::warn!(
+                        "account '{acc_name}': claude_config_dir {} cannot be resolved without \
+                         HOME; CLAUDE_CONFIG_DIR is not set",
+                        dir.display()
+                    );
+                }
+                if !is_default && !unresolved {
                     env.push((
                         "CLAUDE_CONFIG_DIR".into(),
                         dir.to_string_lossy().into_owned(),

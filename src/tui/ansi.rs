@@ -1,10 +1,14 @@
 //! Minimal ANSI SGR parser for `tmux capture-pane -e` output.
 //!
 //! Turns text with SGR escape sequences (colours, bold, ...) into ratatui
-//! [`Line`]s. Other escape sequences (non-SGR CSI, OSC such as hyperlinks)
-//! and control characters are dropped; tabs are expanded. Styles carry
+//! [`Line`]s. Other escape sequences (non-SGR CSI, OSC such as hyperlinks,
+//! DCS/APC/PM/SOS strings, charset designations such as `ESC ( B`) are
+//! dropped whole, control characters too; tabs are expanded. Styles carry
 //! across lines, which is how tmux emits them (each line's sequences are
 //! relative to the end of the previous line).
+
+use std::iter::Peekable;
+use std::str::Chars;
 
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -28,47 +32,16 @@ fn parse_line(line: &str, style: &mut Style) -> Line<'static> {
     let mut chars = line.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
-            '\u{1b}' => match chars.peek() {
-                Some('[') => {
-                    chars.next();
-                    let mut params = String::new();
-                    let mut fin = None;
-                    for p in chars.by_ref() {
-                        if ('\u{40}'..='\u{7e}').contains(&p) {
-                            fin = Some(p);
-                            break;
-                        }
-                        params.push(p);
-                    }
-                    if fin == Some('m') {
-                        let mut next = *style;
-                        apply_sgr(&params, &mut next);
-                        if next != *style {
-                            flush(&mut spans, &mut buf, *style);
-                            *style = next;
-                        }
+            '\u{1b}' => {
+                if let Some(params) = skip_escape(&mut chars) {
+                    let mut next = *style;
+                    apply_sgr(&params, &mut next);
+                    if next != *style {
+                        flush(&mut spans, &mut buf, *style);
+                        *style = next;
                     }
                 }
-                Some(']') => {
-                    // OSC: skip to BEL or ST (ESC \).
-                    chars.next();
-                    while let Some(p) = chars.next() {
-                        if p == '\u{7}' {
-                            break;
-                        }
-                        if p == '\u{1b}' {
-                            if chars.peek() == Some(&'\\') {
-                                chars.next();
-                            }
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    chars.next();
-                }
-                None => {}
-            },
+            }
             '\t' => {
                 let n = 8 - (col % 8);
                 if col + n <= MAX_LINE_CHARS {
@@ -87,6 +60,53 @@ fn parse_line(line: &str, style: &mut Style) -> Line<'static> {
     }
     flush(&mut spans, &mut buf, *style);
     Line::from(spans)
+}
+
+/// Skip the escape sequence after an ESC, whole: a CSI up to its final
+/// byte, a string (OSC, DCS, SOS, PM, APC) up to BEL or ST (`ESC \`), an
+/// nF sequence (`ESC ( B`, `ESC # 8`: intermediates, then a final byte),
+/// or a single-character escape (`ESC 7`, `ESC =`). An ESC followed by
+/// anything else is dropped alone. Returns the parameters of an SGR
+/// sequence (`ESC [ … m`).
+fn skip_escape(chars: &mut Peekable<Chars<'_>>) -> Option<String> {
+    match chars.peek().copied()? {
+        '[' => {
+            chars.next();
+            let mut params = String::new();
+            for p in chars.by_ref() {
+                if ('\u{40}'..='\u{7e}').contains(&p) {
+                    return (p == 'm').then_some(params);
+                }
+                params.push(p);
+            }
+        }
+        ']' | 'P' | 'X' | '^' | '_' => {
+            chars.next();
+            while let Some(p) = chars.next() {
+                if p == '\u{7}' {
+                    break;
+                }
+                if p == '\u{1b}' {
+                    if chars.peek() == Some(&'\\') {
+                        chars.next();
+                    }
+                    break;
+                }
+            }
+        }
+        '\u{20}'..='\u{2f}' => {
+            while chars
+                .next_if(|c| ('\u{20}'..='\u{2f}').contains(c))
+                .is_some()
+            {}
+            chars.next_if(|c| ('\u{30}'..='\u{7e}').contains(c));
+        }
+        '\u{30}'..='\u{7e}' => {
+            chars.next();
+        }
+        _ => {}
+    }
+    None
 }
 
 fn flush(spans: &mut Vec<Span<'static>>, buf: &mut String, style: Style) {
@@ -291,6 +311,33 @@ mod tests {
         // malformed numbers
         let l = parse("\u{1b}[38;2;999;1mq\u{1b}[;;;mr\u{1b}[>4;2ms");
         assert_eq!(plain(&l[0]), "qrs");
+    }
+
+    #[test]
+    fn escape_sequences_are_dropped_whole() {
+        for (input, want) in [
+            ("a\u{1b}(Bb", "ab"),
+            ("a\u{1b})0b", "ab"),
+            ("a\u{1b}#8b", "ab"),
+            ("a\u{1b}%Gb", "ab"),
+            ("a\u{1b}7b\u{1b}8c", "abc"),
+            ("a\u{1b}Pq#0;2;0;0;0\u{1b}\\b", "ab"),
+            ("a\u{1b}_payload\u{1b}\\b", "ab"),
+            ("a\u{1b}^privacy\u{7}b", "ab"),
+            ("a\u{1b}Xsos\u{1b}\\b", "ab"),
+            // an ESC before something that starts no sequence goes alone
+            ("a\u{1b}日b", "a日b"),
+            ("a\u{1b}\u{1b}[1mb", "ab"),
+            // unterminated: the rest of the line
+            ("a\u{1b}Pq never ends", "a"),
+            ("a\u{1b}(", "a"),
+            ("a\u{1b}(\u{e9}b", "a\u{e9}b"),
+        ] {
+            assert_eq!(plain(&parse(input)[0]), want, "{input:?}");
+        }
+        // an SGR after a designator still applies
+        let l = parse("\u{1b}(B\u{1b}[31mred");
+        assert_eq!(l[0].spans[0].style.fg, Some(Color::Red));
     }
 
     #[test]

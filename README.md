@@ -126,7 +126,11 @@ Other environment variables:
 * `AGENT_SWARM_SESSION_ID`, `AGENT_SWARM_BIN`: set inside every session.
 
 A relative `AGENT_SWARM_*_DIR` is taken relative to the current directory
-and made absolute (hooks and sessions run elsewhere). The data directory
+and made absolute (hooks and sessions run elsewhere). A directory variable
+(`AGENT_SWARM_*_DIR`, `XDG_*_HOME`, `HOME`) that is not valid UTF-8 is an
+error, never converted (that would silently use another directory). An
+invalid `AGENT_SWARM_SOCKET` (`default`, empty, odd characters) is ignored
+with a warning in the log. The data directory
 (when agent-swarm creates it), `runtime/` and the log directory are private
 (0700); the database, runtime files, `tmux.conf` and logs are 0600: they hold
 pane output, inbox bodies and session paths.
@@ -143,7 +147,7 @@ default_tool = "claude"        # claude | shell | a [tools.<name>] entry
 
 [tmux]
 socket_name = "agent-swarm"    # dedicated server; "default" is rejected
-binary = "tmux"
+binary = "tmux"                # a leading ~ is expanded; `-V` must say "tmux ..."
 history_limit = 50000
 detach_key = "C-q"             # root-table key that detaches (no prefix)
 command_timeout_ms = 5000      # hard timeout for every tmux call except attach
@@ -186,8 +190,13 @@ env = {}
 
 Notes:
 
+* A tool `command` without `args` is run as one word (`/bin/sh -c 'exec
+  "$0"' <command>`): never split or expanded by a shell, whatever its path
+  contains (spaces, `=`, `$`).
 * The tmux options (`history_limit`, `detach_key`, ...) go into
   `<data>/tmux.conf`, which tmux reads when the dedicated server **starts**.
+  It sources your own tmux config by its exact path (glob characters in
+  `HOME` are escaped).
   To apply changes to a running server, stop all sessions (the server exits
   when its last session ends) or run
   `tmux -L agent-swarm source-file ~/.local/share/agent-swarm/tmux.conf`.
@@ -204,6 +213,10 @@ Notes:
 * `CLAUDE_CONFIG_DIR` is exported only when an account's `claude_config_dir`
   is not the default `~/.claude`. Setting it to `~/.claude` would make Claude
   look for `.claude.json` inside that directory and appear logged out.
+  Without a `HOME`, a `~/...` directory cannot be resolved and is not
+  exported (a warning is logged).
+* `[log] max_files`: any value works; rotation only renames the rotated
+  files that exist.
 * `[inbox] wake_parents`: see [Parent notifications](#parent-notifications).
 
 ## CLI reference
@@ -226,7 +239,7 @@ Running `agent-swarm` without a subcommand opens the [TUI](#the-tui);
 | Command | What it does |
 |---|---|
 | `add <path> [-t title] [-g group] [-c tool] [--account a] [--parent s \| --no-parent]` | Register a session (not started). The title defaults to the directory name (`name-2`, ... if taken). The parent defaults to the current session (`$AGENT_SWARM_SESSION_ID`). |
-| `launch <path> [add options] [-m msg \| --message-file f] [--wait-secs 30]` | add + start. With a message: waits until the session is ready (claude: first hook event), then sends it. If it is not ready in time, the message is **not** sent and the exit code is 1. |
+| `launch <path> [add options] [-m msg \| --message-file f] [--wait-secs 30]` | add + start. With a message (it may start with `-`, e.g. a markdown list): waits until the session is ready (claude: first hook event), then sends it. If it is not ready in time, the message is **not** sent and the exit code is 1. |
 | `list` / `ls [-a\|--all \| --archived] [-g group] [--no-refresh]` | Runs one status pass, then prints the sessions. Archived sessions are hidden unless `--all` (everything) or `--archived` (only archived). The REASON column says why a stopped/error session is down (`clean exit`, `exit 1, fast`, `SIGKILL`, `server exit`, `reboot`, `by user`, ...); `--json` adds `reason` and `last_death`. Titles are aligned by display width (CJK titles line up). |
 | `status [--no-refresh]` | Counts by status (archived sessions excluded). |
 | `rm <s> [-f]` | Kill the tmux session, delete runtime files, delete the row. A running session needs `-f`. |
@@ -235,18 +248,18 @@ Running `agent-swarm` without a subcommand opens the [TUI](#the-tui);
 | `session stop <s>` | Kill the tmux session and mark it `stopped`. It is no longer meant to be running. |
 | `session restart <s>` | Stop if running, then start (claude: `--resume`). |
 | `session attach <s> [--no-start]` | Attach this terminal; starts the session first unless `--no-start`. Inside a client of the same server it switches instead of nesting. After detaching, a finished turn is acknowledged. |
-| `session send <s> "msg" [--message-file f\|-] [--no-enter] [--raw]` | Paste text (multi-line safe), then press Enter, into the pane the session was launched in (never into another pane you split off; a session started by an older agent-swarm that has several panes is refused until restarted). Sent from inside another agent-swarm session to a non-shell session, the text is prefixed with `[agent-swarm from:<sender id>] ` (`--raw` turns that off). |
-| `session output <s> [-n 50] [--escapes]` | Last lines of the pane. When the session is not running: the last lines recorded when it ended (with a note on stderr). |
+| `session send <s> "msg" [--message-file f\|-] [--no-enter] [--raw]` | Paste text (multi-line safe; it may start with `-`), then press Enter, into the pane the session was launched in (never into another pane you split off; a session started by an older agent-swarm that has several panes is refused until restarted). A pane in copy mode (you scrolled back) or another tmux mode is taken out of it before Enter, so the text is submitted. Sent from inside another agent-swarm session to a non-shell session, the text is prefixed with `[agent-swarm from:<sender id>] ` (`--raw` turns that off). |
+| `session output <s> [-n 50] [--escapes]` | Last lines of the pane (lines, not screen rows: a long wrapped line counts once and is never cut). When the session is not running: the last lines recorded when it ended (with a note on stderr). |
 | `session show <s>` | Details of one session, including whether it is meant to be running, the current launch (pane and server units) and how its last launches ended (newest first, with the last output of the newest). For a launch killed by SIGKILL, or whose tmux server vanished, it asks the user journal (`journalctl --user -u <unit>`, only here, never in a status pass) whether systemd-oomd or the kernel OOM killer did it. |
 | `session current` | The session this shell runs in (exit 1 outside one). |
 | `session children [s]` | Child sessions (default: of the current session). |
 | `session ack <s>` | Mark a finished turn as seen (`waiting` → `idle`). |
-| `session archive <s> [--stop]` / `session unarchive <s>` | Archive: hidden from `list`/`status`, skipped by status passes, never recovered, cannot be started until unarchived. A running session needs `--stop`. |
-| `group list \| add <g> \| rm <g> \| move <s> [g]` | Groups. `rm` ungroups the group's sessions. `move` without a group ungroups. |
+| `session archive <s> [--stop]` / `session unarchive <s>` | Archive: hidden from `list`/`status`, skipped by status passes, never recovered, cannot be started until unarchived. A running session needs `--stop`. Archiving runs a status pass first, so an end that happened before is recorded (and its dead pane reaped); like `start`, it refuses when tmux cannot be asked. |
+| `group list \| add <g> \| rm <g> \| move <s> [g]` | Groups. `rm` ungroups the group's sessions. `move` without a group ungroups. Names are trimmed everywhere (`add`, `rm`, `move`, `list -g`, `recover -g`, the TUI's `-g`) and are at most 100 bytes. |
 | `inbox drain [s]` / `inbox peek [s]` | Child→parent events (default: the current session's inbox). `drain` deletes them. |
 | `recover [--dry-run] [-y\|--yes] [-g group] [-n\|--limit n] [--spacing 2s]` | Restart the sessions that were meant to be running but are not (after a reboot, a server exit, a crash). See [Recovering](#recovering-after-a-reboot-or-server-exit). Without `--yes` it shows the list and asks (and refuses when stdin is not a terminal). Exit 1 if a restart failed or died again. |
-| `gc [--dry-run]` | Remove orphaned runtime dirs, orphaned `as-*` tmux sessions on our socket, leftover paste buffers, and old event-log rows. |
-| `doctor [--reset-perf]` | tmux and version, server, claude binary, config validity, DB integrity, orphans, how a new tmux server would be started (`launch_as`), which cgroup the running server is in and its `ManagedOOMPreference` (and the `user.oomd_*` xattr when `getfattr` is installed), panes sharing the server's cgroup, one timed **dry** status pass (reports pending changes, writes nothing), sessions waiting to be recovered, deaths in the last 24 h and 7 days grouped by cause, timing aggregates. Read-only: it opens the database read-only (an older schema is read as is, not migrated), never creates it and never persists its own timings (only `--reset-perf` writes). Exit 1 if a check fails. |
+| `gc [--dry-run]` | Remove orphaned runtime dirs, orphaned `as-*` tmux sessions on our socket, leftover paste buffers, and old event-log rows. A `<data>/runtime` that is a symlink is left alone. |
+| `doctor [--reset-perf]` | tmux and version, server, claude binary, config validity, DB integrity, orphans, how a new tmux server would be started (`launch_as`), which cgroup the running server is in and its `ManagedOOMPreference` (and the `user.oomd_*` xattr when `getfattr` is installed), panes sharing the server's cgroup, one timed **dry** status pass (reports pending changes, writes nothing), sessions waiting to be recovered, deaths in the last 24 h and 7 days grouped by cause, timing aggregates. Read-only: it opens the database read-only (an older schema is read as is, not migrated; an empty file reads as an empty store), never creates it, leaves no `-wal`/`-shm` files next to a cleanly closed store (its read-only connection cannot delete them; afterwards it opens the store once more, reads its header and closes it, which removes them the way SQLite's last connection does, unless another process has the store open) and never persists its own timings (only `--reset-perf` writes). A `[tmux] binary` that does not answer `-V` with `tmux <version>` (in time) fails the tmux check. Exit 1 if a check fails. |
 | `import agent-deck [--from dir\|state.db] [--profile default] [--deck-config f] [--dry-run] [--include-archived] [--accounts-only] [--busy-timeout-ms 3000]` | Import agent-deck sessions. See [Migrating from agent-deck](#migrating-from-agent-deck). |
 | `config path \| show \| init [--force]` | Config helpers. |
 | `version`, `completion <shell>` | |
@@ -265,7 +278,12 @@ Statuses: `starting`, `running`, `waiting` (needs you), `idle`, `stopped`,
 3. `reconcile(rows, snapshot, now)`, a pure function. The end of every
    launch is recorded exactly once (see [Death records](#death-records)):
    * tmux session missing → `stopped` ("tmux session gone", "tmux server
-     exited" or "host rebooted"; a `starting` row gets a 5 s grace period);
+     exited" or "host rebooted"). A `starting` row gets a grace period
+     (the longer of 5 s and two tmux timeouts plus 1 s): a start writes the database
+     before tmux creates the session. Only until the start has recorded the
+     pane tmux created: a session that existed and vanished is ended at
+     once. A start still in its grace does not count as "another session
+     that vanished at the same time";
    * pane dead (kept by `remain-on-exit on`) → exit status 0: `stopped`
      ("process exited cleanly"); otherwise `error` ("process exited with
      status N", "killed by SIGKILL ...");
@@ -280,7 +298,17 @@ Statuses: `starting`, `running`, `waiting` (needs you), `idle`, `stopped`,
        interrupted turn fires no Stop hook);
    * a `stopped` row whose tmux session is alive (for example after a crash
      between creating the tmux session and updating the DB) is adopted after
-     5 s.
+     5 s. Not a Claude that reported its own end (`SessionEnd`) and whose
+     process is still exiting (MCP servers shutting down, a wrapper script):
+     it stays `stopped` until its pane dies and that end is recorded, instead
+     of flapping `stopped` → `idle` → `stopped`;
+   * timestamps more than 1 s "in the future" (the clock was stepped back
+     since they were written) are outside every grace and activity window:
+     a vanished `starting` session is ended without waiting for the clock to
+     catch up, future window activity is not fresh output (and is not
+     stored), and a death whose time lies before its start has an unknown
+     uptime (never "fast"). Live panes are never ended or adopted because of
+     such a time.
 4. Write only the rows that changed, in one transaction, each as a
    compare-and-set on `status_rev`; a death record is written in the same
    compare-and-set as its status change, so two concurrent passes never
@@ -338,7 +366,11 @@ with `AGENT_SWARM_SESSION_ID`, `AGENT_SWARM_SOCKET`, `AGENT_SWARM_BIN` (and
   database (a store of another schema version is left alone until the next
   agent-swarm command migrates it), and waits at most 1 s for a lock (that
   update is then dropped; the status pass's fallbacks cover it), so a busy
-  database cannot stall Claude. Measured with a
+  database cannot stall Claude. The payload is read leniently: a field of an
+  unexpected type is ignored on its own (the others are kept), and a lone
+  UTF-16 surrogate escape (a message cut inside an emoji) becomes U+FFFD
+  instead of losing the whole payload (done sentinel and conversation id
+  included). Measured with a
   release build: about 0.3 ms of work and about 1.6 ms wall time per call,
   process start included. For comparison, a full status pass over 30 sessions
   took about 2.3 ms, one tmux call.
@@ -397,7 +429,9 @@ Children report to their parent's inbox (`agent-swarm inbox drain`):
 | `stopped` | The child's tmux session went away / the process exited cleanly. |
 
 The `Stop` hook only parses the message and writes the item in the same short
-transaction as the status update, so it stays fast.
+transaction as the status update, so it stays fast. The child's text in an
+item (a done summary, a `NEED:` line or question, an API error) is capped at
+500 characters.
 
 With `[inbox] wake_parents = true`, the next status pass (TUI, `list`,
 `status`) also **types** each new item into its parent as one line, for
@@ -407,7 +441,11 @@ example
 [agent-swarm from:<child id>] done status=ok summary=all tests green
 ```
 
-exactly once per item: each item is claimed with a compare-and-set before
+exactly once per item, and only items posted while waking is on: turning
+`wake_parents` on after status passes ran with it off starts a new epoch
+(stored in the database), so a backlog of older items is never typed into
+parents all at once (they stay in the inbox). Each item is claimed with a
+compare-and-set before
 typing, so concurrent passes (TUI plus a CLI `list`) never deliver it twice; a
 failed send releases the claim for a later pass (a process killed between
 claim and send loses that one wake; the item stays in the inbox). Only Claude parents are
@@ -494,7 +532,7 @@ Every time a launch of a session ends, agent-swarm records why, once, in the
 | exit status / signal | from tmux (`pane_dead_status`, `pane_dead_signal`) |
 | died at, uptime | `pane_dead_time` (1 s resolution) minus the launch time |
 | fast | it ended less than 15 s after it started (for a vanished session: noticed less than 15 s after the start) |
-| tail | the last 40 lines of the pane |
+| tail | the last 40 lines of the pane (lines, not screen rows: long wrapped lines are kept whole) |
 | units | the pane's systemd scope and the server's, for journal lookups |
 
 How it works: the server keeps every exited pane (`remain-on-exit on`), the
@@ -678,7 +716,9 @@ time.
 * **Separate state.** agent-swarm never writes agent-deck's files. The import
   opens `state.db` read-only (`SQLITE_OPEN_READ_ONLY` plus `query_only`; a
   read-only connection never checkpoints the WAL), so it is safe while
-  agent-deck is running.
+  agent-deck is running. A cleanly closed WAL-mode `state.db` (no `-wal`
+  file: nobody has it open) is opened `immutable`, so no `-wal`/`-shm`
+  files appear next to it.
 * **Separate hooks.** agent-swarm passes its hooks with `--settings` per
   session and does not edit `~/.claude/settings.json`, so agent-deck's own
   hooks keep working.
@@ -715,7 +755,13 @@ Imported sessions are created **stopped** and the import never starts
 anything. agent-deck's tmux sessions, wrappers and custom commands are not
 carried over (the report notes custom commands). The report lists every
 session as imported / updated / unchanged / skipped with the reason, then
-warnings and a summary; `--json` gives the same as JSON.
+warnings and a summary; `--json` gives the same as JSON. A row without an
+id, or whose id several rows share, is skipped (the id is what makes a
+second import idempotent); optional tables (`session_links`, `metadata`)
+whose columns differ from what agent-swarm knows are ignored instead of
+failing the import. A profile name that cannot be an agent-swarm account
+is printed quoted in a comment by `--accounts-only`, so the suggestion
+stays valid TOML.
 
 **Titles.** agent-swarm titles stay globally unique, because they are the
 handles for `session send <title>` and for agents talking to each other.
@@ -782,8 +828,31 @@ refuses to resume a conversation another process holds (it names the pid).
   migrates the database keeps writing with the old semantics; close the
   TUI before upgrading. (From v4 on, a status pass notices a schema migrated
   under it and stops with "restart this one".)
-* `import --dry-run` / `import` open agent-deck's `state.db` read-only, but
-  SQLite may still create its `-wal`/`-shm` files if they do not exist.
+* The import opens a cleanly closed WAL-mode agent-deck `state.db`
+  `immutable` (so no `-wal`/`-shm` files appear next to it). If agent-deck
+  starts during those milliseconds, it writes to its own new `-wal` and the
+  read stays consistent, unless it also checkpoints into the main file
+  within that time (1000 pages of changes, or its close): then the import
+  could read a torn page and fail. Run it again.
+* tmux reports the server's start time in whole seconds: a server killed
+  and replaced within the same second as the launch is taken for the same
+  server (the vanished session is then classified as "tmux session gone",
+  not "tmux server exited").
+* A start that crashed after it marked the session `starting` but before
+  tmux created the session is ended only after the starting grace (the
+  longer of 5 s and two tmux timeouts plus 1 s); `recover` run within that
+  time skips it
+  (it still looks like a start in progress). Run `recover` again.
+* `[inbox] wake_parents` epochs: a TUI started with `wake_parents = true`
+  and a CLI run after the setting was turned off (or the reverse) disagree;
+  each pass of the other one starts a new epoch, so items posted in between
+  may not be typed (they stay in the inbox). Restart the TUI after changing
+  the setting.
+* Death tails and `session output` of long wrapped lines: when the last
+  lines span more rows than asked for, the pane is captured a second time
+  with enough rows (estimated, at most the whole history); a pane whose
+  wrapped lines are longer still keeps its last lines from that second
+  capture (whose first line may then start mid-line).
 
 ## Development
 
@@ -792,6 +861,14 @@ cargo test                                   # unit and integration tests
 cargo clippy --all-targets -- -D warnings
 cargo fmt
 ```
+
+The `tests/x_*.rs` files are sceptical tests by independent test agents:
+`x_tmux_launch.rs` (the tmux driver, launch building, runtime files,
+`launch_as`, gc), `x_db_config_import.rs` (the store, config, paths, the
+agent-deck importer and hooks), `x_status_death_recover.rs` (property tests
+of `reconcile`, death classification, clock jumps, recover, wakes) and
+`x_cli_tui.rs` (the CLI surface, the TUI and long scenarios). A test that
+documents a defect not fixed yet is `#[ignore = "BUG: ..."]`.
 
 The integration tests (`tests/cli.rs`, `tests/import.rs`, `tests/parity.rs`,
 `tests/lifecycle.rs`, `tests/tui_e2e.rs`, `tests/review_findings.rs`) drive

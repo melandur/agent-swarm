@@ -33,6 +33,11 @@ pub const KEEP_PER_SESSION: i64 = 20;
 /// Lines of pane output kept with a death.
 pub const TAIL_LINES: usize = 40;
 
+/// How far a death time may lie before the launch's start and still be
+/// rounding (tmux's `pane_dead_time` has 1 s resolution), not a clock that
+/// was stepped back.
+const ROUNDING_MS: i64 = 1_000;
+
 /// Why a launch ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Cause {
@@ -289,14 +294,27 @@ pub fn classify(
             format!("launch failed: {error}"),
         ),
     };
+    // tmux reports the exit time in whole seconds, so a death up to 1 s
+    // "before" the start is rounding. Anything earlier means the clock was
+    // stepped back between the launch and now: the uptime is unknown (never
+    // 0, never "fast").
+    let elapsed = |from: i64, to: i64| -> Option<i64> {
+        let d = to - from;
+        (d >= -ROUNDING_MS).then_some(d.max(0))
+    };
     let uptime_ms = match (cause, started, died_at) {
         (Cause::LaunchFailed, _, _) => Some(0),
-        (_, Some(s), Some(d)) => Some((d - s).max(0)),
+        (_, Some(s), Some(d)) => elapsed(s, d),
         _ => None,
     };
     // Without an exact death time, the time since the launch bounds the
     // uptime from above: still "fast" when that bound is short.
-    let bound = uptime_ms.or(started.map(|s| (now - s).max(0)));
+    let bound = match (uptime_ms, died_at) {
+        (Some(u), _) => Some(u),
+        // a death time long before the start: nothing is known
+        (None, Some(_)) => None,
+        (None, None) => started.and_then(|s| elapsed(s, now)),
+    };
     let fast = cause == Cause::LaunchFailed || bound.is_some_and(|u| u < FAST_DEATH_MS);
     let status = match cause {
         Cause::ExitCode | Cause::Signal | Cause::LaunchFailed => Status::Error,
@@ -445,6 +463,43 @@ mod tests {
             signal,
             dead_time_s: Some((NOW - ago_ms) / 1000),
         }
+    }
+
+    /// tmux's death time has 1 s resolution: a death "before" the start by
+    /// less than a second is rounding (fast, uptime 0); by more, the clock
+    /// was stepped back (unknown uptime, never fast).
+    #[test]
+    fn rounding_versus_a_clock_stepped_back() {
+        let started = NOW - 300; // 0.3 s into the second NOW / 1000
+        let facts = LaunchFacts {
+            started_at: Some(started),
+            ..LaunchFacts::default()
+        };
+        let same_second = PaneEnd::Exited {
+            status: Some(1),
+            signal: None,
+            dead_time_s: Some(started / 1000),
+        };
+        let v = classify(&same_second, &facts, None, NOW);
+        assert_eq!(v.uptime_ms, Some(0));
+        assert!(v.fast);
+        let long_before = PaneEnd::Exited {
+            status: Some(1),
+            signal: None,
+            dead_time_s: Some((started - 60_000) / 1000),
+        };
+        let v = classify(&long_before, &facts, None, NOW - 60_000);
+        assert_eq!(v.uptime_ms, None);
+        assert!(!v.fast, "{v:?}");
+        assert!(!v.summary.contains("fast"), "{}", v.summary);
+        // a vanished session noticed "before" its start
+        let missing = PaneEnd::Missing {
+            server_running: true,
+            server_start_s: None,
+            with_others: false,
+        };
+        assert!(!classify(&missing, &facts, None, started - 60_000).fast);
+        assert!(classify(&missing, &facts, None, started + 2_000).fast);
     }
 
     #[test]

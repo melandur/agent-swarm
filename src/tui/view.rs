@@ -14,7 +14,7 @@ use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 use crate::core::model::Status;
 use crate::core::util::format_age;
@@ -46,8 +46,42 @@ pub fn render(app: &App, f: &mut Frame<'_>) {
         Mode::Dialog(d) => render_dialog(app, f, area, d),
         Mode::Normal | Mode::Filter(_) => {}
     }
+    send_overcounted_cells(f.buffer_mut());
     if app.settings.no_color {
         strip_colors(f.buffer_mut());
+    }
+}
+
+/// ratatui lays a cluster with a halfwidth katakana sound mark ("ｶﾞ") out
+/// over a cell more than a terminal draws it in (see `tui::text`). Its
+/// diff never sends the cells a cluster covers, so the terminal would keep
+/// showing whatever was there before (a hole in the selection bar). Diff
+/// such a cluster at its terminal width instead: the extra cell is then
+/// sent like any other, as a blank in the cluster's style.
+fn send_overcounted_cells(buf: &mut ratatui::buffer::Buffer) {
+    use crate::core::text::Cells;
+    use ratatui::buffer::CellDiffOption;
+    use std::num::NonZeroU16;
+
+    let w = usize::from(buf.area.width);
+    for i in 0..buf.content.len() {
+        let sym = buf.content[i].symbol();
+        // (the marks are 3 bytes in UTF-8: most cells are skipped at once)
+        if sym.len() < 3 || !sym.contains(['\u{FF9E}', '\u{FF9F}']) {
+            continue;
+        }
+        let (laid, drawn) = (Cells::Ratatui.width(sym), Cells::Terminal.width(sym));
+        let Some(forced) = u16::try_from(drawn).ok().and_then(NonZeroU16::new) else {
+            continue;
+        };
+        if drawn >= laid {
+            continue;
+        }
+        let style = buf.content[i].style();
+        buf.content[i].set_diff_option(CellDiffOption::ForcedWidth(forced));
+        for k in drawn..laid.min(w - i % w) {
+            buf.content[i + k].set_symbol(" ").set_style(style);
+        }
     }
 }
 
@@ -169,6 +203,117 @@ fn push_warning(out: &mut Spans<'static>, text: &str) {
     out.push(rest.to_string(), theme::text().add_modifier(Modifier::BOLD));
 }
 
+/// Word-wrap `lines` to at most `w` cells each (with the styles kept).
+///
+/// Used instead of ratatui's `Wrap`: its word wrapper can emit a line wider
+/// than the area (a word broken across lines grows past the width when
+/// the next grapheme is wide), and the paragraph then writes past its area:
+/// over its neighbours, or out of the buffer at the screen's edge (a
+/// panic). Here no line exceeds `w`: a word longer than a line is broken
+/// between clusters, a cluster wider than `w` is dropped, whitespace at a
+/// break is dropped. Leading whitespace of an input line is kept (help
+/// columns). Every input line gives at least one output line.
+fn wrap(lines: &[Line<'_>], w: usize) -> Vec<Line<'static>> {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    /// A visible cluster: the input span it is from, its text, style and
+    /// width.
+    type Cluster<'a> = (usize, &'a str, Style, usize);
+
+    /// One output line being filled: spans and their width. Clusters join
+    /// a span only when they are from the same input span (two clusters
+    /// from different spans could join into one, wider cluster).
+    #[derive(Default)]
+    struct Out {
+        spans: Vec<(usize, String, Style)>,
+        width: usize,
+    }
+    impl Out {
+        fn push(&mut self, &(from, g, style, gw): &Cluster<'_>) {
+            match self.spans.last_mut() {
+                Some((f, s, _)) if *f == from => s.push_str(g),
+                _ => self.spans.push((from, g.to_string(), style)),
+            }
+            self.width += gw;
+        }
+        fn line(&mut self) -> Line<'static> {
+            let spans: Vec<Span<'static>> = std::mem::take(&mut self.spans)
+                .into_iter()
+                .map(|(_, s, st)| Span::styled(s, st))
+                .collect();
+            self.width = 0;
+            Line::from(spans)
+        }
+    }
+
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let clusters: Vec<Cluster<'_>> = line
+            .spans
+            .iter()
+            .enumerate()
+            .flat_map(|(from, s)| {
+                let style = line.style.patch(s.style);
+                s.content
+                    .graphemes(true)
+                    .filter(|g| !g.contains(char::is_control))
+                    .map(move |g| (from, g, style, width(g)))
+            })
+            .collect();
+        let is_space = |c: &Cluster<'_>| c.1.chars().all(char::is_whitespace);
+        let mut cur = Out::default();
+        let mut i = 0;
+        // Leading whitespace (indentation) is kept as far as it fits.
+        while let Some(c) = clusters.get(i).filter(|c| is_space(c)) {
+            if cur.width + c.3 <= w {
+                cur.push(c);
+            }
+            i += 1;
+        }
+        let mut has_word = false;
+        while i < clusters.len() {
+            // the whitespace before the next word, and the word
+            let space_start = i;
+            while clusters.get(i).is_some_and(is_space) {
+                i += 1;
+            }
+            let word_start = i;
+            while clusters.get(i).is_some_and(|c| !is_space(c)) {
+                i += 1;
+            }
+            let (space, word) = (&clusters[space_start..word_start], &clusters[word_start..i]);
+            if word.is_empty() {
+                break; // trailing whitespace
+            }
+            let sw: usize = space.iter().map(|c| c.3).sum();
+            let ww: usize = word.iter().map(|c| c.3).sum();
+            if !has_word {
+                if cur.width + ww > w {
+                    cur = Out::default(); // no room for the indentation
+                }
+            } else if cur.spans.is_empty() {
+                // a fresh line after a break: no separator
+            } else if cur.width + sw + ww <= w {
+                space.iter().for_each(|c| cur.push(c));
+            } else {
+                out.push(cur.line());
+            }
+            for c in word {
+                if c.3 > w {
+                    continue;
+                }
+                if cur.width + c.3 > w {
+                    out.push(cur.line());
+                }
+                cur.push(c);
+            }
+            has_word = true;
+        }
+        out.push(cur.line());
+    }
+    out
+}
+
 /// "2m ago" for a timestamp.
 fn ago(t: i64, now: i64) -> String {
     format!("{} ago", format_age(t, now))
@@ -266,7 +411,7 @@ fn render_list_empty(app: &App, f: &mut Frame<'_>, inner: Rect) {
     } else {
         inner
     };
-    f.render_widget(Paragraph::new(msg).wrap(Wrap { trim: true }), r);
+    f.render_widget(Paragraph::new(wrap(&msg, usize::from(r.width))), r);
 }
 
 /// What every row of one frame shares.
@@ -455,6 +600,20 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
 }
 
 fn popup(f: &mut Frame<'_>, r: Rect, title: &str, accent: Color) -> Rect {
+    // A wide character just left of the popup reaches into it: blank it.
+    // Its second half would cover the left border on screen (ratatui's
+    // diff never sends the cell a wide character covers).
+    let buf = f.buffer_mut();
+    for y in r.top()..r.bottom() {
+        for dx in 1..=2u16 {
+            let Some(cell) = r.x.checked_sub(dx).and_then(|x| buf.cell_mut((x, y))) else {
+                break;
+            };
+            if width(cell.symbol()) > usize::from(dx) {
+                cell.set_symbol(" ");
+            }
+        }
+    }
     f.render_widget(Clear, r);
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
@@ -470,7 +629,7 @@ fn popup(f: &mut Frame<'_>, r: Rect, title: &str, accent: Color) -> Rect {
 
 fn render_help(app: &App, f: &mut Frame<'_>, area: Rect) {
     let rows: &[(&str, &str)] = &[
-        ("j k ↓ ↑", "move"),
+        ("j k ↓ ↑ ^n ^p", "move"),
         ("g G Home End", "top / bottom"),
         ("PgUp PgDn ^u ^d", "page up / down"),
         ("h l ← →", "collapse / expand group"),
@@ -479,7 +638,7 @@ fn render_help(app: &App, f: &mut Frame<'_>, area: Rect) {
         ("n", "new session"),
         ("c", "new child of the selected session"),
         ("s x r", "start / stop / restart"),
-        ("d", "delete session or group (asks first)"),
+        ("d Del", "delete session or group (asks first)"),
         ("R", "rename"),
         ("m", "move to group (Tab completes)"),
         ("a", "acknowledge a finished turn"),
@@ -506,10 +665,13 @@ fn render_help(app: &App, f: &mut Frame<'_>, area: Rect) {
         "Detach from an attached session with {}. Any key closes this help.",
         app.settings.detach_key
     )));
+    // Sized for the lines as wrapped to the popup's inner width.
+    let w = 74u16.min(area.width);
+    let lines = wrap(&lines, usize::from(w.saturating_sub(2)));
     let h = u16::try_from(lines.len() + 2).unwrap_or(u16::MAX);
-    let r = centered(area, 74, h);
+    let r = centered(area, w, h);
     let inner = popup(f, r, "keys", theme::ACCENT);
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 fn render_dialog(app: &App, f: &mut Frame<'_>, area: Rect, d: &Dialog) {
@@ -530,11 +692,16 @@ fn render_dialog(app: &App, f: &mut Frame<'_>, area: Rect, d: &Dialog) {
     }
 }
 
+/// A question with `[y]es`/`[N]o`: the message wraps inside the borders,
+/// the buttons keep a fixed bottom row (below a blank one) however long
+/// the message is; a message too long for the screen is cut instead.
 fn render_confirm(f: &mut Frame<'_>, area: Rect, c: &Confirm) {
     let w = 60u16.min(area.width);
-    let text_w = usize::from(w.saturating_sub(4)).max(1);
-    let msg_lines = width(&c.message).div_ceil(text_w).max(1);
-    let h = u16::try_from(msg_lines + 4).unwrap_or(u16::MAX);
+    let msg = wrap(
+        &[Line::from(c.message.as_str())],
+        usize::from(w.saturating_sub(2)),
+    );
+    let h = u16::try_from(msg.len() + 4).unwrap_or(u16::MAX);
     let r = centered(area, w, h);
     let accent = if matches!(
         c.kind,
@@ -545,21 +712,32 @@ fn render_confirm(f: &mut Frame<'_>, area: Rect, c: &Confirm) {
         Color::Yellow
     };
     let inner = popup(f, r, &c.title, accent);
+    if inner.height == 0 {
+        return;
+    }
     let (yes, no) = if c.default_yes {
         ("[Y]es", "[n]o")
     } else {
         ("[y]es", "[N]o")
     };
-    let lines = vec![
-        Line::from(c.message.as_str()),
-        Line::from(""),
-        Line::from(vec![
+    let buttons = Rect {
+        y: inner.y + inner.height - 1,
+        height: 1,
+        ..inner
+    };
+    let text = Rect {
+        height: inner.height.saturating_sub(2),
+        ..inner
+    };
+    f.render_widget(Paragraph::new(msg), text);
+    f.render_widget(
+        Paragraph::new(Line::from(vec![
             Span::styled(yes, theme::key()),
             Span::raw("   "),
             Span::styled(no, theme::key()),
-        ]),
-    ];
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);
+        ])),
+        buttons,
+    );
 }
 
 /// Render `[value   ]` for an input; returns the cursor x if focused.

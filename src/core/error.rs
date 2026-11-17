@@ -12,8 +12,17 @@ pub enum Error {
     #[error("config error in {path}: {message}")]
     Config { path: PathBuf, message: String },
 
-    #[error("database error: {0}")]
-    Db(#[from] rusqlite::Error),
+    /// No `#[source]`: the message already is the whole story (rusqlite's
+    /// own source would repeat it in an error chain).
+    #[error("database error: {}", db_message(.0))]
+    Db(rusqlite::Error),
+
+    /// An error opening (or initialising) the database file `path`.
+    #[error("database {}: {}", .path.display(), db_message(.error))]
+    DbFile {
+        path: PathBuf,
+        error: rusqlite::Error,
+    },
 
     #[error(
         "database at {path} has schema version {found}, but this agent-swarm only knows up to {supported}; upgrade agent-swarm"
@@ -60,6 +69,47 @@ pub enum Error {
 
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+}
+
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Error {
+        Error::Db(e)
+    }
+}
+
+/// One line for a SQLite error, without rusqlite's repetitions ("file is
+/// not a database: Error code 26: file is not a database").
+fn db_message(e: &rusqlite::Error) -> String {
+    match e {
+        rusqlite::Error::SqliteFailure(f, Some(msg)) => {
+            let code = f.to_string();
+            let desc = code.split_once(": ").map_or(code.as_str(), |(_, d)| d);
+            if msg == desc {
+                msg.clone()
+            } else {
+                format!("{msg} ({desc})")
+            }
+        }
+        rusqlite::Error::SqliteFailure(f, None) => {
+            let code = f.to_string();
+            code.split_once(": ")
+                .map_or(code.clone(), |(_, d)| d.to_string())
+        }
+        other => other.to_string(),
+    }
+}
+
+impl Error {
+    /// Name the database file in an error from opening it.
+    pub fn at_db(self, path: &std::path::Path) -> Error {
+        match self {
+            Error::Db(error) => Error::DbFile {
+                path: path.to_path_buf(),
+                error,
+            },
+            other => other,
+        }
+    }
 }
 
 fn format_candidates(c: &[(String, String)]) -> String {

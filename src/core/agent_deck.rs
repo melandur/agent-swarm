@@ -38,7 +38,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use rusqlite::types::Value;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Serialize;
 
 use crate::core::Context;
@@ -243,12 +243,31 @@ fn read_all(conn: &Connection) -> rusqlite::Result<std::result::Result<DeckData,
             });
         }
     }
-    if table_exists(conn, "session_links")? {
+    let lcols = if table_exists(conn, "session_links")? {
+        columns(conn, "session_links")?
+    } else {
+        Default::default()
+    };
+    // Optional table: used only with the columns it needs; the ordering
+    // columns are optional too (agent-deck's schema drifts).
+    if ["session_id", "native_id", "harness"]
+        .iter()
+        .all(|c| lcols.contains(*c))
+    {
         let mut links: HashMap<String, String> = HashMap::new();
-        let mut stmt = conn.prepare(
-            "SELECT session_id, native_id FROM session_links WHERE harness = 'claude' \
-             ORDER BY authoritative DESC, last_seen DESC",
-        )?;
+        let order: Vec<&str> = ["authoritative", "last_seen"]
+            .into_iter()
+            .filter(|c| lcols.contains(*c))
+            .collect();
+        let order = if order.is_empty() {
+            String::new()
+        } else {
+            let keys: Vec<String> = order.iter().map(|c| format!("{c} DESC")).collect();
+            format!(" ORDER BY {}", keys.join(", "))
+        };
+        let mut stmt = conn.prepare(&format!(
+            "SELECT session_id, native_id FROM session_links WHERE harness = 'claude'{order}"
+        ))?;
         let mut rows = stmt.query([])?;
         while let Some(r) = rows.next()? {
             let sid = text(r.get(0)?);
@@ -292,7 +311,11 @@ fn read_all(conn: &Connection) -> rusqlite::Result<std::result::Result<DeckData,
             }
         }
     }
-    let schema_version = if table_exists(conn, "metadata")? {
+    let has_kv = table_exists(conn, "metadata")? && {
+        let m = columns(conn, "metadata")?;
+        m.contains("key") && m.contains("value")
+    };
+    let schema_version = if has_kv {
         conn.query_row(
             "SELECT value FROM metadata WHERE key = 'schema_version'",
             [],
@@ -339,13 +362,8 @@ pub fn read_db(path: &Path, busy_timeout: Duration) -> Result<DeckData> {
             ))
         }
     };
-    let conn = Connection::open_with_flags(
-        path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .map_err(busy)?;
-    conn.busy_timeout(busy_timeout).map_err(busy)?;
-    conn.execute_batch("PRAGMA query_only=ON;").map_err(busy)?;
+    // (no -wal/-shm files appear next to a cleanly closed source)
+    let conn = crate::core::db::open_read_only_conn(path, busy_timeout).map_err(busy)?;
     // A read-only connection cannot checkpoint anyway; say so explicitly.
     conn.set_db_config(
         rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE,
@@ -1093,7 +1111,14 @@ pub fn accounts_toml(
         } else {
             "# (rename: only letters, digits, '-' and '_' are allowed) "
         };
-        out.push_str(&format!("{pfx}[accounts.{name}]\n"));
+        // An unusable name is shown quoted (escaped), so a newline or `]`
+        // in it cannot break out of the comment.
+        let shown = if valid {
+            name.clone()
+        } else {
+            format!("{name:?}")
+        };
+        out.push_str(&format!("{pfx}[accounts.{shown}]\n"));
         match dir {
             Some(d) => out.push_str(&format!(
                 "{pfx}claude_config_dir = {}\n",
@@ -1151,10 +1176,28 @@ pub fn import(ctx: &Context, opts: &ImportOptions) -> Result<ImportReport> {
         )
     });
     let mut cache = HashMap::new();
-    let drafts: Vec<Draft> = instances
+    let mut drafts: Vec<Draft> = instances
         .iter()
         .map(|i| draft(&c2, i, &mut cache))
         .collect();
+    // The source id is the import's provenance (what makes running it again
+    // idempotent): a row without one, or with one several rows share, is
+    // skipped instead of failing the whole import.
+    let mut uses: HashMap<String, usize> = HashMap::new();
+    for d in &drafts {
+        *uses.entry(d.src.id.trim().to_string()).or_default() += 1;
+    }
+    for d in &mut drafts {
+        let id = d.src.id.trim();
+        let n = uses.get(id).copied().unwrap_or(0);
+        if id.is_empty() {
+            d.skip = Some("it has no id in agent-deck".into());
+        } else if n > 1 {
+            d.skip = Some(format!(
+                "its id {id} is shared by {n} agent-deck rows; none of them is imported"
+            ));
+        }
+    }
 
     let plan = if opts.dry_run {
         plan(ctx.db.conn(), drafts, &data.groups, now)?

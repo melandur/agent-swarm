@@ -369,8 +369,17 @@ impl Config {
     /// Socket name after applying the `AGENT_SWARM_SOCKET` env override.
     pub fn effective_socket_name(&self) -> String {
         match std::env::var(ENV_SOCKET) {
-            Ok(s) if validate_socket_name(&s).is_ok() => s,
-            _ => self.tmux.socket_name.clone(),
+            Ok(s) => match validate_socket_name(&s) {
+                Ok(()) => s,
+                Err(e) => {
+                    log::warn!(
+                        "${ENV_SOCKET}={s:?} is not usable ({e}); using [tmux] socket_name '{}'",
+                        self.tmux.socket_name
+                    );
+                    self.tmux.socket_name.clone()
+                }
+            },
+            Err(_) => self.tmux.socket_name.clone(),
         }
     }
 

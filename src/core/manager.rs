@@ -97,7 +97,7 @@ pub struct LaunchOutcome {
     pub note: Option<String>,
 }
 
-const MAX_TITLE: usize = 200;
+const MAX_TITLE: usize = crate::core::db::MAX_TITLE_CHARS;
 
 /// Shortest id prefix [`resolve_in`] accepts.
 pub const MIN_ID_PREFIX: usize = 4;
@@ -137,10 +137,28 @@ fn validate_group(g: &str) -> Result<String> {
     if g.is_empty() {
         return Err(Error::Invalid("group name must not be empty".into()));
     }
-    if g.chars().any(char::is_control) || g.len() > 100 {
-        return Err(Error::Invalid("invalid group name".into()));
+    if g.chars().any(char::is_control) {
+        return Err(Error::Invalid(
+            "invalid group name: it must not contain control characters".into(),
+        ));
+    }
+    if g.len() > MAX_GROUP_BYTES {
+        return Err(Error::Invalid(format!(
+            "invalid group name: it is {} bytes long, the limit is {MAX_GROUP_BYTES} bytes \
+             (UTF-8)",
+            g.len()
+        )));
     }
     Ok(g.to_string())
+}
+
+/// Longest group name, in bytes (UTF-8).
+const MAX_GROUP_BYTES: usize = 100;
+
+/// A group name as given by the user, compared the way it was stored
+/// (names are trimmed when created).
+pub fn normalize_group(g: &str) -> &str {
+    g.trim()
 }
 
 /// Pure session lookup: exact id, exact tmux session name, exact title,
@@ -300,11 +318,12 @@ impl Context {
     /// Sessions from the database (no tmux call; run a status pass first
     /// for fresh statuses).
     pub fn list_sessions(&self, f: &ListFilter) -> Result<Vec<Session>> {
+        let group = f.group.as_deref().map(normalize_group);
         Ok(self
             .db
             .list_sessions(f.include_archived)?
             .into_iter()
-            .filter(|s| f.group.as_ref().is_none_or(|g| s.group.as_ref() == Some(g)))
+            .filter(|s| group.is_none_or(|g| s.group.as_deref() == Some(g)))
             .filter(|s| f.status.is_none_or(|st| s.status == st))
             .collect())
     }
@@ -592,8 +611,9 @@ impl Context {
     /// `new-session`, starting the server in its own scope when it is not
     /// running (per [`Context::server_launch_plan`]). A systemd-run failure
     /// (unit name still taken by a dying server, user bus gone) is retried
-    /// once with a unique unit name; in `auto` mode it then falls back to a
-    /// direct start.
+    /// once with a unique unit name; in `auto` mode any failure of the
+    /// wrapped start then falls back to a direct start (when no session was
+    /// created).
     fn create_tmux_session(
         &self,
         spec: &NewSessionSpec<'_>,
@@ -618,7 +638,7 @@ impl Context {
             wrap: &plan.wrap,
             ..spec.clone()
         });
-        let err = match first {
+        let mut err = match first {
             Ok(info) => {
                 log::info!(
                     "started tmux server '{}' in {}",
@@ -627,47 +647,57 @@ impl Context {
                 );
                 return Ok(info);
             }
-            Err(TmuxError::Failed { stderr, .. }) if systemd::is_systemd_run_failure(&stderr) => {
-                stderr
-            }
-            Err(e) => return Err(e.into()),
+            Err(e) => e,
         };
-        log::warn!("systemd-run failed ({err}); retrying with a unique unit name");
-        let unique = format!(
-            "{}-{}.scope",
-            plan.unit
-                .as_deref()
-                .unwrap_or("agent-swarm-tmux")
-                .trim_end_matches(".scope"),
-            now_ms()
-        );
-        let wrap2: Vec<String> = plan
-            .wrap
-            .iter()
-            .map(|w| {
-                if w.starts_with("--unit=") {
-                    format!("--unit={unique}")
-                } else {
-                    w.clone()
-                }
-            })
-            .collect();
-        match self.tmux.new_session(&NewSessionSpec {
-            wrap: &wrap2,
-            ..spec.clone()
-        }) {
-            Ok(info) => Ok(info),
-            Err(TmuxError::Failed { stderr, .. })
-                if systemd::is_systemd_run_failure(&stderr)
-                    && self.config.tmux.launch_as == LaunchAs::Auto =>
-            {
-                log::warn!(
-                    "systemd-run failed again ({stderr}); starting the tmux server directly"
+        if let TmuxError::Failed { stderr, .. } = &err {
+            if systemd::is_systemd_run_failure(stderr) {
+                log::warn!("systemd-run failed ({stderr}); retrying with a unique unit name");
+                let unique = format!(
+                    "{}-{}.scope",
+                    plan.unit
+                        .as_deref()
+                        .unwrap_or("agent-swarm-tmux")
+                        .trim_end_matches(".scope"),
+                    now_ms()
                 );
-                Ok(self.tmux.new_session(spec)?)
+                let wrap2: Vec<String> = plan
+                    .wrap
+                    .iter()
+                    .map(|w| {
+                        if w.starts_with("--unit=") {
+                            format!("--unit={unique}")
+                        } else {
+                            w.clone()
+                        }
+                    })
+                    .collect();
+                match self.tmux.new_session(&NewSessionSpec {
+                    wrap: &wrap2,
+                    ..spec.clone()
+                }) {
+                    Ok(info) => return Ok(info),
+                    Err(e) => err = e,
+                }
             }
-            Err(e) => Err(e.into()),
         }
+        // `auto`: whatever made the wrapped start fail (systemd-run refusing
+        // a property an older systemd does not know, a bus error, ...), a
+        // direct start is still possible, as long as nothing was created.
+        let wrapper_failed = match &err {
+            TmuxError::Failed { .. } => true,
+            TmuxError::NotFound(p) => p != self.tmux.binary(),
+            _ => false,
+        };
+        if self.config.tmux.launch_as == LaunchAs::Auto
+            && wrapper_failed
+            && matches!(self.tmux.has_session(spec.name), Ok(false))
+        {
+            log::warn!(
+                "starting the tmux server under systemd-run failed ({err}); starting it directly"
+            );
+            return Ok(self.tmux.new_session(spec)?);
+        }
+        Err(err.into())
     }
 
     /// After tmux created the pane: remember which units the pane and the
@@ -1016,7 +1046,11 @@ impl Context {
         if s.archived_at.is_some() {
             return Ok(s);
         }
-        if self.is_running(&s)? {
+        // Status passes skip archived sessions: record how the current
+        // launch ended (and reap its dead pane) now, or never.
+        let (snap, _) = self.refresh()?;
+        let s = self.get_session(id)?;
+        if snap.get(&s.tmux_session).is_some_and(|p| !p.dead) {
             if !stop {
                 return Err(Error::Invalid(format!(
                     "session '{}' is running; stop it first or pass --stop",
@@ -1285,12 +1319,14 @@ impl Context {
         self.db.ensure_group(&n, now_ms())
     }
 
-    /// Delete a group; its sessions become ungrouped.
+    /// Delete a group; its sessions become ungrouped. The name is trimmed
+    /// like [`Context::add_group`] trims it.
     pub fn remove_group(&self, name: &str) -> Result<()> {
-        if self.db.delete_group(name)? {
+        let n = normalize_group(name);
+        if self.db.delete_group(n)? {
             Ok(())
         } else {
-            Err(Error::GroupNotFound(name.to_string()))
+            Err(Error::GroupNotFound(n.to_string()))
         }
     }
 

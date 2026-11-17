@@ -409,6 +409,10 @@ struct InFlight {
     label: String,
     session: Option<String>,
     quiet: bool,
+    /// The group a `DeleteGroup` removes: its collapsed state is dropped
+    /// once the delete succeeded (never before: a failed delete leaves the
+    /// group as it was).
+    deleted_group: Option<String>,
 }
 
 // ----- preview -------------------------------------------------------------
@@ -1056,12 +1060,17 @@ impl App {
         let req = self.next_req;
         self.next_req += 1;
         let quiet = matches!(action, Action::SetCollapsed { .. });
+        let deleted_group = match &action {
+            Action::DeleteGroup(g) => Some(g.clone()),
+            _ => None,
+        };
         self.actions.insert(
             req,
             InFlight {
                 label,
                 session: pending.map(|(id, _)| id.to_string()),
                 quiet,
+                deleted_group,
             },
         );
         if let Some((id, what)) = pending {
@@ -1096,6 +1105,14 @@ impl App {
         }
         match o.result {
             Ok(ok) => {
+                if let Some(g) = info.and_then(|i| i.deleted_group) {
+                    // Gone: a group created later under the same name
+                    // starts from its own stored state.
+                    self.known_groups.remove(&g);
+                    if self.collapsed.remove(&Some(g)) {
+                        self.rebuild(self.selected_key(), Fallback::Clamp);
+                    }
+                }
                 if let Some(id) = ok.select {
                     self.select_on_appear = Some(id);
                 }
@@ -1119,6 +1136,18 @@ impl App {
         self.dirty = true;
     }
 
+    /// The per-session busy guard: while an action on session `id` is in
+    /// flight, a second one (a double key press, `s` then Enter, …) would
+    /// only fail or race it. Says so and returns true in that case.
+    fn refuse_if_busy(&mut self, id: &str) -> bool {
+        let Some(p) = self.pending.get(id) else {
+            return false;
+        };
+        let text = format!("{} is busy ({p}…)", self.title_of(id));
+        self.flash(text, Level::Info);
+        true
+    }
+
     fn session_action(
         &mut self,
         make: fn(String) -> Action,
@@ -1131,9 +1160,7 @@ impl App {
             return;
         };
         let (id, title) = (s.id.clone(), s.title.clone());
-        if let Some(p) = self.pending.get(&id) {
-            // A double key press must not queue a second, failing action.
-            self.flash(format!("{title} is busy ({p}…)"), Level::Info);
+        if self.refuse_if_busy(&id) {
             return;
         }
         self.run(
@@ -1437,9 +1464,13 @@ impl App {
                 if s.status.is_live() {
                     fx.push(Effect::Attach(s.id.clone()));
                 } else {
+                    let id = s.id.clone();
                     let message = format!("'{}' is {}. Start it and attach?", s.title, s.status);
+                    if self.refuse_if_busy(&id) {
+                        return;
+                    }
                     self.mode = Mode::Dialog(Dialog::Confirm(Confirm {
-                        kind: ConfirmKind::StartAttach(s.id.clone()),
+                        kind: ConfirmKind::StartAttach(id),
                         title: "Start session".into(),
                         message,
                         default_yes: true,
@@ -1511,6 +1542,7 @@ impl App {
             self.flash("select a session first".into(), Level::Info);
             return;
         };
+        let id = s.id.clone();
         let live = s.status.is_live();
         let message = if live {
             format!(
@@ -1520,8 +1552,11 @@ impl App {
         } else {
             format!("Delete '{}'? Its data is removed.", s.title)
         };
+        if self.refuse_if_busy(&id) {
+            return;
+        }
         self.mode = Mode::Dialog(Dialog::Confirm(Confirm {
-            kind: ConfirmKind::Delete(s.id.clone()),
+            kind: ConfirmKind::Delete(id),
             title: "Delete session".into(),
             message,
             default_yes: false,
@@ -1587,6 +1622,13 @@ impl App {
         if !yes {
             return;
         }
+        // The busy guard already ran when these dialogs opened; checked
+        // again so that no path around it can queue a second action.
+        if let ConfirmKind::Delete(id) | ConfirmKind::StartAttach(id) = &c.kind {
+            if self.refuse_if_busy(id) {
+                return;
+            }
+        }
         match c.kind {
             ConfirmKind::Delete(id) => {
                 let label = format!("delete {}", self.title_of(&id));
@@ -1598,8 +1640,8 @@ impl App {
                 );
             }
             ConfirmKind::DeleteGroup(name) => {
+                // The collapsed state goes once the delete succeeded.
                 let label = format!("delete group {name}");
-                self.collapsed.remove(&Some(name.clone()));
                 self.run(Action::DeleteGroup(name), label, None, fx);
             }
             ConfirmKind::StartAttach(id) => {

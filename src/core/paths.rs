@@ -33,8 +33,30 @@ impl Paths {
     /// Resolve all directories from the process environment. A relative
     /// `AGENT_SWARM_*_DIR` is made absolute against the current directory:
     /// the paths are handed to hooks and sessions running elsewhere.
+    ///
+    /// A variable that is not valid UTF-8 is refused (never converted
+    /// lossily, which would silently use another directory): the
+    /// directories are handed to hooks (in a JSON settings file) and
+    /// sessions as text.
     pub fn from_env() -> Result<Paths> {
-        let p = Paths::resolve(|k| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned()))?;
+        for k in [
+            ENV_CONFIG_DIR,
+            ENV_DATA_DIR,
+            ENV_CACHE_DIR,
+            "XDG_CONFIG_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "HOME",
+        ] {
+            if let Some(v) = std::env::var_os(k).filter(|v| v.to_str().is_none()) {
+                return Err(Error::Invalid(format!(
+                    "${k} is not valid UTF-8 ({}); agent-swarm needs UTF-8 directory names \
+                     (they are passed to hooks and sessions as text)",
+                    v.to_string_lossy()
+                )));
+            }
+        }
+        let p = Paths::resolve(|k| std::env::var(k).ok())?;
         Ok(Paths {
             config_dir: absolute(p.config_dir),
             data_dir: absolute(p.data_dir),

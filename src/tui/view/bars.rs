@@ -37,7 +37,9 @@ pub(super) fn render_header(app: &App, f: &mut Frame<'_>, a: &Areas) {
             return;
         }
     }
-    let counts = count_statuses(app.active_sessions());
+    // The listed sessions: archived ones count while they are shown, so
+    // the chips (filters over the list) match its rows.
+    let counts = count_statuses(&app.sessions);
     let w = usize::from(r.width);
     f.render_widget(
         Paragraph::new(header_line(app, &counts, w, a.chips.is_none())),
@@ -300,8 +302,9 @@ pub(super) fn render_titles(app: &App, f: &mut Frame<'_>, a: &Areas) {
         return;
     };
     // Left: "SESSIONS 9" (or "3/9" while filtering), scroll position, rule.
+    // Archived sessions count while they are listed.
     let lw = usize::from(a.list.width);
-    let total = app.active_sessions().count();
+    let total = app.sessions.len();
     let mut l = Spans::default();
     l.push(" ", theme::text());
     l.push("SESSIONS", theme::heading());

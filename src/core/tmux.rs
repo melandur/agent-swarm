@@ -35,6 +35,83 @@ pub const DEAD_BANNER: &str = "[agent-swarm] pane exited";
 /// Format printed by `new-session -P`.
 const NEW_SESSION_FORMAT: &str = "#{pane_pid}\u{1f}#{pane_id}\u{1f}#{start_time}\u{1f}#{pid}";
 
+/// Marker before each pane's text in a multi-pane capture.
+const CAPTURE_MARK: &str = "agent-swarm-capture";
+
+/// Printed (`display-message -p`) before a capture: the pane's history size
+/// and height, in rows (see [`more_rows_needed`]).
+const CAPTURE_INFO: &str = "#{history_size} #{pane_height}";
+
+/// A pane's history size and height (rows), as printed for [`CAPTURE_INFO`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CaptureInfo {
+    history: usize,
+    height: usize,
+}
+
+impl CaptureInfo {
+    fn parse<'a>(mut words: impl Iterator<Item = &'a str>) -> Option<CaptureInfo> {
+        Some(CaptureInfo {
+            history: words.next()?.parse().ok()?,
+            height: words.next()?.parse().ok()?,
+        })
+    }
+}
+
+/// The last `want` lines of a capture, trailing blank lines removed.
+fn last_lines(text: &str, want: usize) -> Vec<&str> {
+    let mut all: Vec<&str> = text.lines().collect();
+    while all.last().is_some_and(|l| l.trim().is_empty()) {
+        all.pop();
+    }
+    let skip = all.len().saturating_sub(want);
+    all.split_off(skip)
+}
+
+/// Whether a `capture-pane -J -S -<rows>` text certainly holds the last
+/// `want` lines whole: `-S` counts screen rows, and a long line wrapped over
+/// several rows is joined back (`-J`) into one, so `rows` rows can hold
+/// fewer lines than asked for, the first of them possibly the end of a
+/// longer one. They are whole when the text has more than `want` lines
+/// (trailing blank lines and a dead pane's banner not counted; the first
+/// line is then never kept) or the capture began at the top of the history.
+/// Otherwise returns how many rows to ask for next (estimated from the rows
+/// per line seen, never more than the history holds).
+fn more_rows_needed(
+    text: &str,
+    want: usize,
+    rows: usize,
+    info: Option<CaptureInfo>,
+) -> Option<usize> {
+    let info = info.filter(|i| i.history > rows)?;
+    let mut all: Vec<&str> = text.lines().collect();
+    let blank = |l: &&str| l.trim().is_empty();
+    while all.last().is_some_and(blank) {
+        all.pop();
+    }
+    if all
+        .last()
+        .is_some_and(|l| l.starts_with(DEAD_BANNER) || l.starts_with("Pane is dead"))
+    {
+        all.pop();
+        while all.last().is_some_and(blank) {
+            all.pop();
+        }
+    }
+    if all.len() > want {
+        return None;
+    }
+    let captured = rows.min(info.history) + info.height;
+    let per_line = captured.div_ceil(all.len().max(1)).max(1);
+    Some(
+        want.saturating_add(1)
+            .saturating_mul(per_line)
+            .saturating_mul(2)
+            .max(rows.saturating_mul(4))
+            .min(info.history),
+    )
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum TmuxError {
     #[error("tmux binary '{0}' not found; install tmux or set [tmux] binary")]
@@ -318,9 +395,11 @@ impl ServerOptions {
         if self.load_user_config {
             if let Some(h) = &self.home {
                 for p in [h.join(".tmux.conf"), h.join(".config/tmux/tmux.conf")] {
+                    // source-file expands its argument as a glob pattern: a
+                    // HOME with `*?[\` in it must match only itself.
                     s.push_str(&format!(
                         "source-file -q {}\n",
-                        tmux_quote(&p.to_string_lossy())
+                        tmux_quote(&glob_escape(&p.to_string_lossy()))
                     ));
                 }
             }
@@ -382,6 +461,19 @@ impl ServerOptions {
             ]),
         ]
     }
+}
+
+/// Escape glob(3) metacharacters (`*`, `?`, `[`, `\`) with a backslash, so
+/// the pattern matches only the literal path.
+fn glob_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '*' | '?' | '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Quote a word for tmux's config parser.
@@ -459,7 +551,6 @@ impl Tmux {
         args: &[&str],
         stdin: Option<&[u8]>,
     ) -> Result<Output, TmuxError> {
-        let start = Instant::now();
         let mut cmd = match wrap.split_first() {
             Some((prog, rest)) => {
                 let mut c = Command::new(prog);
@@ -469,6 +560,21 @@ impl Tmux {
             None => Command::new(&self.binary),
         };
         cmd.arg("-L").arg(&self.socket).args(args);
+        let program = wrap.first().unwrap_or(&self.binary).clone();
+        let out = self.exec(op, cmd, &program, stdin)?;
+        log::trace!("tmux {op} {:?} -> {:?}", args, out.code);
+        Ok(out)
+    }
+
+    /// Run `cmd` (`program` names it in errors) with the timeout applied.
+    fn exec(
+        &self,
+        op: &'static str,
+        mut cmd: Command,
+        program: &str,
+        stdin: Option<&[u8]>,
+    ) -> Result<Output, TmuxError> {
+        let start = Instant::now();
         cmd.stdin(if stdin.is_some() {
             Stdio::piped()
         } else {
@@ -478,7 +584,7 @@ impl Tmux {
         .stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| {
             if e.kind() == std::io::ErrorKind::NotFound {
-                TmuxError::NotFound(wrap.first().unwrap_or(&self.binary).clone())
+                TmuxError::NotFound(program.to_string())
             } else {
                 TmuxError::Spawn(e)
             }
@@ -542,20 +648,13 @@ impl Tmux {
             }
         };
         perf::record("tmux.call", start.elapsed());
-        let out = Output {
+        Ok(Output {
             stdout: String::from_utf8_lossy(&stdout.unwrap_or_default()).into_owned(),
             stderr: String::from_utf8_lossy(&stderr.unwrap_or_default())
                 .trim()
                 .to_string(),
             code: status.code(),
-        };
-        log::trace!(
-            "tmux {op} {:?} -> {:?} in {:?}",
-            args,
-            out.code,
-            start.elapsed()
-        );
-        Ok(out)
+        })
     }
 
     /// [`Tmux::run`] for a read-only query, asked again once when the
@@ -619,22 +718,33 @@ impl Tmux {
         }
     }
 
-    /// `tmux -V`.
+    /// `tmux -V` (under the command timeout). A binary that fails, or does
+    /// not answer `tmux <version>`, is not tmux: an error.
     pub fn version(&self) -> Result<String, TmuxError> {
-        let start = Instant::now();
-        let out = Command::new(&self.binary)
-            .arg("-V")
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| {
-                if e.kind() == std::io::ErrorKind::NotFound {
-                    TmuxError::NotFound(self.binary.clone())
+        let mut cmd = Command::new(&self.binary);
+        cmd.arg("-V");
+        let out = self.exec("version", cmd, &self.binary, None)?;
+        let v = out.stdout.trim().to_string();
+        if out.success() && v.starts_with("tmux ") {
+            return Ok(v);
+        }
+        Err(TmuxError::Failed {
+            op: "version",
+            code: out.code,
+            stderr: format!(
+                "'{} -V' did not report a tmux version (printed {:?}{})",
+                self.binary,
+                crate::core::util::truncate(&v, 80),
+                if out.stderr.is_empty() {
+                    String::new()
                 } else {
-                    TmuxError::Spawn(e)
+                    format!(
+                        ", error {:?}",
+                        crate::core::util::truncate(&out.stderr, 200)
+                    )
                 }
-            })?;
-        perf::record("tmux.call", start.elapsed());
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+            ),
+        })
     }
 
     /// The one-call snapshot used by every status pass. A missing server is
@@ -733,12 +843,18 @@ impl Tmux {
         }
         match spec.argv.len() {
             0 => {}
-            // A single argument would be run through `default-shell -c`;
-            // wrap it so tmux always execs directly (no shell quoting).
+            // A single argument would be run through `default-shell -c`
+            // (split and expanded); `/bin/sh -c 'exec "$0"' <cmd>` runs it
+            // as one word instead. (Not `env <cmd>`: env takes a command
+            // whose path contains `=` for a variable assignment.)
             1 => {
-                args.push("--".into());
-                args.push("env".into());
-                args.push(tmux_arg(&spec.argv[0]));
+                args.extend([
+                    "--".into(),
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "exec \"$0\"".into(),
+                    tmux_arg(&spec.argv[0]),
+                ]);
             }
             _ => {
                 args.push("--".into());
@@ -777,9 +893,14 @@ impl Tmux {
         Err(self.classify("display-message", &out, None))
     }
 
-    /// Capture the last `lines` lines of several panes (by pane id, `%N`)
-    /// in one tmux call. Panes that are gone are missing from the result.
-    /// Used to keep the last output of dead panes before they are reaped.
+    /// Capture (at least) the last `lines` lines of several panes (by pane
+    /// id, `%N`) in one tmux call; a pane whose last lines are wrapped over
+    /// more rows than were asked for is captured again with more rows (see
+    /// [`more_rows_needed`]). The text is returned as captured (with the
+    /// screen's blank rows, a dead pane's banner, and possibly more lines
+    /// than asked for): the caller trims it. Panes that are gone are missing
+    /// from the result. Used to keep the last output of dead panes before
+    /// they are reaped.
     pub fn capture_panes(
         &self,
         pane_ids: &[&str],
@@ -790,57 +911,133 @@ impl Tmux {
             return Ok(out);
         }
         let t = Instant::now();
-        let start = format!("-{}", lines.max(1));
-        let marks: Vec<String> = pane_ids
-            .iter()
-            .map(|p| format!("{SEP}agent-swarm-capture {p}{SEP}"))
+        let rows = lines.max(1);
+        let start = format!("-{rows}");
+        // Each pane's text follows a marker carrying its index (never the
+        // `%N` id: display-message runs its text through strftime, which
+        // mangles `%4`) and the facts `more_rows_needed` needs.
+        let marks: Vec<String> = (0..pane_ids.len())
+            .map(|i| format!("{SEP}{CAPTURE_MARK} {i} {CAPTURE_INFO}{SEP}"))
             .collect();
         let mut args: Vec<&str> = Vec::new();
         for (p, m) in pane_ids.iter().zip(&marks) {
             if !args.is_empty() {
                 args.push(";");
             }
-            args.extend(["display-message", "-p", m.as_str(), ";"]);
+            args.extend(["display-message", "-p", "-t", p, m.as_str(), ";"]);
             args.extend(["capture-pane", "-p", "-J", "-t", p, "-S", start.as_str()]);
         }
         let res = self.run("capture-pane", &args, None)?;
         if res.success() {
-            let mut current: Option<&str> = None;
-            let mut buf = String::new();
+            let mut texts: Vec<Option<(Option<CaptureInfo>, String)>> = vec![None; pane_ids.len()];
+            let mut current: Option<usize> = None;
             for line in res.stdout.lines() {
-                if let Some(id) = line
+                if let Some(m) = line
                     .strip_prefix(SEP)
                     .and_then(|l| l.strip_suffix(SEP))
-                    .and_then(|l| l.strip_prefix("agent-swarm-capture "))
+                    .and_then(|l| l.strip_prefix(CAPTURE_MARK))
                 {
-                    if let Some(c) = current.take() {
-                        out.insert(c.to_string(), std::mem::take(&mut buf));
+                    let mut f = m.split_whitespace();
+                    current = f
+                        .next()
+                        .and_then(|i| i.parse::<usize>().ok())
+                        .filter(|i| *i < pane_ids.len());
+                    if let Some(i) = current {
+                        texts[i] = Some((CaptureInfo::parse(f), String::new()));
                     }
-                    current = pane_ids.iter().copied().find(|p| *p == id);
                     continue;
                 }
-                buf.push_str(line);
-                buf.push('\n');
+                if let Some((_, buf)) = current.and_then(|i| texts[i].as_mut()) {
+                    buf.push_str(line);
+                    buf.push('\n');
+                }
             }
-            if let Some(c) = current {
-                out.insert(c.to_string(), buf);
+            for (i, entry) in texts.into_iter().enumerate() {
+                let p = pane_ids[i];
+                let Some((info, text)) = entry else {
+                    log::warn!("capturing pane {p}: missing from tmux's answer");
+                    continue;
+                };
+                let text = match more_rows_needed(&text, lines, rows, info) {
+                    None => text,
+                    // Its last lines are longer than the rows asked for.
+                    Some(more) => match self.capture_target(p, None, lines, false, more) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            log::warn!("capturing pane {p} again: {e}");
+                            text
+                        }
+                    },
+                };
+                out.insert(p.to_string(), text);
             }
         } else {
             // One missing pane aborts the whole sequence: fall back to one
             // call per pane.
             for p in pane_ids {
-                let r = self.run(
-                    "capture-pane",
-                    &["capture-pane", "-p", "-J", "-t", p, "-S", start.as_str()],
-                    None,
-                )?;
-                if r.success() {
-                    out.insert((*p).to_string(), r.stdout);
+                match self.capture_target(p, None, lines, false, rows) {
+                    Ok(text) => {
+                        out.insert((*p).to_string(), text);
+                    }
+                    Err(
+                        e @ (TmuxError::Timeout { .. }
+                        | TmuxError::Spawn(_)
+                        | TmuxError::NotFound(_)
+                        | TmuxError::Io(_)),
+                    ) => return Err(e),
+                    Err(e) => log::debug!("capturing pane {p}: {e}"),
                 }
             }
         }
         perf::record("tmux.capture_dead", t.elapsed());
         Ok(out)
+    }
+
+    /// Capture `target` (`%N` or `=name:`) so that its last `lines` lines
+    /// are whole, starting with `rows` rows of history; asked again once
+    /// with more rows when wrapped lines need them (see
+    /// [`more_rows_needed`]). Returns the text as captured.
+    fn capture_target(
+        &self,
+        target: &str,
+        name: Option<&str>,
+        lines: usize,
+        escapes: bool,
+        rows: usize,
+    ) -> Result<String, TmuxError> {
+        let mut rows = rows.max(1);
+        let mut retried = false;
+        loop {
+            let start = format!("-{rows}");
+            let mut args = vec![
+                "display-message",
+                "-p",
+                "-t",
+                target,
+                CAPTURE_INFO,
+                ";",
+                "capture-pane",
+                "-p",
+                "-J",
+                "-t",
+                target,
+                "-S",
+                &start,
+            ];
+            if escapes {
+                args.push("-e");
+            }
+            let out = self.run_ok("capture-pane", &args, None, Some(name.unwrap_or(target)))?;
+            let (first, text) = out.split_once('\n').unwrap_or((out.as_str(), ""));
+            let info = CaptureInfo::parse(first.split_whitespace());
+            match more_rows_needed(text, lines, rows, info) {
+                Some(more) if !retried => {
+                    rows = more;
+                    retried = true;
+                }
+                _ => return Ok(text.to_string()),
+            }
+        }
     }
 
     /// Kill *dead* panes by id (one call; panes that are gone or alive are
@@ -910,7 +1107,10 @@ impl Tmux {
     }
 
     /// Capture the last `lines` lines (history + visible screen) of the
-    /// session's active pane. Trailing blank lines are removed.
+    /// session's active pane: lines, not screen rows, so a long line wrapped
+    /// over several rows counts once and is never cut. Trailing blank lines
+    /// are removed. One tmux call, two when the last lines wrap over more
+    /// rows than were asked for.
     pub fn capture_pane(
         &self,
         name: &str,
@@ -918,20 +1118,9 @@ impl Tmux {
         escapes: bool,
     ) -> Result<String, TmuxError> {
         let t = Instant::now();
-        let target = pane_target(name);
-        let start = format!("-{}", lines.max(1));
-        let mut args = vec!["capture-pane", "-p", "-J", "-t", &target, "-S", &start];
-        if escapes {
-            args.push("-e");
-        }
-        let out = self.run_ok("capture-pane", &args, None, Some(name))?;
+        let text = self.capture_target(&pane_target(name), Some(name), lines, escapes, lines)?;
         perf::record("tmux.capture_pane", t.elapsed());
-        let mut all: Vec<&str> = out.lines().collect();
-        while all.last().is_some_and(|l| l.trim().is_empty()) {
-            all.pop();
-        }
-        let skip = all.len().saturating_sub(lines);
-        Ok(all[skip..].join("\n"))
+        Ok(last_lines(&text, lines).join("\n"))
     }
 
     /// Paste `text` into the session via a uniquely named buffer
@@ -995,7 +1184,20 @@ impl Tmux {
             if !text.is_empty() && !enter_delay.is_zero() {
                 std::thread::sleep(enter_delay);
             }
-            let args = ["send-keys", "-t", target.as_str(), "Enter"];
+            // A pane in a mode (copy mode: the user scrolled back) would take
+            // Enter as a mode key and never submit the text: leave every
+            // mode first, in the same call (the paste above bypasses modes).
+            let args = [
+                "copy-mode",
+                "-q",
+                "-t",
+                target.as_str(),
+                ";",
+                "send-keys",
+                "-t",
+                target.as_str(),
+                "Enter",
+            ];
             self.run_ok("send-keys", &args, None, Some(name))?;
         }
         perf::record("tmux.send_text", t.elapsed());
@@ -1347,6 +1549,56 @@ mod tests {
         assert_eq!(i.server_start, Some(1690000000));
         assert_eq!(i.server_pid, Some(99));
         assert_eq!(NewSessionInfo::parse(""), NewSessionInfo::default());
+    }
+
+    #[test]
+    fn user_config_paths_are_glob_escaped() {
+        assert_eq!(glob_escape("/h/a*b?[c]\\d"), "/h/a\\*b\\?\\[c\\]\\\\d");
+        let o = ServerOptions {
+            history_limit: 1,
+            detach_key: "C-q".into(),
+            load_user_config: true,
+            home: Some(PathBuf::from("/home/[x]")),
+        };
+        assert!(
+            o.render()
+                .contains("source-file -q '/home/\\[x\\]/.tmux.conf'"),
+            "{}",
+            o.render()
+        );
+    }
+
+    /// A capture is complete when it has more lines than asked for (a dead
+    /// pane's banner and blank rows not counted) or began at the top of the
+    /// history; otherwise more rows are asked for.
+    #[test]
+    fn capture_completeness() {
+        let info = |history, height| Some(CaptureInfo { history, height });
+        // the whole history was captured: complete, whatever the count
+        assert_eq!(more_rows_needed("a\nb\n", 10, 10, info(5, 24)), None);
+        assert_eq!(more_rows_needed("a\nb\n", 10, 10, None), None);
+        // more lines than asked for: complete
+        let many = "x\n".repeat(11);
+        assert_eq!(more_rows_needed(&many, 10, 10, info(500, 24)), None);
+        // 3 long lines in 10 + 24 rows, 10 wanted: ask for more rows
+        let few = "a\nb\nc\n";
+        let next = more_rows_needed(few, 10, 10, info(500, 24)).unwrap();
+        assert!(next > 10 && next <= 500, "{next}");
+        // never more than the history holds
+        assert_eq!(more_rows_needed(few, 10, 10, info(30, 24)), Some(30));
+        // a dead pane's banner and the blank rows above it do not count
+        let dead = format!("out\n{}{DEAD_BANNER} (status 1)\n\n", "\n".repeat(40));
+        assert!(more_rows_needed(&dead, 10, 10, info(500, 50)).is_some());
+        assert_eq!(last_lines("a\nb\nc\n\n\n", 2), vec!["b", "c"]);
+        assert!(last_lines("a\n", 0).is_empty());
+        assert_eq!(
+            CaptureInfo::parse("12 50".split_whitespace()),
+            Some(CaptureInfo {
+                history: 12,
+                height: 50
+            })
+        );
+        assert_eq!(CaptureInfo::parse("x 50".split_whitespace()), None);
     }
 
     #[test]

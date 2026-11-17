@@ -109,6 +109,8 @@ impl FileLogger {
 }
 
 /// Shift `log` → `log.1` → `log.2` ..., dropping anything beyond `max_files`.
+/// Only the rotated files that exist are touched (one directory read), so
+/// a huge `max_files` costs nothing.
 pub fn rotate(path: &Path, max_files: u32) {
     let name = |i: u32| -> PathBuf {
         let mut s = path.as_os_str().to_owned();
@@ -119,11 +121,42 @@ pub fn rotate(path: &Path, max_files: u32) {
         let _ = std::fs::remove_file(path);
         return;
     }
-    let _ = std::fs::remove_file(name(max_files));
-    for i in (1..max_files).rev() {
-        let _ = std::fs::rename(name(i), name(i + 1));
+    let mut present = rotated_files(path);
+    // Highest first: `i` moves to `i + 1`, which is already out of the way.
+    present.sort_unstable_by(|a, b| b.cmp(a));
+    for i in present {
+        if i >= max_files {
+            let _ = std::fs::remove_file(name(i));
+        } else {
+            let _ = std::fs::rename(name(i), name(i + 1));
+        }
     }
     let _ = std::fs::rename(path, name(1));
+}
+
+/// The numbers `n >= 1` of the existing rotated files `<path>.<n>`.
+fn rotated_files(path: &Path) -> Vec<u32> {
+    let (Some(dir), Some(base)) = (path.parent(), path.file_name()) else {
+        return Vec::new();
+    };
+    let mut prefix = base.to_os_string();
+    prefix.push(".");
+    let prefix = prefix.to_string_lossy().into_owned();
+    let Ok(rd) = std::fs::read_dir(if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    }) else {
+        return Vec::new();
+    };
+    rd.flatten()
+        .filter_map(|e| {
+            let n = e.file_name();
+            let n = n.to_str()?;
+            let i: u32 = n.strip_prefix(&prefix)?.parse().ok()?;
+            (i >= 1 && n == format!("{prefix}{i}")).then_some(i)
+        })
+        .collect()
 }
 
 impl Log for FileLogger {
@@ -195,6 +228,42 @@ mod tests {
         assert!(dir.path().join("x.log.1").exists());
         assert!(dir.path().join("x.log.2").exists());
         assert!(!dir.path().join("x.log.3").exists());
+    }
+
+    /// Only existing rotated files are shifted (gaps kept, extras dropped),
+    /// so a huge `max_files` is as cheap as a small one.
+    #[test]
+    fn rotation_touches_only_existing_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.log");
+        let f = |n: &str| dir.path().join(n);
+        for (name, body) in [
+            ("a.log", "cur"),
+            ("a.log.1", "one"),
+            ("a.log.3", "three"),
+            ("a.log.01", "not ours"),
+            ("a.log.x", "not ours"),
+        ] {
+            std::fs::write(f(name), body).unwrap();
+        }
+        let t = std::time::Instant::now();
+        rotate(&p, u32::MAX);
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+        let read = |n: &str| std::fs::read_to_string(f(n)).ok();
+        assert_eq!(read("a.log"), None);
+        assert_eq!(read("a.log.1").as_deref(), Some("cur"));
+        assert_eq!(read("a.log.2").as_deref(), Some("one"));
+        assert_eq!(read("a.log.4").as_deref(), Some("three"));
+        assert_eq!(read("a.log.01").as_deref(), Some("not ours"));
+        assert_eq!(read("a.log.x").as_deref(), Some("not ours"));
+        // max_files = 2: everything from .2 on is dropped
+        std::fs::write(&p, "new").unwrap();
+        rotate(&p, 2);
+        assert_eq!(read("a.log.1").as_deref(), Some("new"));
+        assert_eq!(read("a.log.2").as_deref(), Some("cur"));
+        assert_eq!(read("a.log.3"), None);
+        assert_eq!(read("a.log.4"), None);
+        assert_eq!(read("a.log.5"), None);
     }
 
     #[test]

@@ -1068,6 +1068,320 @@ fn a_long_title_never_pushes_the_status_out_of_the_preview() {
     assert!(title.contains("…  ○ idle"), "{title}");
 }
 
+#[test]
+fn archived_sessions_count_while_they_are_listed() {
+    let (mut s, g) = sample_sessions();
+    s[4].archived_at = Some(WALL0 - 1_000); // docs, stopped
+    let mut app = app_with(s, g, (120, 30));
+    let lines = text(&draw(&app, 120, 30));
+    assert!(lines[2].contains("SESSIONS 4 "), "{}", lines[2]);
+    assert!(lines[1].contains(" All 4 "), "{}", lines[1]);
+    key(&mut app, KeyCode::Char('A'));
+    let lines = text(&draw(&app, 120, 30));
+    assert!(lines[2].contains("SESSIONS 5 "), "{}", lines[2]);
+    assert!(
+        lines[1].contains(" All 5 ") && lines[1].contains("+archived"),
+        "{}",
+        lines[1]
+    );
+    // the stopped filter (Tab ×6) finds the archived one: the counts say so
+    for _ in 0..6 {
+        key(&mut app, KeyCode::Tab);
+    }
+    let lines = text(&draw(&app, 120, 30));
+    assert!(lines[1].contains(" ■ stopped 1 "), "{}", lines[1]);
+    assert!(lines[2].contains("SESSIONS 1/5 "), "{}", lines[2]);
+    key(&mut app, KeyCode::Char('A'));
+    let lines = text(&draw(&app, 120, 30));
+    assert!(lines[1].contains(" ■ stopped 0 "), "{}", lines[1]);
+    assert!(lines[2].contains("SESSIONS 0/4 "), "{}", lines[2]);
+}
+
+/// Every key that does something in the list is explained on the help
+/// screen (the footer drops its least important hints, `a ack` and
+/// `A archived` first, on all but very wide terminals; `? help` stays),
+/// and every key the help names does something. The keys are found by
+/// pressing each one in a few states, not from a list.
+#[test]
+fn the_help_lists_every_key() {
+    let none = KeyModifiers::NONE;
+    let mut keys: Vec<(KeyEvent, String)> = (' '..='~')
+        .map(|c| {
+            let name = if c == ' ' {
+                "Space".to_string()
+            } else {
+                c.to_string()
+            };
+            (KeyEvent::new(KeyCode::Char(c), none), name)
+        })
+        .collect();
+    for c in 'a'..='z' {
+        keys.push((
+            KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL),
+            format!("^{c}"),
+        ));
+    }
+    for (code, name) in [
+        (KeyCode::Enter, "Enter"),
+        (KeyCode::Esc, "Esc"),
+        (KeyCode::Tab, "Tab"),
+        (KeyCode::BackTab, "S-Tab"),
+        (KeyCode::Up, "↑"),
+        (KeyCode::Down, "↓"),
+        (KeyCode::Left, "←"),
+        (KeyCode::Right, "→"),
+        (KeyCode::Home, "Home"),
+        (KeyCode::End, "End"),
+        (KeyCode::PageUp, "PgUp"),
+        (KeyCode::PageDown, "PgDn"),
+        (KeyCode::Delete, "Del"),
+        (KeyCode::Backspace, "Backspace"),
+        (KeyCode::Insert, "Insert"),
+        (KeyCode::F(1), "F1"),
+        (KeyCode::F(5), "F5"),
+    ] {
+        keys.push((KeyEvent::new(code, none), name.to_string()));
+    }
+    // states: a session in the middle of the list, an expanded and a
+    // collapsed group header, a status filter on
+    let states: [fn() -> App; 4] = [
+        || {
+            let mut a = sample_app((120, 40));
+            key(&mut a, KeyCode::Down);
+            key(&mut a, KeyCode::Down);
+            a
+        },
+        || {
+            let mut a = sample_app((120, 40));
+            key(&mut a, KeyCode::Down);
+            a
+        },
+        || {
+            let mut a = sample_app((120, 40));
+            key(&mut a, KeyCode::Down);
+            key(&mut a, KeyCode::Char(' '));
+            a
+        },
+        || {
+            let mut a = sample_app((120, 40));
+            key(&mut a, KeyCode::Tab);
+            a
+        },
+    ];
+    type Seen = (
+        Mode,
+        usize,
+        String,
+        Option<Status>,
+        bool,
+        Vec<Option<String>>,
+        Option<String>,
+    );
+    let seen = |a: &App| -> Seen {
+        let mut collapsed: Vec<Option<String>> = a.collapsed.iter().cloned().collect();
+        collapsed.sort();
+        (
+            a.mode.clone(),
+            a.selected,
+            a.filter.clone(),
+            a.status_filter,
+            a.show_archived,
+            collapsed,
+            a.flash.as_ref().map(|f| f.text.clone()),
+        )
+    };
+    let bound: Vec<&str> = keys
+        .iter()
+        .filter(|(k, _)| {
+            states.iter().any(|make| {
+                let mut a = make();
+                let before = seen(&a);
+                let fx = a.update(Msg::Key(*k), now());
+                !fx.is_empty() || seen(&a) != before
+            })
+        })
+        .map(|(_, name)| name.as_str())
+        .collect();
+    // the help's key column: the first 16 cells inside the popup's left
+    // border, right-aligned, then two blank cells
+    let mut app = sample_app((120, 40));
+    key(&mut app, KeyCode::Char('?'));
+    let buf = draw(&app, 120, 40);
+    let (x0, y0) = find(&buf, "╭").unwrap();
+    let cells = |y: u16, from: u16, n: u16| -> String {
+        (from..from + n).map(|x| buf[(x, y)].symbol()).collect()
+    };
+    let named: Vec<String> = (y0 + 1..buf.area.height)
+        .take_while(|y| buf[(x0, *y)].symbol() == "│")
+        .filter(|y| cells(*y, x0 + 17, 2) == "  ")
+        .flat_map(|y| {
+            cells(y, x0 + 1, 16)
+                .split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert!(named.len() > 20, "{named:?}");
+    for k in &bound {
+        assert!(
+            named.iter().any(|n| n == k),
+            "{k:?} is not on the help screen: {named:?}"
+        );
+    }
+    for n in &named {
+        assert!(
+            bound.contains(&n.as_str()),
+            "the help names {n:?}, which does nothing"
+        );
+    }
+    for k in ["a", "A", "v", "c", "w", "/", "?"] {
+        assert!(bound.contains(&k), "{k} {bound:?}");
+    }
+}
+
+/// [`wrap`] never makes a line wider than asked (ratatui's word wrapper
+/// does, and its paragraph then writes past its area), and keeps every
+/// visible cluster that fits a line at all, in order.
+#[test]
+fn wrap_never_exceeds_the_width_and_keeps_the_text() {
+    use unicode_segmentation::UnicodeSegmentation;
+    let corpus = [
+        "No sessions in group '日本'.",
+        "Delete '日本語のタイトルはとても長いです本当に長い'? Its data is removed.",
+        "ｶﾞｷﾞｸﾞｹﾞｺﾞ halfwidth ｶﾞ",
+        "🚀👨‍👩‍👧🇩🇪❤️ emoji and more emoji 🚀🚀🚀",
+        "plain words of various lengths, a verylongwordthatneverends and short",
+        "   indented text that wraps around",
+        "",
+        "   ",
+        "e\u{301}\u{302}\u{303} combining \u{200b}zero\u{200b}width",
+        "tab\tand\u{1b}[31m escape",
+    ];
+    let visible = |s: &str, w: usize| -> String {
+        s.graphemes(true)
+            .filter(|g| !g.contains(char::is_control) && !g.chars().all(char::is_whitespace))
+            .filter(|g| width(g) <= w)
+            .collect()
+    };
+    for s in corpus {
+        for w in 0..=40usize {
+            let styled = Line::from(vec![Span::styled(s, theme::key()), Span::raw(" tail")]);
+            for input in [Line::from(s), styled] {
+                let lines = wrap(std::slice::from_ref(&input), w);
+                assert!(!lines.is_empty(), "{s:?} at {w}");
+                let mut all = String::new();
+                for l in &lines {
+                    let t: String = l.spans.iter().map(|sp| sp.content.as_ref()).collect();
+                    assert!(width(&t) <= w, "{s:?} at {w}: {t:?}");
+                    all.push_str(&t);
+                }
+                let want: String = input.spans.iter().map(|sp| sp.content.as_ref()).collect();
+                assert_eq!(
+                    visible(&all, w),
+                    visible(&want, w),
+                    "{s:?} at {w}: {lines:?}"
+                );
+            }
+        }
+    }
+    // clusters split across two spans of one style stay apart: joined
+    // ("❤" + VS16) they would be wider than measured
+    let split = Line::from(vec![Span::raw("ab❤"), Span::raw("\u{fe0f}cd ❤")]);
+    for w in 0..10usize {
+        for l in wrap(std::slice::from_ref(&split), w) {
+            // as ratatui lays a line out: span by span
+            let laid: usize = l.spans.iter().map(|sp| width(&sp.content)).sum();
+            assert!(laid <= w, "{w}: {l:?}");
+        }
+    }
+    // styles survive the wrapping
+    let l = wrap(
+        &[Line::from(vec![
+            Span::raw("Press "),
+            Span::styled("n", theme::key()),
+            Span::raw(" to create one."),
+        ])],
+        8,
+    );
+    let n = l
+        .iter()
+        .flat_map(|l| l.spans.iter())
+        .find(|s| s.content == "n")
+        .unwrap();
+    assert_eq!(n.style, theme::key());
+}
+
+/// A confirm dialog keeps its buttons on a fixed bottom row and its text
+/// inside its borders, however long (or wide) the title in its message.
+#[test]
+fn confirm_dialogs_keep_their_buttons_and_borders() {
+    let titles = [
+        "日本語のタイトルはとても長いです本当に長い日本語のタイトルはとても長いです本当に長い"
+            .to_string(),
+        "ｶﾞ".repeat(60),
+        "🚀".repeat(70),
+        "word ".repeat(40).trim().to_string(),
+        "x".repeat(200),
+        "a 日本 b 日本語 c ｶﾞｶﾞ d 🚀🚀 e".repeat(5),
+    ];
+    for t in &titles {
+        for w in [10u16, 14, 20, 33, 40, 57, 58, 59, 60, 61, 62, 63, 80, 101] {
+            for h in [5u16, 7, 9, 12, 30] {
+                let mut app = app_with(vec![sess("x", t, None, Status::Idle)], vec![], (w, h));
+                key(&mut app, KeyCode::Char('d'));
+                let Mode::Dialog(crate::tui::app::Dialog::Confirm(c)) = &app.mode else {
+                    panic!("no confirm dialog");
+                };
+                let pw = 60u16.min(w);
+                let msg = wrap(
+                    &[Line::from(c.message.as_str())],
+                    usize::from(pw.saturating_sub(2)),
+                );
+                let area = Rect::new(0, 0, w, h);
+                let r = centered(area, pw, u16::try_from(msg.len() + 4).unwrap());
+                let buf = draw(&app, w, h);
+                let s = screen(&buf);
+                for y in r.y + 1..r.y + r.height - 1 {
+                    for x in [r.x, r.x + r.width - 1] {
+                        assert_eq!(buf[(x, y)].symbol(), "│", "{w}x{h} ({x},{y}):\n{s}");
+                    }
+                }
+                if r.height >= 3 && pw >= 14 {
+                    let row = &text(&buf)[usize::from(r.y + r.height - 2)];
+                    assert!(row.contains("[y]es   [N]o"), "{w}x{h}:\n{s}");
+                }
+                if h >= 30 && w >= 40 {
+                    // a full message: its last word is there
+                    assert!(s.contains("removed."), "{w}x{h}:\n{s}");
+                }
+            }
+        }
+    }
+}
+
+/// ratatui's `Wrap` can write past its area (see [`wrap`]): the TUI wraps
+/// text itself, everywhere.
+#[test]
+fn no_ratatui_word_wrap_in_the_tui_sources() {
+    let banned = concat!(".wrap", "(");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tui");
+    let mut stack = vec![root];
+    let mut checked = 0;
+    while let Some(dir) = stack.pop() {
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let path = e.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().is_some_and(|x| x == "rs") {
+                let src = std::fs::read_to_string(&path).unwrap();
+                assert!(!src.contains(banned), "{banned} in {}", path.display());
+                checked += 1;
+            }
+        }
+    }
+    assert!(checked >= 10, "only {checked} files checked");
+}
+
 /// Draw-time benchmark, not a correctness test. Run with
 /// `cargo test --release --lib draw_benchmark -- --ignored --nocapture`.
 /// A 40-session list in 5 groups at 170x45 with a coloured 60-line preview;

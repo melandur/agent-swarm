@@ -127,6 +127,10 @@ impl TextInput {
                 }
             }
             KeyCode::Backspace if alt || ctrl => self.delete_word_back(),
+            // A control character typed as a key (C1 bytes from a terminal
+            // without bracketed paste, ...) is not text: like insert_str,
+            // never let one into the value.
+            KeyCode::Char(c) if c.is_control() => return false,
             KeyCode::Char(c) if !ctrl && !alt => self.insert(c),
             KeyCode::Backspace => self.backspace(),
             KeyCode::Delete => self.delete(),
@@ -237,6 +241,11 @@ mod tests {
         // backspace at start is a no-op
         t.handle(k(KeyCode::Backspace));
         assert!(!t.handle(k(KeyCode::F(1))));
+        // typed control characters are not inserted
+        for c in ['\u{85}', '\u{9b}', '\u{7f}', '\u{1b}', '\t', '\n'] {
+            assert!(!t.handle(k(KeyCode::Char(c))));
+        }
+        assert_eq!(t.value(), "");
     }
 
     #[test]

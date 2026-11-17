@@ -136,8 +136,14 @@ pub struct AddArgs {
 pub struct LaunchArgs {
     #[command(flatten)]
     pub add: AddArgs,
-    /// First message to send once the session is ready.
-    #[arg(short, long, conflicts_with = "message_file")]
+    /// First message to send once the session is ready (may start with
+    /// `-`, e.g. a markdown list).
+    #[arg(
+        short,
+        long,
+        conflicts_with = "message_file",
+        allow_hyphen_values = true
+    )]
     pub message: Option<String>,
     /// Read the first message from a file ('-' for stdin).
     #[arg(long, value_name = "FILE")]
@@ -214,7 +220,9 @@ pub enum SessionCmd {
     /// Type a message into a session and press Enter.
     Send {
         target: String,
-        /// The message (or use --message-file).
+        /// The message (or use --message-file). It may start with `-` (a
+        /// markdown list).
+        #[arg(allow_hyphen_values = true)]
         message: Option<String>,
         /// Read the message from a file ('-' for stdin).
         #[arg(long, value_name = "FILE", conflicts_with = "message")]

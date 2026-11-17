@@ -132,7 +132,11 @@ fn run(cli: Cli) -> Result<ExitCode> {
     let Some(cmd) = cli.command else {
         let ctx = load_ctx()?;
         startup_gc(&ctx);
-        let opts = crate::tui::TuiOptions { group: cli.group };
+        // Group names are stored trimmed.
+        let group = cli
+            .group
+            .map(|g| crate::core::manager::normalize_group(&g).to_string());
+        let opts = crate::tui::TuiOptions { group };
         return crate::tui::run(ctx, opts).map(|signal| match signal {
             // Like a shell: 128 + the signal that ended the TUI.
             Some(sig) => ExitCode::from(u8::try_from(128 + sig).unwrap_or(1)),
@@ -262,8 +266,12 @@ fn dispatch(ctx: &Context, cmd: Cmd, json: bool) -> Result<ExitCode> {
                 return Ok(ExitCode::FAILURE);
             }
         }
-        Cmd::List(l) => {
+        Cmd::List(mut l) => {
             startup_gc(ctx);
+            // Group names are stored trimmed.
+            l.group = l
+                .group
+                .map(|g| crate::core::manager::normalize_group(&g).to_string());
             let sessions: Vec<Session> = if l.no_refresh {
                 ctx.list_sessions(&ListFilter {
                     include_archived: l.all || l.archived,
@@ -500,7 +508,7 @@ fn cmd_session(ctx: &Context, sc: SessionCmd, json: bool) -> Result<ExitCode> {
                     );
                 }
                 if let Some(src) = imported {
-                    println!("{:<14} {src}", "imported from");
+                    println!("{:<14} {}", "imported from", output::clean(&src));
                 }
                 print!("{}", output::deaths_section(&deaths, now_ms(), true));
                 if let Some(o) = oom {
@@ -578,14 +586,17 @@ fn cmd_recover(ctx: &Context, a: &args::RecoverArgs, json: bool) -> Result<ExitC
     use crate::core::recover::{self, Outcome, RecoverOptions};
     let opts = RecoverOptions {
         dry_run: a.dry_run,
-        group: a.group.clone(),
+        group: a
+            .group
+            .as_deref()
+            .map(|g| crate::core::manager::normalize_group(g).to_string()),
         limit: a.limit,
         spacing: a.spacing,
         verify: a.verify,
     };
     if !a.dry_run && !a.yes {
         // Show the plan first, then ask (never restart without consent).
-        let cands = recover::candidates(ctx, a.group.as_deref(), true)?;
+        let cands = recover::candidates(ctx, opts.group.as_deref(), true)?;
         let n = cands.iter().filter(|c| c.skip.is_none()).count();
         let n = a.limit.map_or(n, |l| n.min(l));
         if n == 0 {
@@ -695,6 +706,7 @@ fn cmd_group(ctx: &Context, g: GroupCmd, json: bool) -> Result<()> {
         }
         GroupCmd::Add { name } => {
             ctx.add_group(&name)?;
+            let name = crate::core::manager::normalize_group(&name);
             if json {
                 print_json(&json!({ "group": name }))?;
             } else {
@@ -703,6 +715,7 @@ fn cmd_group(ctx: &Context, g: GroupCmd, json: bool) -> Result<()> {
         }
         GroupCmd::Rm { name } => {
             ctx.remove_group(&name)?;
+            let name = crate::core::manager::normalize_group(&name);
             if json {
                 print_json(&json!({ "removed": name }))?;
             } else {
@@ -711,7 +724,8 @@ fn cmd_group(ctx: &Context, g: GroupCmd, json: bool) -> Result<()> {
         }
         GroupCmd::Move { target, group } => {
             let s = ctx.resolve(&target)?;
-            let group = group.filter(|g| !g.is_empty());
+            // An empty (or blank) group ungroups.
+            let group = group.filter(|g| !g.trim().is_empty());
             let s = ctx.move_session(&s.id, group.as_deref())?;
             if json {
                 print_json(&s)?;
