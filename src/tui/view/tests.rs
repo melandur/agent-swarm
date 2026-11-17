@@ -917,6 +917,57 @@ fn tree_guides_follow_siblings_and_last_children() {
     assert!(has("   └─ ○ grandkid"), "{lines:?}");
 }
 
+/// A running session whose turn ended with background work in flight says
+/// so after its title and in the preview; other running sessions show no
+/// detail in the list. Narrow rows shorten or drop the words, never the
+/// tool.
+#[test]
+fn a_running_row_names_its_background_work() {
+    let (mut s, g) = sample_sessions();
+    s[0].status_detail = Some("background: 2 agents, 1 shell".into());
+    let mut app = app_with(s.clone(), g.clone(), (200, 30));
+    app.selected = app
+        .rows
+        .iter()
+        .position(
+            |r| matches!(r, Row::Session { index, .. } if app.sessions[*index].title == "api"),
+        )
+        .unwrap();
+    app.update(Msg::Tick, now());
+    let buf = draw(&app, 200, 30);
+    let line = &text(&buf)[usize::from(row_of(&buf, "● api "))];
+    assert!(
+        line.contains("● api  background: 2 agents, 1 shell"),
+        "{line}"
+    );
+    let shown = screen(&buf);
+    assert!(
+        shown.contains("running: background: 2 agents, 1 shell"),
+        "{shown}"
+    );
+    for w in [80u16, 60, 40] {
+        let app = app_with(s.clone(), g.clone(), (w, 30));
+        let buf = draw(&app, w, 30);
+        let a = app.areas();
+        let mut list = a.list_inner;
+        list.width = list.width.min(a.divider.map_or(w, |d| d.x));
+        let rows = region_text(&buf, list);
+        let line = rows.lines().find(|l| l.contains("● api ")).unwrap();
+        // shortened (or left out) for the title and the tool
+        assert!(line.ends_with(" claude "), "width {w}: {line:?}");
+        assert!(
+            !line.contains("background") || line.contains("background: 2"),
+            "width {w}: {line:?}"
+        );
+    }
+    // any other detail of a running session stays out of the list
+    s[0].status_detail = Some("startup".into());
+    let app = app_with(s, g, (200, 30));
+    let buf = draw(&app, 200, 30);
+    let line = &text(&buf)[usize::from(row_of(&buf, "● api "))];
+    assert!(!line.contains("startup"), "{line}");
+}
+
 /// A list row ends with the tool name, right-aligned; no age (the preview
 /// has the times). Narrow rows shorten the title first and keep the tool
 /// while there is room for it.

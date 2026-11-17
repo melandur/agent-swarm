@@ -24,7 +24,11 @@
 //!   * claude: hooks are authoritative. Two fallbacks: still `starting` with
 //!     no hook after a timeout → `waiting` (e.g. the workspace-trust dialog
 //!     holds hooks back), and `running` with no pane output for a while →
-//!     `idle` (an interrupted turn fires no Stop hook).
+//!     `idle` (an interrupted turn fires no Stop hook). A turn that ended
+//!     with background work in flight (`running`, detail `background: ...`)
+//!     is quiet by design: it becomes `waiting` (turn-complete) only once
+//!     the pane's footer no longer shows background work (the work was
+//!     stopped from Claude's task list, which fires no hook).
 //!   * a `stopped` row whose tmux session is alive (e.g. a crash between
 //!     creating the tmux session and updating the DB) is adopted after a
 //!     grace period.
@@ -37,6 +41,7 @@ use rusqlite::{Transaction, params};
 use crate::core::db::{self, Db, NewDeath, PendingWake};
 use crate::core::death::{self, DeathRecord, LaunchFacts, PaneEnd, Verdict};
 use crate::core::error::Result;
+use crate::core::hook;
 use crate::core::model::{Group, Session, Status, StatusSource, Tool};
 use crate::core::perf;
 use crate::core::tmux::{PaneInfo, Tmux, TmuxSnapshot, is_shell_command};
@@ -98,6 +103,11 @@ pub struct Change {
     pub death: Option<PendingDeath>,
     /// A live tmux session was adopted: reopen the launch.
     pub reopen: bool,
+    /// The pane (`%N`) of a quiet Claude whose turn ended with background
+    /// work in flight: the pass applies this change only when that pane's
+    /// footer no longer shows background work (see
+    /// [`claude_footer_shows_background`]).
+    pub background_check: Option<String>,
 }
 
 /// A launch end found by [`reconcile`], to be recorded by the pass.
@@ -200,6 +210,7 @@ pub fn reconcile(
         let open = is_open(row);
         let mut death: Option<PendingDeath> = None;
         let mut reopen = false;
+        let mut background_check: Option<String> = None;
         let target: Option<(Status, Option<String>)> = match pane {
             None => match row.status {
                 _ if starting_grace(row) => None,
@@ -275,10 +286,24 @@ pub fn reconcile(
                             && age >= opts.claude_stale_running_ms
                             && now - p.activity * 1000 >= opts.claude_stale_running_ms
                         {
-                            Some((
-                                Status::Idle,
-                                Some("no output for a while (interrupted?)".into()),
-                            ))
+                            if row.status_source == StatusSource::Hook
+                                && hook::is_background_detail(row.status_detail.as_deref())
+                            {
+                                // The turn ended with background work in
+                                // flight; a background shell prints nothing
+                                // to the pane. Claude ends this state with a
+                                // new turn, except when the work is stopped
+                                // from its task list (no hook fires): then
+                                // the turn is complete, as Stop would have
+                                // said, once the footer no longer shows it.
+                                background_check = Some(p.pane_id.clone());
+                                Some((Status::Waiting, Some(hook::DETAIL_TURN_COMPLETE.into())))
+                            } else {
+                                Some((
+                                    Status::Idle,
+                                    Some("no output for a while (interrupted?)".into()),
+                                ))
+                            }
                         } else {
                             None
                         }
@@ -306,6 +331,7 @@ pub fn reconcile(
                 last_activity_at: pane_activity_ms.filter(|a| *a > prev_activity),
                 death,
                 reopen,
+                background_check,
             }),
             None => {
                 if let Some(a) = pane_activity_ms {
@@ -321,6 +347,7 @@ pub fn reconcile(
                             last_activity_at: Some(a),
                             death: None,
                             reopen: false,
+                            background_check: None,
                         });
                     }
                 }
@@ -555,7 +582,9 @@ impl<'a> StatusEngine<'a> {
     ///
     /// One tmux call (`list-panes -a`) in the steady state. When launches
     /// ended with a dead pane, two more: one capturing the dead panes' last
-    /// lines, one reaping them after their deaths were recorded.
+    /// lines, one reaping them after their deaths were recorded. While a
+    /// Claude waits quietly on background work, one more capturing the
+    /// footer of those panes (see [`Change::background_check`]).
     pub fn pass(&self) -> Result<PassReport> {
         self.run(true, PassExtras::default())
     }
@@ -567,7 +596,9 @@ impl<'a> StatusEngine<'a> {
 
     /// A pass that writes nothing: `changes` are the changes a real pass
     /// would try to apply (folded into `sessions`), no inbox items are
-    /// posted, no pane is captured or reaped. Used by `doctor`.
+    /// posted, no dead pane is captured or reaped (the footer of a Claude
+    /// waiting on background work is read, as a pass would). Used by
+    /// `doctor`.
     pub fn dry_pass(&self) -> Result<PassReport> {
         self.run(false, PassExtras::default())
     }
@@ -638,6 +669,8 @@ impl<'a> StatusEngine<'a> {
             log::warn!("status pass: {msg}");
             msg
         });
+        // (read-only, so a dry pass reports what a pass would really do)
+        self.check_background(&mut changes);
         let units = if write {
             units_to_record(&rows, &snap, now)
         } else {
@@ -716,6 +749,41 @@ impl<'a> StatusEngine<'a> {
         };
         read_extras(&mut report)?;
         Ok(report)
+    }
+
+    /// Settle the changes that wait for a background check (see
+    /// [`Change::background_check`]): one tmux call captures those panes. A
+    /// pane that still shows background work, or that could not be
+    /// captured, keeps its row as it is (only a newer activity time is
+    /// written).
+    fn check_background(&self, changes: &mut Vec<Change>) {
+        let ids: Vec<String> = changes
+            .iter()
+            .filter_map(|c| c.background_check.clone())
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let screens = self.tmux.capture_panes(&refs, 1).unwrap_or_else(|e| {
+            log::warn!("capturing panes with background work failed: {e}");
+            HashMap::new()
+        });
+        changes.retain_mut(|c| {
+            let Some(pane) = &c.background_check else {
+                return true;
+            };
+            if screens
+                .get(pane)
+                .is_some_and(|s| !claude_footer_shows_background(s))
+            {
+                return true;
+            }
+            c.to = None;
+            c.detail = None;
+            c.background_check = None;
+            c.last_activity_at.is_some()
+        });
     }
 
     /// Capture the last lines of every dead pane whose death is about to be
@@ -800,6 +868,42 @@ fn hidden_sessions(
 /// [`hidden_sessions`]).
 const HIDDEN_RECHECK: Duration = Duration::from_millis(250);
 
+/// Whether a Claude pane's screen shows background work: below its prompt
+/// box (after the last rule line), Claude's footer counts it, as in
+/// `⏵⏵ auto mode on · 1 shell · ↓ to manage` (Claude Code 2.1.x). Only the
+/// kinds a background detail counts (shells, agents, workflows, teammates)
+/// are looked for; a screen without a rule line shows none.
+pub fn claude_footer_shows_background(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.lines().collect();
+    let Some(rule) = lines.iter().rposition(|l| is_rule_line(l)) else {
+        return false;
+    };
+    lines[rule + 1..].iter().any(|l| counts_background_work(l))
+}
+
+/// A box-drawing line, such as the rules around Claude's prompt.
+fn is_rule_line(line: &str) -> bool {
+    let t = line.trim();
+    t.chars().count() >= 10 && t.chars().all(|c| ('\u{2500}'..='\u{257f}').contains(&c))
+}
+
+/// `<n> shell(s)`, `<n> agent(s)`, ... with at most one word between the
+/// count and the kind (`1 background agent`).
+fn counts_background_work(line: &str) -> bool {
+    let is_kind = |w: &str| {
+        let w = w.to_ascii_lowercase();
+        let w = w.strip_suffix('s').unwrap_or(&w);
+        matches!(w, "shell" | "agent" | "subagent" | "workflow" | "teammate")
+    };
+    let words: Vec<&str> = line
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    words.iter().enumerate().any(|(i, w)| {
+        w.parse::<u32>().is_ok_and(|n| n > 0) && words[i + 1..].iter().take(2).any(|k| is_kind(k))
+    })
+}
+
 // ----- waking parents ([inbox] wake_parents) -------------------------------
 
 /// Prefix of every line agent-swarm types into a session on behalf of
@@ -824,7 +928,8 @@ pub struct WakePlan {
 }
 
 /// Whether a parent may be typed into now: a live Claude pane sitting at its
-/// prompt (`idle`, or `waiting` because a finished turn was not looked at),
+/// prompt (`idle`, `waiting` because a finished turn was not looked at, or
+/// `running` with only background work in flight after its turn ended),
 /// as reported by Claude's hooks or the user (never a status the status pass
 /// guessed: "no output for a while", an adopted session). Never while a
 /// permission or input dialog is open, never into a shell (the text would
@@ -842,6 +947,8 @@ pub fn wakeable(parent: &Session, snap: &TmuxSnapshot) -> bool {
             Status::Waiting => {
                 parent.status_detail.as_deref() == Some(crate::core::hook::DETAIL_TURN_COMPLETE)
             }
+            // its turn ended; only background work is in flight
+            Status::Running => hook::is_background_detail(parent.status_detail.as_deref()),
             _ => false,
         }
         && snap
@@ -1241,6 +1348,104 @@ mod tests {
         assert!(c.iter().all(|c| c.to.is_none()), "{c:?}");
     }
 
+    /// A turn that ended with background work in flight is quiet by design:
+    /// silence alone never makes it idle. It becomes a finished turn only
+    /// once its pane's footer is checked (by the pass) and shows no
+    /// background work.
+    #[test]
+    fn a_quiet_turn_with_background_work_waits_for_a_footer_check() {
+        let o = opts();
+        let quiet = |age: i64| {
+            snap(vec![pane(
+                "as-a",
+                false,
+                None,
+                "claude",
+                (NOW - age) / 1000,
+            )])
+        };
+        let mut r = row("a", Tool::Claude, Status::Running, NOW - 120_000);
+        r.status_source = StatusSource::Hook;
+        r.status_detail = Some("background: 1 shell".into());
+        let c = reconcile(&[r.clone()], &quiet(120_000), NOW, &o);
+        assert_eq!(c.len(), 1, "{c:?}");
+        assert_eq!(c[0].to, Some(Status::Waiting));
+        assert_eq!(c[0].detail.as_deref(), Some(hook::DETAIL_TURN_COMPLETE));
+        assert_eq!(c[0].background_check.as_deref(), Some("%1"));
+        // not quiet long enough, or output flowing: nothing to check
+        for (age, out) in [(o.claude_stale_running_ms - 1, 120_000), (120_000, 0)] {
+            let mut r = r.clone();
+            r.status_updated_at = NOW - age;
+            let c = reconcile(&[r], &quiet(out), NOW, &o);
+            assert!(c.iter().all(|c| c.to.is_none()), "{c:?}");
+        }
+        // any other running claude (or one not set by a hook) is the usual
+        // interrupted turn
+        for (src, d) in [
+            (StatusSource::Hook, None),
+            (StatusSource::Hook, Some("startup")),
+            (StatusSource::Tmux, Some("background: 1 shell")),
+        ] {
+            let mut r = r.clone();
+            r.status_source = src;
+            r.status_detail = d.map(str::to_string);
+            let c = reconcile(&[r], &quiet(120_000), NOW, &o);
+            assert_eq!(c[0].to, Some(Status::Idle), "{src} {d:?}");
+            assert_eq!(c[0].background_check, None);
+        }
+    }
+
+    /// Screens captured from Claude Code 2.1.322 (trimmed).
+    const SCREEN_SHELL: &str = "● ok\n\n✻ Brewed for 2s · done 3:22 PM · 1 shell still running\n                      Update available! Run: mise upgrade claude  \n────────────────────────────────────────\n❯ Run `sleep 60` with Bash run_in_background\n────────────────────────────────────────\n  ⏸ manual mode on · 1 shell · ↓ to manage                    \n";
+    const SCREEN_NONE: &str = "● The background sleep finished (1 shell, 2 agents).\n\n✻ Sautéed for 0s · done 3:29 PM\n────────────────────────────────────────\n❯ Run `sleep 60` in the background too\n────────────────────────────────────────\n  ⏸ manual mode on · ? for shortcuts\n";
+
+    #[test]
+    fn claude_footers_are_read_below_the_prompt_box() {
+        assert!(claude_footer_shows_background(SCREEN_SHELL));
+        assert!(!claude_footer_shows_background(SCREEN_NONE));
+        let rule = "─".repeat(40);
+        let screen = |footer: &str| format!("text\n{rule}\n❯ \n{rule}\n{footer}\n\n\n");
+        for (footer, busy) in [
+            // a draft in the prompt hides "↓ to manage", not the count
+            ("  ⏸ manual mode on · 1 shell", true),
+            ("  ⏵⏵ auto mode on · 2 shells · ↓ to manage", true),
+            ("  ? for shortcuts · 3 agents", true),
+            ("  ⏵⏵ accept edits on · 1 background agent", true),
+            ("  1 workflow · 1 teammate", true),
+            // the agent panel under the footer
+            (
+                "  ⏵⏵ auto mode on\n  ● main\n  ◯ general-purpose  Sleep 20  1 shell",
+                true,
+            ),
+            ("  ⏵⏵ auto mode on (shift+tab to cycle)", false),
+            ("  ⏵⏵ auto mode on · 1 monitor · ↓ to manage", false),
+            ("  0 shells", false),
+            (
+                "  ◯ general-purpose  Sleep 20 then report  5s · ↓ 30.0k tokens",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                claude_footer_shows_background(&screen(footer)),
+                busy,
+                "{footer}"
+            );
+        }
+        // the transcript above the prompt box does not count
+        assert!(!claude_footer_shows_background(&format!(
+            "started 2 shells\n{rule}\n❯ 1 shell\n{rule}\n  ? for shortcuts\n"
+        )));
+        // older Claude Code: a rounded prompt box
+        assert!(claude_footer_shows_background(
+            "╭──────────────────╮\n│ >                │\n╰──────────────────╯\n  ? for shortcuts · 1 shell\n"
+        ));
+        // no prompt box on screen (a full-screen dialog): none shown
+        assert!(!claude_footer_shows_background(
+            "Shell details\n  1 shell\n"
+        ));
+        assert!(!claude_footer_shows_background(""));
+    }
+
     #[test]
     fn hook_error_kept_while_alive_but_tmux_error_adopted() {
         let mut r = row("a", Tool::Claude, Status::Error, NOW - 60_000);
@@ -1309,6 +1514,7 @@ mod tests {
             pane("as-turn", false, None, "claude", 0),
             pane("as-perm", false, None, "claude", 0),
             pane("as-busy", false, None, "claude", 0),
+            pane("as-bg", false, None, "claude", 0),
             pane("as-dead", true, Some(1), "claude", 0),
             pane("as-shell", false, None, "bash", 0),
             pane("as-arch", false, None, "claude", 0),
@@ -1326,6 +1532,8 @@ mod tests {
             ),
             claude_parent("perm", Status::Waiting, Some("permission_prompt: Bash")),
             claude_parent("busy", Status::Running, None),
+            // its turn ended, background work in flight: at its prompt
+            claude_parent("bg", Status::Running, Some("background: 2 agents")),
             claude_parent("dead", Status::Idle, None),
             claude_parent("gone", Status::Idle, None),
             shell,
@@ -1338,7 +1546,7 @@ mod tests {
             .collect();
         let plans = plan_wakes(&items, &sessions, &s);
         let woken: Vec<&str> = plans.iter().map(|p| p.parent_id.as_str()).collect();
-        assert_eq!(woken, vec!["idle", "turn"]);
+        assert_eq!(woken, vec!["idle", "turn", "bg"]);
         assert_eq!(
             plans[0].items[0].1,
             "[agent-swarm from:kid] done status=ok summary=x"
@@ -1380,6 +1588,21 @@ mod tests {
         let mut after = claude_parent("r", Status::Idle, c[0].detail.as_deref());
         after.status_source = StatusSource::Tmux;
         assert!(!wakeable(&after, &quiet));
+        // a turn with background work is at its prompt only as a hook says;
+        // the finished turn the footer check settles on is the pass's guess
+        let mut bg = claude_parent("bg", Status::Running, Some("background: 1 shell"));
+        bg.tmux_session = "as-p".into();
+        assert!(wakeable(&bg, &s));
+        bg.status_source = StatusSource::Tmux;
+        assert!(!wakeable(&bg, &s));
+        let mut settled = claude_parent(
+            "bg",
+            Status::Waiting,
+            Some(crate::core::hook::DETAIL_TURN_COMPLETE),
+        );
+        settled.tmux_session = "as-p".into();
+        settled.status_source = StatusSource::Tmux;
+        assert!(!wakeable(&settled, &s));
     }
 
     #[test]

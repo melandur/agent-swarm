@@ -624,7 +624,8 @@ fn row_line<'a>(app: &'a App, row: &'a Row, selected: bool, ctx: &RowCtx) -> Lin
 }
 
 /// Secondary words after a title: why a session waits or failed, how a
-/// stopped one died (only when that was not a clean exit).
+/// stopped one died (only when that was not a clean exit), what background
+/// work keeps a session running after its turn ended.
 fn row_detail(app: &App, s: &crate::core::model::Session) -> Option<String> {
     match s.status {
         Status::Waiting | Status::Error => {
@@ -637,7 +638,13 @@ fn row_detail(app: &App, s: &crate::core::model::Session) -> Option<String> {
             .last_death(s)
             .filter(|d| !d.cause.is_clean())
             .map(|d| d.short_label()),
-        Status::Starting | Status::Running | Status::Idle => None,
+        // its turn ended; background work keeps it busy
+        Status::Running => s
+            .status_detail
+            .as_deref()
+            .filter(|d| crate::core::hook::is_background_detail(Some(d)))
+            .map(pretty_detail),
+        Status::Starting | Status::Idle => None,
     }
 }
 

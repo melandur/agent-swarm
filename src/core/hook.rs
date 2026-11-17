@@ -102,6 +102,22 @@ pub struct HookPayload {
     pub error: Option<String>,
     #[serde(deserialize_with = "lenient_str")]
     pub tool_name: Option<String>,
+    /// Set when the hook fires inside a subagent or an in-process teammate
+    /// (absent for the main agent).
+    #[serde(deserialize_with = "lenient_str")]
+    pub agent_id: Option<String>,
+    /// Stop / SubagentStop: the session's in-flight background tasks.
+    #[serde(deserialize_with = "lenient_tasks")]
+    pub background_tasks: Vec<BackgroundTask>,
+}
+
+/// One entry of a Stop hook's `background_tasks`: only the fields we use.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BackgroundTask {
+    /// `shell`, `subagent`, `monitor`, `workflow`, `teammate`, ...
+    pub kind: Option<String>,
+    /// `running` while in flight.
+    pub status: Option<String>,
 }
 
 /// What a hook event means for the session row.
@@ -118,11 +134,79 @@ pub struct HookOutcome {
     pub done: Option<DoneMarker>,
     /// Inbox item for the parent (kind, body) besides `done`.
     pub notify_parent: Option<(&'static str, String)>,
+    /// A tool hook fired inside a subagent: its `running` neither replaces
+    /// a `running` row's detail nor a finished turn of the main agent (see
+    /// [`apply`]).
+    pub subagent: bool,
 }
 
 /// Detail used for "turn finished, not looked at yet"; cleared by
 /// [`crate::core::Context::acknowledge`].
 pub const DETAIL_TURN_COMPLETE: &str = "turn-complete";
+
+/// Start of the detail of a `running` row whose turn ended while background
+/// work it started (agents, shells, ...) is still in flight:
+/// `background: 2 agents, 1 shell`. Claude sits at its prompt meanwhile and
+/// is woken by a task notification (a new turn) when the work finishes.
+pub const DETAIL_BACKGROUND_PREFIX: &str = "background: ";
+
+/// Whether a status detail is a [`DETAIL_BACKGROUND_PREFIX`] one.
+pub fn is_background_detail(detail: Option<&str>) -> bool {
+    detail.is_some_and(|d| d.starts_with(DETAIL_BACKGROUND_PREFIX))
+}
+
+/// Background task kinds that keep a session `running` after its turn
+/// ended, with the word used in the detail. Monitors, MCP tasks and cloud
+/// sessions are not counted: they can run for as long as the session.
+const BACKGROUND_KINDS: &[(&str, &str)] = &[
+    ("subagent", "agent"),
+    ("workflow", "workflow"),
+    ("teammate", "teammate"),
+    ("shell", "shell"),
+];
+
+/// Task statuses that mean finished (the entries describe in-flight tasks,
+/// so this only guards against a finished one being listed).
+fn is_terminal_task_status(s: &str) -> bool {
+    [
+        "completed",
+        "complete",
+        "done",
+        "finished",
+        "succeeded",
+        "failed",
+        "error",
+        "killed",
+        "stopped",
+        "cancelled",
+        "canceled",
+        "timeout",
+        "timed_out",
+    ]
+    .iter()
+    .any(|t| s.eq_ignore_ascii_case(t))
+}
+
+/// The detail for a Stop with background work in flight (`background: 2
+/// agents, 1 shell`), or `None` when nothing counted is in flight.
+pub fn background_detail(tasks: &[BackgroundTask]) -> Option<String> {
+    let parts: Vec<String> = BACKGROUND_KINDS
+        .iter()
+        .filter_map(|(kind, word)| {
+            let n = tasks
+                .iter()
+                .filter(|t| {
+                    t.kind
+                        .as_deref()
+                        .is_some_and(|k| k.eq_ignore_ascii_case(kind))
+                })
+                .filter(|t| !t.status.as_deref().is_some_and(is_terminal_task_status))
+                .count();
+            (n > 0).then(|| format!("{n} {word}{}", if n == 1 { "" } else { "s" }))
+        })
+        .collect();
+    (!parts.is_empty()).then(|| format!("{DETAIL_BACKGROUND_PREFIX}{}", parts.join(", ")))
+}
 
 /// Inbox kind for a child that needs its parent (a `NEED:` line, or a final
 /// message that ends with a question).
@@ -171,6 +255,7 @@ pub fn map_event(ev: HookEvent, p: &HookPayload) -> HookOutcome {
         HookEvent::UserPromptSubmit | HookEvent::PreToolUse | HookEvent::PostToolUse => {
             o.status = Some(Status::Running);
             o.resumable = Some(true);
+            o.subagent = p.agent_id.as_deref().is_some_and(|a| !a.is_empty());
         }
         HookEvent::PermissionRequest => {
             o.status = Some(Status::Waiting);
@@ -194,8 +279,19 @@ pub fn map_event(ev: HookEvent, p: &HookPayload) -> HookOutcome {
             }
         }
         HookEvent::Stop => {
-            o.status = Some(Status::Waiting);
-            o.detail = Some(DETAIL_TURN_COMPLETE.into());
+            // The turn ended; background work still in flight will start a
+            // new turn when it finishes (a task notification), so the
+            // session stays busy until then.
+            match background_detail(&p.background_tasks) {
+                Some(d) => {
+                    o.status = Some(Status::Running);
+                    o.detail = Some(d);
+                }
+                None => {
+                    o.status = Some(Status::Waiting);
+                    o.detail = Some(DETAIL_TURN_COMPLETE.into());
+                }
+            }
             o.resumable = Some(true);
             if let Some(msg) = p.last_assistant_message.as_deref() {
                 o.done = identity::parse_done(msg);
@@ -358,7 +454,15 @@ fn apply_tx(
         }
     }
 
-    if let Some(to) = o.status {
+    // A subagent's tool call says nothing about the main agent: it keeps a
+    // `running` row as it is (a background detail included) and never turns
+    // a finished turn back into `running` (a background subagent works
+    // while the main agent sits at its prompt). After a subagent's
+    // permission prompt, or from `idle`, it still means running.
+    let keep = o.subagent
+        && (status == Status::Running
+            || (status == Status::Waiting && detail.as_deref() == Some(DETAIL_TURN_COMPLETE)));
+    if let Some(to) = o.status.filter(|_| !keep) {
         if to != status || o.detail != detail || source != StatusSource::Hook {
             tx.prepare_cached(
                 "UPDATE sessions SET status = ?2, status_source = 'hook', status_detail = ?3, \
@@ -579,6 +683,26 @@ fn lenient_str<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>,
         serde_json::Value::String(s) => Some(s),
         _ => None,
     })
+}
+
+/// `background_tasks`: the entries of an array (an entry that is not an
+/// object is skipped, a field that is not a string reads as absent); any
+/// other JSON type reads as no tasks.
+fn lenient_tasks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<BackgroundTask>, D::Error> {
+    let serde_json::Value::Array(items) = serde_json::Value::deserialize(d)? else {
+        return Ok(Vec::new());
+    };
+    let field = |m: &serde_json::Map<String, serde_json::Value>, k: &str| {
+        m.get(k).and_then(|v| v.as_str()).map(str::to_string)
+    };
+    Ok(items
+        .iter()
+        .filter_map(|v| v.as_object())
+        .map(|m| BackgroundTask {
+            kind: field(m, "type"),
+            status: field(m, "status"),
+        })
+        .collect())
 }
 
 /// `buf` with every unpaired UTF-16 surrogate escape (`\uD800`-`\uDFFF`
@@ -1091,6 +1215,281 @@ mod tests {
             "{}",
             notice.len()
         );
+    }
+
+    /// A Stop as Claude Code 2.1.322 sends it after starting a background
+    /// shell (captured from a real session), trimmed.
+    const STOP_BG_SHELL: &str = r#"{"session_id":"b3f23620-69e0-4df7-b78c-cd54112e6f3a","hook_event_name":"Stop","stop_hook_active":false,"last_assistant_message":"ok","background_tasks":[{"id":"bs0jmjd2d","type":"shell","status":"running","description":"Sleep then echo done","command":"sleep 45; echo done"}],"session_crons":[]}"#;
+
+    /// ... and after a background subagent plus a background shell.
+    const STOP_BG_AGENT_AND_SHELL: &str = r#"{"session_id":"b3f23620-69e0-4df7-b78c-cd54112e6f3a","hook_event_name":"Stop","last_assistant_message":"ok","background_tasks":[{"id":"a540466e40c15b879","type":"subagent","status":"running","description":"Sleep 20 then report","agent_type":"general-purpose"},{"id":"bln76vvj7","type":"shell","status":"running","description":"Sleep for 120 seconds","command":"sleep 120"}],"session_crons":[]}"#;
+
+    fn task(kind: &str, status: Option<&str>) -> BackgroundTask {
+        BackgroundTask {
+            kind: Some(kind.into()),
+            status: status.map(str::to_string),
+        }
+    }
+
+    /// A turn that ends with background work in flight keeps the session
+    /// running, with a short count of that work; without any (or with only
+    /// work that can outlive the session) it is a finished turn.
+    #[test]
+    fn stop_with_background_work_stays_running() {
+        let o = map_event(
+            HookEvent::Stop,
+            &HookPayload::from_json(STOP_BG_SHELL.as_bytes()),
+        );
+        assert_eq!(o.status, Some(Status::Running));
+        assert_eq!(o.detail.as_deref(), Some("background: 1 shell"));
+        assert_eq!(o.resumable, Some(true));
+        let p = HookPayload::from_json(STOP_BG_AGENT_AND_SHELL.as_bytes());
+        assert_eq!(
+            map_event(HookEvent::Stop, &p).detail.as_deref(),
+            Some("background: 1 agent, 1 shell")
+        );
+        let all = [
+            task("shell", Some("running")),
+            task("subagent", Some("running")),
+            task("monitor", Some("running")),
+            task("workflow", None),
+            task("MCP task", Some("running")),
+            task("Subagent", Some("pending")),
+            task("cloud session", Some("running")),
+            task("teammate", Some("running")),
+            task("shell", Some("running")),
+            task("shell", Some("completed")),
+            task("subagent", Some("KILLED")),
+            task("workflow", Some("failed")),
+            task("local_agent", Some("running")),
+        ];
+        let detail = background_detail(&all).unwrap();
+        assert_eq!(
+            detail,
+            "background: 2 agents, 1 workflow, 1 teammate, 2 shells"
+        );
+        assert!(is_background_detail(Some(&detail)));
+        assert!(!is_background_detail(Some(DETAIL_TURN_COMPLETE)));
+        assert!(!is_background_detail(None));
+        // the longest detail stays short
+        let every: Vec<BackgroundTask> = BACKGROUND_KINDS
+            .iter()
+            .flat_map(|(k, _)| std::iter::repeat_n(task(k, Some("running")), 999))
+            .collect();
+        let long = background_detail(&every).unwrap();
+        assert_eq!(
+            long,
+            "background: 999 agents, 999 workflows, 999 teammates, 999 shells"
+        );
+        for quiet in [
+            &[][..],
+            &[task("monitor", Some("running")), task("MCP task", None)][..],
+            &[
+                task("shell", Some("completed")),
+                task("subagent", Some("cancelled")),
+            ][..],
+        ] {
+            assert_eq!(background_detail(quiet), None, "{quiet:?}");
+            let p = HookPayload {
+                background_tasks: quiet.to_vec(),
+                ..HookPayload::default()
+            };
+            let o = map_event(HookEvent::Stop, &p);
+            assert_eq!(o.status, Some(Status::Waiting));
+            assert_eq!(o.detail.as_deref(), Some(DETAIL_TURN_COMPLETE));
+        }
+    }
+
+    /// `background_tasks` of an unexpected shape never fails the payload:
+    /// it reads as no tasks (or skips the bad entries).
+    #[test]
+    fn background_tasks_are_parsed_leniently() {
+        for bad in [
+            r#""background_tasks":null"#,
+            r#""background_tasks":"shell""#,
+            r#""background_tasks":{"type":"shell"}"#,
+            r#""background_tasks":3"#,
+            r#""background_tasks":[1,"shell",null,[{"type":"shell"}]]"#,
+        ] {
+            let p = HookPayload::from_json(
+                format!(r#"{{"session_id":"s",{bad},"last_assistant_message":"hi"}}"#).as_bytes(),
+            );
+            assert_eq!(p.session_id.as_deref(), Some("s"), "{bad}");
+            assert_eq!(p.last_assistant_message.as_deref(), Some("hi"), "{bad}");
+            assert!(p.background_tasks.is_empty(), "{bad}");
+            assert_eq!(map_event(HookEvent::Stop, &p).status, Some(Status::Waiting));
+        }
+        let p = HookPayload::from_json(
+            br#"{"background_tasks":[{"type":7,"status":"running"},{"type":"shell","status":{"x":1},"extra":[1]},5,{"type":"subagent"}]}"#,
+        );
+        assert_eq!(
+            p.background_tasks,
+            vec![
+                BackgroundTask {
+                    kind: None,
+                    status: Some("running".into())
+                },
+                task("shell", None),
+                task("subagent", None),
+            ]
+        );
+        assert_eq!(
+            background_detail(&p.background_tasks).as_deref(),
+            Some("background: 1 agent, 1 shell")
+        );
+        // absent: no tasks
+        assert!(HookPayload::from_json(b"{}").background_tasks.is_empty());
+    }
+
+    /// Completion and `NEED:` reach the parent whatever background work is
+    /// still in flight.
+    #[test]
+    fn done_and_urgent_reach_the_parent_with_background_work() {
+        let db = setup();
+        let p = HookPayload {
+            last_assistant_message: Some(
+                "NEED: the staging key\n===AGENT_SWARM_DONE=== status=ok summary=half".into(),
+            ),
+            background_tasks: vec![task("subagent", Some("running"))],
+            ..HookPayload::default()
+        };
+        let o = map_event(HookEvent::Stop, &p);
+        assert_eq!(o.status, Some(Status::Running));
+        assert!(o.done.is_some());
+        assert_eq!(
+            o.notify_parent,
+            Some((KIND_URGENT, "NEED: the staging key".into()))
+        );
+        apply(&db, "child", None, HookEvent::Stop, &o, 10).unwrap();
+        let mut kinds: Vec<String> = db
+            .drain_inbox("parent")
+            .unwrap()
+            .into_iter()
+            .map(|i| i.kind)
+            .collect();
+        kinds.sort();
+        assert_eq!(kinds, vec!["done", "urgent"]);
+        let s = db.get_session("child").unwrap().unwrap();
+        assert_eq!(s.status, Status::Running);
+        assert_eq!(s.status_detail.as_deref(), Some("background: 1 agent"));
+    }
+
+    /// The hook sequence of a real background subagent (Claude Code
+    /// 2.1.322): the row is running while the subagent works after the turn
+    /// ended, its tool calls do not disturb that, and the turn the task
+    /// notification starts ends as usual.
+    #[test]
+    fn a_background_subagent_keeps_the_session_running_until_its_report() {
+        let db = setup();
+        let ev = |e: HookEvent, json: &str, now: i64| {
+            let o = map_event(e, &HookPayload::from_json(json.as_bytes()));
+            apply(&db, "child", None, e, &o, now).unwrap()
+        };
+        let row = || {
+            let s = db.get_session("child").unwrap().unwrap();
+            (s.status, s.status_detail)
+        };
+        let sid = r#""session_id":"b3f23620-69e0-4df7-b78c-cd54112e6f3a""#;
+        let sub = r#""agent_id":"afc269639b50251a6","agent_type":"general-purpose""#;
+        ev(
+            HookEvent::UserPromptSubmit,
+            &format!("{{{sid},\"prompt\":\"spawn\"}}"),
+            1,
+        );
+        ev(
+            HookEvent::PreToolUse,
+            &format!("{{{sid},\"tool_name\":\"Agent\"}}"),
+            2,
+        );
+        ev(
+            HookEvent::PostToolUse,
+            &format!("{{{sid},\"tool_name\":\"Agent\"}}"),
+            3,
+        );
+        let bg = r#"[{"id":"afc269639b50251a6","type":"subagent","status":"running","agent_type":"general-purpose"}]"#;
+        ev(
+            HookEvent::Stop,
+            &format!("{{{sid},\"last_assistant_message\":\"ok\",\"background_tasks\":{bg}}}"),
+            4,
+        );
+        let busy = (Status::Running, Some("background: 1 agent".to_string()));
+        assert_eq!(row(), busy);
+        let rev = db.get_session("child").unwrap().unwrap().status_rev;
+        for (i, e) in [HookEvent::PreToolUse, HookEvent::PostToolUse]
+            .into_iter()
+            .enumerate()
+        {
+            let json = format!("{{{sid},{sub},\"tool_name\":\"Bash\"}}");
+            assert_eq!(ev(e, &json, 5 + i as i64), Applied::Unchanged);
+        }
+        assert_eq!(row(), busy);
+        assert_eq!(db.get_session("child").unwrap().unwrap().status_rev, rev);
+        // the report starts a turn of its own
+        ev(
+            HookEvent::UserPromptSubmit,
+            &format!("{{{sid},\"prompt\":\"<task-notification>...\"}}"),
+            8,
+        );
+        assert_eq!(row(), (Status::Running, None));
+        ev(
+            HookEvent::Stop,
+            &format!(
+                "{{{sid},\"last_assistant_message\":\"it reported\",\"background_tasks\":[]}}"
+            ),
+            9,
+        );
+        assert_eq!(
+            row(),
+            (Status::Waiting, Some(DETAIL_TURN_COMPLETE.to_string()))
+        );
+    }
+
+    /// A subagent's tool call never turns a finished turn of the main agent
+    /// back into running; after a subagent's permission prompt (or from
+    /// idle) it is work again. The main agent's own calls are unchanged.
+    #[test]
+    fn subagent_tool_calls_only_mean_running_where_nothing_better_is_known() {
+        let db = setup();
+        let sub = HookPayload {
+            agent_id: Some("a1".into()),
+            ..HookPayload::default()
+        };
+        let o = map_event(HookEvent::PostToolUse, &sub);
+        assert!(o.subagent);
+        assert_eq!(o.status, Some(Status::Running));
+        let empty = HookPayload {
+            agent_id: Some(String::new()),
+            ..HookPayload::default()
+        };
+        assert!(!map_event(HookEvent::PreToolUse, &empty).subagent);
+        assert!(!map_event(HookEvent::Stop, &sub).subagent);
+
+        let set = |st: Status, d: Option<&str>| {
+            db.set_status("child", st, StatusSource::Hook, d, 1)
+                .unwrap();
+        };
+        let status = || db.get_session("child").unwrap().unwrap().status;
+        set(Status::Waiting, Some(DETAIL_TURN_COMPLETE));
+        let before = db.get_session("child").unwrap().unwrap();
+        apply(&db, "child", None, HookEvent::PostToolUse, &o, 2).unwrap();
+        let after = db.get_session("child").unwrap().unwrap();
+        assert_eq!(
+            (after.status, after.status_detail, after.status_rev),
+            (before.status, before.status_detail, before.status_rev)
+        );
+        for (st, d) in [
+            (Status::Waiting, Some("permission_prompt: Bash")),
+            (Status::Idle, None),
+        ] {
+            set(st, d);
+            apply(&db, "child", None, HookEvent::PostToolUse, &o, 3).unwrap();
+            assert_eq!(status(), Status::Running, "{st} {d:?}");
+        }
+        set(Status::Waiting, Some(DETAIL_TURN_COMPLETE));
+        let main = map_event(HookEvent::PostToolUse, &HookPayload::default());
+        apply(&db, "child", None, HookEvent::PostToolUse, &main, 4).unwrap();
+        let s = db.get_session("child").unwrap().unwrap();
+        assert_eq!((s.status, s.status_detail), (Status::Running, None));
     }
 
     #[test]

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use agent_swarm::core::config::Config;
 use agent_swarm::core::db::{Db, PendingWake};
 use agent_swarm::core::death::{self, Cause, DeathRecord, LaunchFacts, PaneEnd};
-use agent_swarm::core::hook::{self, Applied, HookEvent, HookPayload};
+use agent_swarm::core::hook::{self, Applied, BackgroundTask, HookEvent, HookPayload};
 use agent_swarm::core::model::{Session, Status, StatusSource, Tool};
 use agent_swarm::core::paths::Paths;
 use agent_swarm::core::recover;
@@ -48,6 +48,8 @@ const NOW: i64 = 1_800_000_000_000;
 /// A boot id that is never this host's.
 const OTHER_BOOT: &str = "00000000-0000-4000-8000-0000000b0070";
 const TURN_COMPLETE: &str = agent_swarm::core::hook::DETAIL_TURN_COMPLETE;
+/// A turn that ended with background work in flight (status `running`).
+const BACKGROUND: &str = "background: 1 agent, 1 shell";
 
 fn opts() -> ReconcileOptions {
     ReconcileOptions::default()
@@ -273,7 +275,7 @@ struct RowSpec {
     tool: u8,
     status: Status,
     source: StatusSource,
-    /// 0 none, 1 turn-complete, 2 permission_prompt, 3 other
+    /// 0 none, 1 turn-complete, 2 permission_prompt, 3 other, 4 background
     detail: u8,
     age: i64,
     rev: i64,
@@ -297,7 +299,7 @@ fn row_spec() -> impl Strategy<Value = RowSpec> {
             0u8..3,
             prop::sample::select(Status::ALL.to_vec()),
             prop::sample::select(SOURCES.to_vec()),
-            0u8..4,
+            0u8..5,
             delta(),
             0i64..4,
             0u8..3,
@@ -352,7 +354,8 @@ fn build_row(i: usize, sp: &RowSpec, now: i64) -> Session {
         0 => None,
         1 => Some(TURN_COMPLETE.into()),
         2 => Some("permission_prompt".into()),
-        _ => Some("startup".into()),
+        3 => Some("startup".into()),
+        _ => Some(BACKGROUND.into()),
     };
     r.status_rev = sp.rev;
     (r.launch_gen, r.ended_gen) = match sp.launch {
@@ -480,6 +483,9 @@ fn check_reconcile(rows: &[Session], snap: &TmuxSnapshot, now: i64, changes: &[C
         let pane = snap.get(&r.tmux_session);
         let open = is_open(r);
         let age = now - r.status_updated_at;
+        if !pane.is_some_and(|p| !p.dead) {
+            assert!(c.background_check.is_none(), "{c:?}");
+        }
         if let Some(d) = &c.death {
             assert!(open, "a death for a closed launch: {r:?}");
             assert_eq!(d.launch_gen, r.launch_gen, "a death for another launch");
@@ -506,13 +512,24 @@ fn check_reconcile(rows: &[Session], snap: &TmuxSnapshot, now: i64, changes: &[C
                     assert!(age >= o.adopt_grace_ms);
                     assert_eq!(c.detail.as_deref(), Some("adopted live tmux session"));
                 } else if r.tool == Tool::Claude {
+                    // a quiet turn with background work (as a hook said)
+                    // ends only after a check of its pane's footer
+                    let background = r.status == Status::Running
+                        && r.status_source == StatusSource::Hook
+                        && r.status_detail.as_deref() == Some(BACKGROUND);
                     if let Some(to) = c.to {
                         let ok = (r.status == Status::Starting
                             && to == Status::Waiting
                             && age >= o.claude_ready_timeout_ms)
                             || (r.status == Status::Running
+                                && !background
                                 && to == Status::Idle
-                                && age >= o.claude_stale_running_ms);
+                                && age >= o.claude_stale_running_ms)
+                            || (background
+                                && to == Status::Waiting
+                                && c.detail.as_deref() == Some(TURN_COMPLETE)
+                                && age >= o.claude_stale_running_ms
+                                && c.background_check.as_deref() == Some(p.pane_id.as_str()));
                         assert!(
                             ok,
                             "claude {} -> {to} without its fallback: {r:?}",
@@ -520,6 +537,16 @@ fn check_reconcile(rows: &[Session], snap: &TmuxSnapshot, now: i64, changes: &[C
                         );
                     }
                 }
+                assert_eq!(
+                    c.background_check.is_some(),
+                    c.to.is_some()
+                        && r.tool == Tool::Claude
+                        && r.status == Status::Running
+                        && r.status_source == StatusSource::Hook
+                        && r.status_detail.as_deref() == Some(BACKGROUND)
+                        && !c.reopen,
+                    "{c:?} {r:?}"
+                );
                 if c.to.is_none() {
                     assert_eq!(c.last_activity_at, Some(p.activity * 1000));
                 }
@@ -851,14 +878,32 @@ fn payload() -> impl Strategy<Value = HookPayload> {
             "fine.",
         ])),
         prop::option::of(Just("rate_limit")),
+        // fired inside a subagent
+        prop::option::of(Just("a540466e40c15b879")),
+        // background tasks: none, a running shell, a monitor only, a
+        // finished subagent
+        prop::sample::select(vec![
+            &[][..],
+            &[("shell", "running")][..],
+            &[("monitor", "running")][..],
+            &[("subagent", "completed")][..],
+        ]),
     )
-        .prop_map(|(source, reason, nt, msg, err)| HookPayload {
+        .prop_map(|(source, reason, nt, msg, err, agent, bg)| HookPayload {
             session_id: Some("0f0f0f0f-0000-4000-8000-000000000001".into()),
             source: source.map(str::to_string),
             reason: reason.map(str::to_string),
             notification_type: nt.map(str::to_string),
             last_assistant_message: msg.map(str::to_string),
             error: err.map(str::to_string),
+            agent_id: agent.map(str::to_string),
+            background_tasks: bg
+                .iter()
+                .map(|(kind, status)| BackgroundTask {
+                    kind: Some((*kind).into()),
+                    status: Some((*status).into()),
+                })
+                .collect(),
             ..HookPayload::default()
         })
 }
@@ -912,7 +957,8 @@ fn wakeable_oracle(p: &Session, pane: Option<&PaneInfo>) -> bool {
     p.tool == Tool::Claude
         && p.archived_at.is_none()
         && (p.status == Status::Idle
-            || (p.status == Status::Waiting && p.status_detail.as_deref() == Some(TURN_COMPLETE)))
+            || (p.status == Status::Waiting && p.status_detail.as_deref() == Some(TURN_COMPLETE))
+            || (p.status == Status::Running && p.status_detail.as_deref() == Some(BACKGROUND)))
         && pane.is_some_and(|p| !p.dead)
 }
 
@@ -934,7 +980,7 @@ proptest! {
     #[test]
     fn wake_plans_only_target_wakeable_parents_once_each(
         parents in prop::collection::vec(
-            (0u8..3, prop::sample::select(Status::ALL.to_vec()), 0u8..4, prop::bool::weighted(0.2), 0u8..3),
+            (0u8..3, prop::sample::select(Status::ALL.to_vec()), 0u8..5, prop::bool::weighted(0.2), 0u8..3),
             1..5,
         ),
         items in prop::collection::vec((0usize..6, 0u8..3, text_strategy(), prop::option::of(text_strategy())), 0..10),
@@ -948,7 +994,8 @@ proptest! {
                 0 => None,
                 1 => Some(TURN_COMPLETE.into()),
                 2 => Some("permission_prompt".into()),
-                _ => Some("startup".into()),
+                3 => Some("startup".into()),
+                _ => Some(BACKGROUND.into()),
             };
             s.archived_at = archived.then_some(5);
             match pane {
@@ -1949,6 +1996,7 @@ fn wakeable_follows_the_documented_rules_for_every_state() {
         Some("permission_prompt"),
         Some("elicitation_dialog"),
         Some("startup"),
+        Some(BACKGROUND),
     ];
     let mut n = 0;
     for tool in [Tool::Claude, Tool::Shell, Tool::Custom("x".into())] {
@@ -1976,7 +2024,7 @@ fn wakeable_follows_the_documented_rules_for_every_state() {
             }
         }
     }
-    assert_eq!(n, 3 * 6 * 5 * 2 * 3);
+    assert_eq!(n, 3 * 6 * 6 * 2 * 3);
 }
 
 #[test]
@@ -2035,12 +2083,21 @@ hook() {
 }
 hook SessionStart "{\"session_id\":\"$sid\",\"hook_event_name\":\"SessionStart\",\"source\":\"$source\"}"
 echo "fake-claude ready ($source)"
+rule="────────────────────────────────────────"
+footer() { printf '%s\n' "$rule" "> " "$rule" "  >> auto mode on$1"; }
 while IFS= read -r line; do
+  case "$line" in
+    # background work stopped from Claude's task list: no hook fires
+    bgstop*) echo "stopped: $line"; footer ""; continue;;
+  esac
   hook UserPromptSubmit "{\"session_id\":\"$sid\",\"hook_event_name\":\"UserPromptSubmit\",\"prompt\":\"x\"}"
   echo "got: $line"
   case "$line" in
     exit) hook SessionEnd "{\"session_id\":\"$sid\",\"reason\":\"other\"}"; exit 0;;
     perm*) hook Notification "{\"session_id\":\"$sid\",\"notification_type\":\"permission_prompt\",\"message\":\"needs permission\"}";;
+    # the turn ends with a background shell in flight
+    bg*) hook Stop "{\"session_id\":\"$sid\",\"last_assistant_message\":\"ok\",\"background_tasks\":[{\"id\":\"b1\",\"type\":\"shell\",\"status\":\"running\",\"command\":\"sleep 60\"}],\"session_crons\":[]}"
+         footer " · 1 shell · ↓ to manage";;
     *) hook Stop "{\"session_id\":\"$sid\",\"last_assistant_message\":\"ok\"}";;
   esac
 done
@@ -3679,6 +3736,74 @@ fn known_a_shell_that_exits_non_zero_is_not_recovered() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// A turn that ends with background work in flight stays `running`, quiet
+/// as it is, while Claude's footer shows that work; stopped from Claude's
+/// task list (no hook fires) it becomes a finished turn; the next turn ends
+/// as usual. Real hook commands, a real pane, real passes.
+#[test]
+fn a_turn_with_background_work_stays_running_until_the_work_is_gone() {
+    let env = Env::new();
+    let id = env.add("c", "claude", &[]);
+    env.start("c");
+    env.wait_status("c", "idle", secs(15));
+    let db = env.db();
+    let row = || db.get_session(&id).unwrap().unwrap();
+    env.run(&["session", "send", "c", "bg please"]);
+    env.wait_until("the turn with background work", secs(15), || {
+        let s = row();
+        s.status == Status::Running && s.status_detail.as_deref() == Some("background: 1 shell")
+    });
+    assert_eq!(row().status_source, StatusSource::Hook);
+    let tmux = Tmux::new("tmux", &env.socket, secs(10));
+    let quick = ReconcileOptions {
+        claude_stale_running_ms: 1_000,
+        ..ReconcileOptions::default()
+    };
+    let engine = StatusEngine::new(&db, &tmux, quick);
+    // quiet for longer than the window: the footer still shows the shell
+    std::thread::sleep(Duration::from_millis(2_200));
+    for _ in 0..2 {
+        let dry = engine.dry_pass().unwrap();
+        assert!(
+            dry.changes.iter().all(|c| c.to.is_none()),
+            "{:?}",
+            dry.changes
+        );
+        let r = engine.pass().unwrap();
+        assert!(r.changes.iter().all(|c| c.to.is_none()), "{:?}", r.changes);
+        let s = row();
+        assert_eq!(
+            (s.status, s.status_detail.as_deref()),
+            (Status::Running, Some("background: 1 shell"))
+        );
+    }
+    // stopped from the task list: no hook, the footer no longer counts it
+    env.run(&["session", "send", "c", "bgstop"]);
+    env.wait_until("the footer", secs(10), || {
+        env.count_in_output("c", "stopped: bgstop") > 0
+    });
+    std::thread::sleep(Duration::from_millis(2_200));
+    let dry = engine.dry_pass().unwrap();
+    assert_eq!(
+        dry.changes.iter().filter_map(|c| c.to).collect::<Vec<_>>(),
+        vec![Status::Waiting]
+    );
+    assert_eq!(row().status, Status::Running, "a dry pass writes nothing");
+    engine.pass().unwrap();
+    let s = row();
+    assert_eq!(
+        (s.status, s.status_detail.as_deref(), s.status_source),
+        (Status::Waiting, Some(TURN_COMPLETE), StatusSource::Tmux)
+    );
+    // the next turn ends as a hook says
+    env.run(&["session", "send", "c", "hello"]);
+    env.wait_until("the next turn", secs(15), || {
+        let s = row();
+        s.status == Status::Waiting && s.status_source == StatusSource::Hook
+    });
+    assert_eq!(row().status_detail.as_deref(), Some(TURN_COMPLETE));
 }
 
 // ===========================================================================

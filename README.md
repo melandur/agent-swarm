@@ -364,7 +364,18 @@ Statuses: `starting`, `running`, `waiting` (needs you), `idle`, `stopped`,
      * **claude**: hooks decide. Two fallbacks: still `starting` 15 s after
        launch with no hook (for example, the workspace-trust dialog holds hooks
        back) → `waiting`; `running` with no pane output for 30 s → `idle` (an
-       interrupted turn fires no Stop hook);
+       interrupted turn fires no Stop hook). Not a turn that ended with
+       background work in flight (`running`, detail `background: ...`, see
+       below): a background shell prints nothing, so silence is expected.
+       Once it has been quiet for 30 s, the pass captures that pane (one more
+       tmux call per pass, for all such panes) and reads Claude's footer below
+       the prompt box (`⏵⏵ auto mode on · 1 shell · ↓ to manage`): while it
+       counts shells, agents, workflows or teammates the row stays `running`;
+       otherwise the work was stopped from Claude's task list, which fires no
+       hook, and the row becomes `waiting` / `turn-complete` (what `Stop`
+       would have set without the work). Should a Claude Code release word
+       that footer differently, such rows become `waiting` after 30 s quiet,
+       which is how every turn ended before this state existed;
    * a `stopped` row whose tmux session is alive (for example after a crash
      between creating the tmux session and updating the DB) is adopted after
      5 s. Not a Claude that reported its own end (`SessionEnd`) and whose
@@ -422,12 +433,35 @@ with `AGENT_SWARM_SESSION_ID`, `AGENT_SWARM_SOCKET`, `AGENT_SWARM_BIN` (and
   |---|---|
   | `SessionStart` | `idle` |
   | `UserPromptSubmit`, `PreToolUse`, `PostToolUse` | `running` |
+  | `PreToolUse`, `PostToolUse` inside a subagent (`agent_id` set) | `running`, except that a `running` row keeps its detail and a `waiting` / `turn-complete` row stays as it is |
   | `PermissionRequest` | `waiting` (permission prompt) |
   | `Notification` with `permission_prompt`, `elicitation_dialog`, `elicitation_url_dialog`, `agent_needs_input` | `waiting` |
   | `Notification` with anything else (`idle_prompt`, ...) | no change |
   | `Stop` | `waiting` with detail `turn-complete`, until acknowledged (attach or `session ack`) → `idle` |
+  | `Stop` with background work in flight | `running` with detail `background: 2 agents, 1 shell` (see below) |
   | `StopFailure` (API error) | `error`, and an inbox item for the parent |
   | `SessionEnd` | `stopped` (except reasons `clear`/`resume`, which keep the process) |
+
+* **Background work.** Claude often ends its turn while work it started
+  runs on: background subagents (the Agent tool), Workflow runs, Bash
+  commands run with `run_in_background`, teammates. When that work
+  finishes, Claude Code starts a new turn with a task notification (a
+  `UserPromptSubmit`, then a `Stop` as usual). The `Stop` hook's
+  `background_tasks` lists what is still in flight; when it holds tasks of
+  type `subagent`, `workflow`, `teammate` or `shell` (whose status is not a
+  finished one), the session stays `running` with a count as its detail,
+  for example `background: 2 agents, 1 shell` (shown after the title in the
+  TUI). Monitors, MCP tasks and cloud sessions are not counted: they can run
+  as long as the session. Done and `NEED:` items reach the parent as for any
+  `Stop`. Claude is at its prompt meanwhile, so such a parent is woken
+  like an idle one (see [Parent notifications](#parent-notifications)). A
+  background subagent's own tool calls leave the row alone. The state ends
+  with the next `Stop` (the turn the task notification starts), a new prompt
+  of yours, or, when the work is stopped from Claude's task list (no hook
+  fires), the footer check of the status pass above. No new hook event is
+  involved: sessions started before this version get it at once, since every
+  hook runs the installed binary (a TUI started before the upgrade keeps its
+  old status pass, which turns quiet rows `idle`, until it is restarted).
 
 * **The hook handler is small and safe.** It opens the DB, does one
   transaction (read the row, update only if something changed, merge perf
@@ -520,8 +554,9 @@ compare-and-set before
 typing, so concurrent passes (TUI plus a CLI `list`) never deliver it twice; a
 failed send releases the claim for a later pass (a process killed between
 claim and send loses that one wake; the item stays in the inbox). Only Claude parents are
-woken, and only while they sit at their prompt (`idle`, or `waiting` after a
-finished turn) *as reported by Claude's hooks or by you* (`session ack`):
+woken, and only while they sit at their prompt (`idle`, `waiting` after a
+finished turn, or `running` with only background work in flight after its
+turn ended) *as reported by Claude's hooks or by you* (`session ack`):
 never on a status the status pass only guessed ("no output for a while", an
 adopted session). The line goes into the pane the parent was launched in
 (not into a pane you split off), and only while Claude, not a shell, is that
@@ -580,7 +615,9 @@ default to it, `recover` is limited to it).
   status glyph (agent-deck's: `⟳` starting, `●` running, `◉` waiting, `○`
   idle, `■` stopped, `✕` error), the title (bold when the session works or
   waits, underlined after an error, as agent-deck draws it), why it waits
-  or how it died, and the tool at the row's end
+  or how it died (or, for a Claude whose turn ended while background work
+  runs, that work: `background: 2 agents, 1 shell`), and the tool at the
+  row's end
   (narrow rows shorten the title first; the times are in the preview). The
   waiting glyph differs from agent-deck's half-filled circle (U+25D0)
   because common terminal fonts lack that character, and one drawn from a
@@ -1135,6 +1172,13 @@ refuses to resume a conversation another process holds (it names the pid).
   session stays `waiting` (`permission_prompt`) until Claude reports again.
 * After a suspend/resume, the "running with no output for 30 s → idle"
   fallback can briefly show a working Claude as `idle` until its next hook.
+* Background work: when the main agent waits at a permission prompt while
+  a background subagent works, the subagent's next tool call turns the row
+  `running` (agent-swarm cannot tell that prompt from one of the subagent's
+  own that was just answered). And while the pane of a quiet `background:
+  ...` row shows something other than Claude's prompt box (a full-screen
+  dialog), the footer check finds no count and the row becomes `waiting` /
+  `turn-complete` until the next hook.
 * A TUI from before schema v4 that stays open while a newer agent-swarm
   migrates the database keeps writing with the old semantics; close the
   TUI before upgrading. (From v4 on, a status pass notices a schema migrated
