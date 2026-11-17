@@ -462,11 +462,18 @@ fn the_screen_keys_are_fixed_and_parse() {
         assert!(!what.is_empty());
         for n in names {
             assert_eq!(screen_cmd(k(n)), Some(cmd), "{n}");
+            // never a plain character: those are bound, not commands
+            assert!(!k(n).is_printable(), "{n}");
         }
     }
     assert!(is_capture_cancel(k("esc")) && !is_capture_cancel(k("q")));
     assert!(is_yes(k("enter")) && is_yes(k("y")) && !is_yes(k("n")));
     assert!(is_no(k("esc")) && is_no(k("n")));
     assert_eq!(fixed_label(&ANSWER_YES), "⏎");
-    assert_eq!(screen_cmd(k("x")), None);
+    for c in ["x", "r", "R", "a", "j", "k", "g", "G", "q", "?", " "] {
+        assert_eq!(screen_cmd(k(c)), None, "{c}");
+    }
+    assert_eq!(screen_cmd(k("ctrl+r")), Some(ScreenCmd::ResetAll));
+    assert_eq!(screen_cmd(k("delete")), Some(ScreenCmd::Reset));
+    assert_eq!(screen_cmd(k("tab")), Some(ScreenCmd::Add));
 }

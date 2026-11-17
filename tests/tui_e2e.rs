@@ -552,14 +552,13 @@ fn tui_keys_come_from_the_config_and_the_keybinding_screen_saves_them() {
     host.keys(&["Escape"]);
     host.wait("dialog closed", |s| !s.contains("New session"));
 
-    // rebind stop on the keybinding screen
+    // rebind stop on the keybinding screen: select it, press the new key
     host.keys(&["?"]);
     host.wait_for("Key bindings");
-    let j = vec!["j"; 15];
-    host.keys(&j);
+    let down = vec!["Down"; 15];
+    host.keys(&down);
     host.wait("Stop selected", |s| s.contains("› Stop"));
-    host.keys(&["Enter"]);
-    host.wait_for("Press the new key for 'Stop'");
+    host.wait_for("Press a key to bind it to 'Stop'.");
     host.text("X");
     let s = host.wait_for("saved to");
     assert!(s.contains("Stop: X"), "{s}");

@@ -611,21 +611,31 @@ ack = ""            # unbound
 **The keybinding screen** (`?`) lists every action of the main screen and
 of the filter input with its keys (`unbound` when it has none, `*` next to
 the name when it differs from the default), and the problems with
-`[keys]`. Its own keys are fixed: `↑`/`↓` (`k`/`j`), `PgUp`/`PgDn`,
-`Home`/`End` select an action;
+`[keys]`. Its own keys are fixed, and none of them is a plain character,
+so every letter, digit and symbol can be bound:
 
-* `Enter` waits for a key and makes it the action's only key, `a` adds the
-  next key to the action's keys. `Esc` cancels the capture (so `Esc` itself
-  can only be bound in the file, or by resetting an action whose default it
-  is). A key another action has asks first: `Enter`/`y` moves it (the other
-  action keeps the rest of its keys, or is unbound when it had no other),
-  `Esc`/`n` keeps it there. A key that cannot be used is refused with the
-  reason (`ctrl+c`, a plain character for the filter input, the only key of
-  `keys` or `filter_clear`).
-* `Backspace`/`Delete` unbinds the action; `r` resets it to its defaults
-  (refused while one of them belongs to another action); `R` resets every
-  action (asks first).
-* `Esc`, `q` or the `keys` key close it.
+| Key | On the keybinding screen |
+|---|---|
+| `↑` `↓` `ctrl+p` `ctrl+n`, `PgUp` `PgDn`, `Home` `End` | select an action |
+| any other key | bind it to the selected action, instead of its keys |
+| `Enter`, then a key | the same (needed only for a key the screen uses itself, e.g. `?`, `Tab`, `Delete`) |
+| `Tab`, then a key | add that key to the action's keys |
+| `Backspace` | unbind the action |
+| `Delete` | reset the action to its default keys (refused while one of them belongs to another action) |
+| `ctrl+r` | reset every action (asks first) |
+| `Esc`, or the `keys` key | close the screen |
+
+* Select Rename and press `r`, and `r` becomes Rename's key. A key another
+  action has asks first: `Enter`/`y` moves it (the other action keeps the
+  rest of its keys, or is unbound when it had no other), `Esc`/`n` keeps it
+  there. A key that cannot be used is refused with the reason (`ctrl+c`, a
+  plain character for the filter input, the only key of `keys` or
+  `filter_clear`).
+* The `keys` key (`?`) closes the screen when pressed there; to bind it to
+  something else, press `Enter` first.
+* While waiting for a key after `Enter` or `Tab`, `Esc` cancels (so `Esc`
+  itself can only be bound in the file, or by resetting an action whose
+  default it is).
 
 Changes apply at once (the footer behind the screen shows them) and are
 saved to the `[keys]` table of `config.toml` right away: only the entries

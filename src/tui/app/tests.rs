@@ -830,7 +830,7 @@ impl H {
             self.app.mode
         );
         for _ in 0..cmd as usize {
-            self.key('j');
+            self.code(KeyCode::Down);
         }
         assert_eq!(self.view().cmd(), cmd);
     }
@@ -911,18 +911,25 @@ fn the_keys_screen_opens_and_always_closes() {
     let mut h = H::new(three(), vec![]);
     h.key('?');
     assert_eq!(h.view(), KeysView::default());
-    // navigation is the screen's own (j moves, does not reach the list)
-    h.key('j');
-    h.key('j');
+    // navigation is the screen's own (it does not reach the list), and
+    // uses no plain character
+    h.code(KeyCode::Down);
+    h.press("ctrl+n");
     assert_eq!(h.view().selected, 2);
     assert_eq!(h.selected(), "alpha");
+    h.press("ctrl+p");
+    assert_eq!(h.view().selected, 1);
     h.code(KeyCode::End);
     assert_eq!(h.view().selected, keys::ACTIONS.len() - 1);
-    h.key('k');
+    h.code(KeyCode::Up);
+    h.code(KeyCode::PageUp);
     h.code(KeyCode::Home);
     assert_eq!(h.view().selected, 0);
-    // Esc, q and the key that opened it close it; nothing else happened
-    for close in ["esc", "q", "?"] {
+    h.code(KeyCode::PageDown);
+    assert_eq!(h.view().selected, 10);
+    h.code(KeyCode::Home);
+    // Esc and the key that opened it close it; nothing else happened
+    for close in ["esc", "?"] {
         if !matches!(h.app.mode, Mode::Keys(_)) {
             h.key('?');
         }
@@ -931,6 +938,20 @@ fn the_keys_screen_opens_and_always_closes() {
         assert_eq!(h.app.mode, Mode::Normal, "{close}");
     }
     assert!(h.app.pending.is_empty());
+    // q is a key like any other there: it would move to Move down (asks)
+    h.key('?');
+    assert!(h.key('q').is_empty());
+    assert!(matches!(
+        h.view().state,
+        KeysState::Conflict {
+            owner: Cmd::Quit,
+            ..
+        }
+    ));
+    h.code(KeyCode::Esc);
+    h.code(KeyCode::Esc);
+    assert_eq!(h.app.mode, Mode::Normal);
+    assert_eq!(h.app.keymap, Keymap::default());
     // a rebound `keys` opens it, the old key no longer does
     h.app.set_keymap(keymap(r#"keys = "f1""#));
     assert!(h.key('?').is_empty());
@@ -943,6 +964,107 @@ fn the_keys_screen_opens_and_always_closes() {
     h.press("f1");
     h.code(KeyCode::Enter);
     assert_eq!(h.ctrl('c'), vec![Effect::Quit]);
+}
+
+#[test]
+fn any_other_key_binds_the_selected_action_directly() {
+    let mut h = H::new(three(), vec![]);
+    h.keys_at(Cmd::Restart);
+    // no Enter needed: the key is bound as if after Enter
+    let fx = h.press("ctrl+t");
+    assert_eq!(saves(&fx), vec![vec![edit("restart", Some(&["ctrl+t"]))]]);
+    assert_eq!(h.view().state, KeysState::Browse);
+    assert_eq!(h.notice(), "Restart: ^t");
+    // characters, digits, symbols and F-keys too; each replaces the keys
+    for (k, label) in [
+        ("R", "R"),
+        ("7", "7"),
+        ("%", "%"),
+        ("f6", "F6"),
+        ("alt+r", "M-r"),
+    ] {
+        let mut fx = h.press(k);
+        if k == "R" {
+            // R is Rename's: that asks first
+            assert!(matches!(
+                h.view().state,
+                KeysState::Conflict {
+                    owner: Cmd::Rename,
+                    ..
+                }
+            ));
+            fx = h.code(KeyCode::Enter);
+            assert!(h.app.keymap.keys(Cmd::Rename).is_empty());
+            assert!(h.notice().starts_with("R moved from Rename to Restart"));
+        } else {
+            assert_eq!(h.notice(), format!("Restart: {label}"));
+        }
+        assert_eq!(saves(&fx).len(), 1, "{k}");
+        assert_eq!(h.app.keymap.keys(Cmd::Restart), [key_of(k)], "{k}");
+        let want = key_of(k).config_string();
+        assert_eq!(h.app.keymap.config_value(Cmd::Restart), Some(vec![want]));
+    }
+    // the same key again: nothing to do
+    assert!(saves(&h.press("alt+r")).is_empty());
+    assert!(h.notice().contains("already does this"), "{}", h.notice());
+    // keys that cannot be bound are ignored or refused, never bound
+    assert!(saves(&h.send(KeyEvent::new(KeyCode::CapsLock, KeyModifiers::NONE))).is_empty());
+    assert!(saves(&h.send(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::SUPER))).is_empty());
+    assert_eq!(h.app.keymap.keys(Cmd::Restart), [key_of("alt+r")]);
+}
+
+#[test]
+fn letters_bind_instead_of_running_screen_commands() {
+    // the report: rename unbound, then r on Rename reset it to R
+    let mut h = H::new(three(), vec![]);
+    h.app.set_keymap(keymap(r#"rename = """#));
+    h.keys_at(Cmd::Rename);
+    assert!(saves(&h.key('r')).is_empty());
+    assert_eq!(
+        h.view().state,
+        KeysState::Conflict {
+            key: key_of("r"),
+            add: false,
+            owner: Cmd::Restart
+        }
+    );
+    // Enter moves r from Restart to Rename
+    let fx = h.code(KeyCode::Enter);
+    assert_eq!(
+        saves(&fx),
+        vec![vec![
+            edit("restart", Some(&[])),
+            edit("rename", Some(&["r"]))
+        ]]
+    );
+    assert_eq!(h.app.keymap.keys(Cmd::Rename), [key_of("r")]);
+    // R, a and other old command letters bind too, never reset or add
+    let mut h = H::new(three(), vec![]);
+    h.keys_at(Cmd::Stop);
+    for (c, owner) in [('r', Cmd::Restart), ('R', Cmd::Rename), ('a', Cmd::Ack)] {
+        assert!(saves(&h.key(c)).is_empty());
+        assert!(
+            matches!(h.view().state, KeysState::Conflict { owner: o, .. } if o == owner),
+            "{c}: {:?}",
+            h.view().state
+        );
+        h.key('n');
+    }
+    for c in ['j', 'k', 'g', 'G'] {
+        let before = h.view().selected;
+        h.key(c);
+        assert_eq!(h.view().selected, before, "{c} no longer moves");
+        if matches!(h.view().state, KeysState::Conflict { .. }) {
+            h.code(KeyCode::Esc);
+        }
+    }
+    assert_eq!(h.app.keymap, Keymap::default());
+    // a free letter is bound at once
+    let fx = h.key('X');
+    assert_eq!(saves(&fx), vec![vec![edit("stop", Some(&["X"]))]]);
+    // to bind the key that closes the screen, Enter first
+    h.key('?');
+    assert_eq!(h.app.mode, Mode::Normal, "? closes");
 }
 
 #[test]
@@ -962,8 +1084,8 @@ fn capturing_a_key_rebinds_saves_and_applies_at_once() {
         h.notice(),
         "Restart: ^r · saved to ~/.config/agent-swarm/config.toml"
     );
-    // a: add a key to the action's keys
-    h.key('a');
+    // Tab: add a key to the action's keys
+    h.code(KeyCode::Tab);
     assert_eq!(h.view().state, KeysState::Capture { add: true });
     let fx = h.press("f5");
     // only what changed since the last save is written
@@ -972,7 +1094,7 @@ fn capturing_a_key_rebinds_saves_and_applies_at_once() {
         vec![vec![edit("restart", Some(&["ctrl+r", "f5"]))]]
     );
     // a key it has already: nothing to do
-    h.key('a');
+    h.code(KeyCode::Tab);
     assert!(saves(&h.press("f5")).is_empty());
     assert!(h.notice().contains("already does this"), "{}", h.notice());
     // in effect at once
@@ -1052,6 +1174,18 @@ fn a_taken_key_asks_and_moves_only_when_confirmed() {
         h.app.keymap.problems().is_empty(),
         "resolved, not a conflict"
     );
+    // a direct key asks the same way
+    h.code(KeyCode::Down); // Delete
+    assert!(saves(&h.key('x')).is_empty());
+    assert!(matches!(
+        h.view().state,
+        KeysState::Conflict {
+            owner: Cmd::Restart,
+            ..
+        }
+    ));
+    h.key('n');
+    assert_eq!(h.app.keymap.keys(Cmd::Restart), [key_of("x")]);
     h.code(KeyCode::Esc);
     assert_eq!(runs(&h.key('x')), vec![&Action::Restart("a".into())]);
 }
@@ -1060,15 +1194,14 @@ fn a_taken_key_asks_and_moves_only_when_confirmed() {
 fn the_keys_action_can_be_rebound_but_never_unbound() {
     let mut h = H::new(three(), vec![]);
     h.keys_at(Cmd::Keys);
-    for k in [KeyCode::Backspace, KeyCode::Delete] {
-        assert!(saves(&h.code(k)).is_empty());
-        assert!(h.notice().contains("cannot be unbound"), "{}", h.notice());
-        assert_eq!(h.app.keymap.keys(Cmd::Keys), [key_of("?")]);
-    }
-    // its only key cannot be taken by another action either
+    assert!(saves(&h.code(KeyCode::Backspace)).is_empty());
+    assert!(h.notice().contains("cannot be unbound"), "{}", h.notice());
+    assert_eq!(h.app.keymap.keys(Cmd::Keys), [key_of("?")]);
+    // its only key cannot be taken by another action either (Enter first:
+    // pressed directly it closes the screen)
     h.code(KeyCode::Home);
     for _ in 0..Cmd::Quit as usize {
-        h.key('j');
+        h.code(KeyCode::Down);
     }
     h.code(KeyCode::Enter);
     assert!(saves(&h.key('?')).is_empty());
@@ -1082,7 +1215,7 @@ fn the_keys_action_can_be_rebound_but_never_unbound() {
     // rebinding works; the new key closes the screen and opens it again
     h.code(KeyCode::Home);
     for _ in 0..Cmd::Keys as usize {
-        h.key('j');
+        h.code(KeyCode::Down);
     }
     h.code(KeyCode::Enter);
     let fx = h.press("f1");
@@ -1104,11 +1237,16 @@ fn unbinding_hides_the_action_and_saves_an_empty_entry() {
     assert!(h.app.keymap.keys(Cmd::Ack).is_empty());
     assert!(h.app.keymap.label(Cmd::Ack).is_none());
     assert!(
-        saves(&h.code(KeyCode::Delete)).is_empty(),
+        saves(&h.code(KeyCode::Backspace)).is_empty(),
         "already unbound"
     );
     h.code(KeyCode::Esc);
     assert!(runs(&h.key('a')).is_empty());
+    // Delete brings the default back
+    h.keys_at(Cmd::Ack);
+    let fx = h.code(KeyCode::Delete);
+    assert_eq!(saves(&fx), vec![vec![edit("ack", None)]]);
+    assert_eq!(h.app.keymap.keys(Cmd::Ack), [key_of("a")]);
 }
 
 #[test]
@@ -1118,28 +1256,31 @@ fn reset_one_and_reset_all() {
     h.code(KeyCode::Enter);
     h.key('X');
     assert_eq!(h.app.keymap.keys(Cmd::Stop), [key_of("X")]);
-    // r: back to the default, the entry goes
-    let fx = h.key('r');
+    // Delete: back to the default, the entry goes
+    let fx = h.code(KeyCode::Delete);
     assert_eq!(saves(&fx), vec![vec![edit("stop", None)]]);
     assert_eq!(h.app.keymap.keys(Cmd::Stop), [key_of("x")]);
     assert_eq!(h.notice(), "Stop: back to x");
-    assert!(saves(&h.key('r')).is_empty(), "already the default");
+    assert!(
+        saves(&h.code(KeyCode::Delete)).is_empty(),
+        "already the default"
+    );
     // a default another action uses now: refused, not a silent conflict
-    h.key('k'); // Start
+    h.code(KeyCode::Up); // Start
     h.code(KeyCode::Enter);
     h.key('x');
     h.code(KeyCode::Enter); // Start takes x from Stop
-    h.key('j'); // Stop
-    assert!(saves(&h.key('r')).is_empty());
+    h.code(KeyCode::Down); // Stop
+    assert!(saves(&h.code(KeyCode::Delete)).is_empty());
     assert!(h.notice().contains("cannot reset 'Stop'"), "{}", h.notice());
     assert!(h.app.keymap.problems().is_empty());
-    // R asks; n keeps everything
-    h.key('R');
+    // ^r asks; n keeps everything
+    h.press("ctrl+r");
     assert_eq!(h.view().state, KeysState::ResetAll);
     assert!(saves(&h.key('n')).is_empty());
     assert_eq!(h.app.keymap.keys(Cmd::Start), [key_of("x")]);
-    // R, y: every action back to its default
-    h.key('R');
+    // ^r, y: every action back to its default
+    h.press("ctrl+r");
     let fx = h.key('y');
     let all = saves(&fx).pop().unwrap();
     assert!(all.iter().all(|(_, v)| v.is_none()), "{all:?}");
@@ -1147,7 +1288,7 @@ fn reset_one_and_reset_all() {
     assert!(all.iter().any(|(id, _)| id == "stop"));
     assert_eq!(h.app.keymap, Keymap::default());
     assert!(h.notice().contains("every key is back to its default"));
-    h.key('R');
+    h.press("ctrl+r");
     h.code(KeyCode::Enter);
     assert!(
         h.notice().contains("already has its default"),
@@ -1167,6 +1308,9 @@ fn printable_keys_are_refused_for_the_filter_input() {
         "{}",
         h.notice()
     );
+    // pressed directly: refused the same way
+    assert!(saves(&h.key('k')).is_empty());
+    assert!(h.notice().contains("k would be typed into the filter"));
     h.code(KeyCode::Enter);
     let fx = h.press("ctrl+j");
     assert_eq!(
@@ -1195,7 +1339,7 @@ fn a_failed_save_is_reported_and_retried_with_the_next_change() {
     assert_eq!(h.view().notice.unwrap().1, Level::Error);
     // the change stays in effect, and goes out with the next save
     assert_eq!(h.app.keymap.keys(Cmd::Stop), [key_of("X")]);
-    h.key('j'); // Restart
+    h.code(KeyCode::Down); // Restart
     h.code(KeyCode::Enter);
     let fx = h.key('Y');
     assert_eq!(
@@ -1206,7 +1350,7 @@ fn a_failed_save_is_reported_and_retried_with_the_next_change() {
         ]]
     );
     h.saved(&fx, Ok("config.toml".into()));
-    h.key('k');
+    h.code(KeyCode::Up);
     h.code(KeyCode::Enter);
     let fx = h.key('Z');
     assert_eq!(saves(&fx), vec![vec![edit("stop", Some(&["Z"]))]]);

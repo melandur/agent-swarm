@@ -730,7 +730,9 @@ impl Keymap {
 // ----- the keybinding screen's own keys --------------------------------------------
 
 /// What a key does on the keybinding screen. These keys are fixed (not in
-/// `[keys]`), so the screen can always be used and left.
+/// `[keys]`), so the screen can always be used and left, and none of them
+/// is a plain character: a character (or any other key that is not one of
+/// these) pressed on the screen is bound to the selected action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenCmd {
     Up,
@@ -744,6 +746,7 @@ pub enum ScreenCmd {
     /// Capture a key added to the action's keys.
     Add,
     Unbind,
+    /// Back to the action's default keys.
     Reset,
     ResetAll,
     Close,
@@ -751,18 +754,18 @@ pub enum ScreenCmd {
 
 /// The keybinding screen's keys, with the words its hint line shows.
 pub const SCREEN_KEYS: [(ScreenCmd, &[&str], &str); 12] = [
-    (ScreenCmd::Up, &["up", "k"], "up"),
-    (ScreenCmd::Down, &["down", "j"], "down"),
+    (ScreenCmd::Up, &["up", "ctrl+p"], "up"),
+    (ScreenCmd::Down, &["down", "ctrl+n"], "down"),
     (ScreenCmd::PageUp, &["pageup"], "page up"),
     (ScreenCmd::PageDown, &["pagedown"], "page down"),
-    (ScreenCmd::Top, &["home", "g"], "top"),
-    (ScreenCmd::Bottom, &["end", "G"], "bottom"),
+    (ScreenCmd::Top, &["home"], "top"),
+    (ScreenCmd::Bottom, &["end"], "bottom"),
     (ScreenCmd::Set, &["enter"], "set"),
-    (ScreenCmd::Add, &["a"], "add"),
-    (ScreenCmd::Unbind, &["backspace", "delete"], "unbind"),
-    (ScreenCmd::Reset, &["r"], "reset"),
-    (ScreenCmd::ResetAll, &["R"], "reset all"),
-    (ScreenCmd::Close, &["esc", "q"], "close"),
+    (ScreenCmd::Add, &["tab"], "add"),
+    (ScreenCmd::Unbind, &["backspace"], "unbind"),
+    (ScreenCmd::Reset, &["delete"], "reset"),
+    (ScreenCmd::ResetAll, &["ctrl+r"], "reset all"),
+    (ScreenCmd::Close, &["esc"], "close"),
 ];
 
 /// Cancels a key capture (so Esc itself can only be bound in the file).

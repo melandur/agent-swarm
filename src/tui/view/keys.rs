@@ -69,7 +69,7 @@ pub(super) fn render(app: &App, f: &mut Frame<'_>, area: Rect, v: &KeysView) {
     while lines.len() < ih - bottom {
         lines.push(Line::from(""));
     }
-    let tail = [status_line(app, v, iw), hints_line(v, iw)];
+    let tail = [status_line(app, v, iw), hints_line(app, v, iw)];
     match bottom {
         0 => {}
         1 => lines.push(tail[0].clone()),
@@ -255,9 +255,11 @@ fn status_line(app: &App, v: &KeysView, w: usize) -> Line<'static> {
                 s.push(text.clone(), style);
             }
             None => {
+                // Any key that is not one of the screen's own binds.
+                s.push(format!("Press a key to bind it to '{label}'."), bold);
                 s.push(
                     format!(
-                        "Detach from an attached session with {} ([tmux] detach_key).",
+                        "  Detach from an attached session with {} ([tmux] detach_key).",
                         app.settings.detach_key
                     ),
                     theme::secondary(),
@@ -277,7 +279,7 @@ fn chip(s: &mut Spans<'static>, key: &str, what: &str) {
 }
 
 /// The keys the screen takes right now.
-fn hints_line(v: &KeysView, w: usize) -> Line<'static> {
+fn hints_line(app: &App, v: &KeysView, w: usize) -> Line<'static> {
     let mut s = Spans::default();
     s.push(" ", theme::text());
     let all = |names: &[&str]| -> String {
@@ -307,7 +309,15 @@ fn hints_line(v: &KeysView, w: usize) -> Line<'static> {
                 ScreenCmd::ResetAll,
                 ScreenCmd::Close,
             ] {
-                if let Some((k, what)) = first(c) {
+                if let Some((mut k, what)) = first(c) {
+                    // the key that opened the screen closes it too
+                    if let Some(open) = app
+                        .keymap
+                        .label(Cmd::Keys)
+                        .filter(|_| c == ScreenCmd::Close)
+                    {
+                        k = format!("{k}/{open}");
+                    }
                     chip(&mut s, &k, what);
                 }
             }

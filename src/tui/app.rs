@@ -1443,8 +1443,12 @@ impl App {
                     Some(ScreenCmd::Unbind) => self.keys_unbind(&mut v, cmd, fx),
                     Some(ScreenCmd::Reset) => self.keys_reset(&mut v, cmd, fx),
                     Some(ScreenCmd::ResetAll) => v.state = KeysState::ResetAll,
-                    // the key that opened the screen closes it too
+                    // the key that opened the screen closes it too (to bind
+                    // that key, Enter first)
                     None if self.keymap.lookup(Scope::List, key) == Some(Cmd::Keys) => return,
+                    // any other key: bound to the selected action, as if
+                    // after Enter (asks when another action has it)
+                    None if key.supported() => self.keys_capture(&mut v, cmd, key, false, fx),
                     None => {}
                 }
             }

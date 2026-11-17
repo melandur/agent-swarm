@@ -348,7 +348,8 @@ fn dialogs_and_overlays_render() {
     assert!(s.contains("Key bindings"), "{s}");
     assert!(s.contains("MAIN SCREEN"), "{s}");
     assert!(s.contains("Attach (fold a group)"), "{s}");
-    assert!(s.contains("Esc  close"), "{s}");
+    assert!(s.contains("Esc/?  close"), "{s}");
+    assert!(s.contains("Press a key to bind it to 'Move down'."), "{s}");
     key(&mut app, KeyCode::Esc);
 
     key(&mut app, KeyCode::Char('n'));
@@ -1437,20 +1438,22 @@ fn the_keys_screen_lists_problems_and_renders_at_every_size() {
     assert!(rows[2].contains("stop: 'bogus' is not a key"), "{rows:?}");
     // every state of the screen, at every size: no panic, the frame intact
     let mut states = Vec::new();
+    let plain = |c: KeyCode| KeyEvent::new(c, KeyModifiers::NONE);
     for steps in [
         vec![],
-        vec![KeyCode::Enter],
-        vec![KeyCode::Char('a')],
-        vec![KeyCode::Enter, KeyCode::Char('k')],
-        vec![KeyCode::Char('R')],
-        vec![KeyCode::Backspace],
-        vec![KeyCode::End, KeyCode::Backspace],
+        vec![plain(KeyCode::Enter)],
+        vec![plain(KeyCode::Tab)],
+        vec![plain(KeyCode::Enter), plain(KeyCode::Char('k'))],
+        vec![plain(KeyCode::Char('x'))],
+        vec![KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL)],
+        vec![plain(KeyCode::Backspace)],
+        vec![plain(KeyCode::End), plain(KeyCode::Backspace)],
     ] {
         for keys in ["", keys] {
             let mut a = with_keys(sample_app((80, 24)), keys);
             key(&mut a, KeyCode::Char('?'));
             for k in &steps {
-                key(&mut a, *k);
+                a.update(Msg::Key(*k), now());
             }
             assert!(matches!(a.mode, Mode::Keys(_)));
             states.push(a);
