@@ -627,3 +627,89 @@ fn launch_message_file_from_stdin() {
     assert!(child.wait_with_output().unwrap().status.success());
     env.wait_output("fromstdin", "via-stdin-25", secs(10));
 }
+
+/// Titles are unique per group (ungrouped sessions count as one group):
+/// the same title in several groups, addressed as `group/title` (`/title`
+/// when ungrouped); a bare ambiguous title is an error listing them; moves
+/// and group deletions that would put two equal titles in one group are
+/// refused without changing anything.
+#[test]
+fn titles_are_unique_per_group_and_addressed_as_group_slash_title() {
+    let env = Env::new();
+    let work = env.work.to_string_lossy().into_owned();
+    let w = id_of(&env.json(&["add", &work, "-t", "shell", "-g", "work"]));
+    let p = id_of(&env.json(&["add", &work, "-t", "shell", "-g", "play"]));
+    let u = id_of(&env.json(&["add", &work, "-t", "shell"]));
+    let err = env.run_fail(&["add", &work, "-t", "shell", "-g", "work"]);
+    assert!(
+        err.contains("a session titled 'shell' already exists in group 'work'"),
+        "{err}"
+    );
+    let err = env.run_fail(&["add", &work, "-t", "shell"]);
+    assert!(
+        err.contains("a session titled 'shell' already exists among the ungrouped sessions"),
+        "{err}"
+    );
+    // addressing
+    let err = env.run_fail(&["session", "show", "shell"]);
+    assert!(err.contains("'shell' is ambiguous; candidates:"), "{err}");
+    for (id, name) in [(&w, "work/shell"), (&p, "play/shell"), (&u, "/shell")] {
+        assert!(err.contains(&format!("  {}  {name}", &id[..8])), "{err}");
+        assert_eq!(id_of(&env.show(name)), *id, "{name}");
+    }
+    assert_eq!(id_of(&env.show("PLAY/Shell")), p, "case-insensitive");
+    assert_eq!(id_of(&env.show(&w[..8])), w, "an id prefix");
+    // list --json carries the group for scripts
+    let list = env.json(&["list", "--no-refresh"]);
+    let mut seen: Vec<(String, String)> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            (
+                s["group"].as_str().unwrap_or("").to_string(),
+                s["title"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        vec![
+            (String::new(), "shell".to_string()),
+            ("play".into(), "shell".into()),
+            ("work".into(), "shell".into())
+        ]
+    );
+    // rename within a group
+    env.run(&["add", &work, "-t", "docs", "-g", "play"]);
+    let err = env.run_fail(&["rename", "play/docs", "shell"]);
+    assert!(err.contains("already exists in group 'play'"), "{err}");
+    env.run(&["rename", "play/docs", "notes"]);
+    // moves into a group that has the title are refused
+    let err = env.run_fail(&["group", "move", "work/shell", "play"]);
+    assert!(
+        err.contains(
+            "cannot move 'shell': a session titled 'shell' already exists in group 'play'"
+        ),
+        "{err}"
+    );
+    let err = env.run_fail(&["group", "move", "work/shell"]);
+    assert!(err.contains("among the ungrouped sessions"), "{err}");
+    assert_eq!(env.show(&w)["group"], "work");
+    env.run(&["group", "move", "play/notes", "work"]);
+    assert_eq!(env.show("work/notes")["group"], "work");
+    // deleting a group whose sessions would clash when ungrouped
+    let err = env.run_fail(&["group", "rm", "work"]);
+    assert!(
+        err.contains("cannot delete group 'work'") && err.contains("'shell'"),
+        "{err}"
+    );
+    assert_eq!(env.json(&["group", "list"]).as_array().unwrap().len(), 2);
+    assert_eq!(env.show(&w)["group"], "work");
+    env.run(&["rename", "/shell", "old-shell"]);
+    env.run(&["group", "rm", "work"]);
+    assert_eq!(env.show(&w)["group"], Value::Null);
+    assert_eq!(id_of(&env.show("/shell")), w);
+    assert_eq!(id_of(&env.show("notes")), id_of(&env.show("/notes")));
+}

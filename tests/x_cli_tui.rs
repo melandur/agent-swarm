@@ -1263,21 +1263,23 @@ fn lookup_by_id_prefix_tmux_name_title_case_and_whitespace() {
     }
     // a prefix that is not a prefix of the id
     env.run_code(&["session", "show", &id[1..9]], 1);
-    // ambiguity lists every candidate (short id and title) and changes nothing
+    // ambiguity lists every candidate (short id and group/title, `/title`
+    // when ungrouped) and changes nothing
     let b = env.json(&["add", &work, "-t", "ärger café"]);
     let err = env.run_code(&["rm", "ÄRGER CAFÉ"], 1);
     assert!(err.contains("is ambiguous; candidates:"), "{err}");
     assert!(
-        err.contains(&format!("  {}  Ärger Café", &id[..8])),
+        err.contains(&format!("  {}  /Ärger Café", &id[..8])),
         "{err}"
     );
     assert!(
         err.contains(&format!(
-            "  {}  ärger café",
+            "  {}  /ärger café",
             &b["id"].as_str().unwrap()[..8]
         )),
         "{err}"
     );
+    assert_eq!(by("/Ärger Café"), id, "a candidate as listed resolves");
     assert_eq!(env.titles(&[]).len(), 2);
     // an exact title still wins over the case-insensitive match
     assert_eq!(by("Ärger Café"), id);
@@ -4676,6 +4678,58 @@ fn tui_new_session_dialog_reports_errors_in_place_and_creates_unicode_sessions()
     host.keys(&["Escape"]);
     host.wait("dialog closed", |s| !s.contains("New session"));
     assert_eq!(env.titles(&[]).len(), 2);
+    host.quit_and_check_restored();
+}
+
+/// Titles are unique per group: the same title in two groups is listed
+/// twice, and a move or rename that would clash inside one group fails
+/// with the whole message (wrapped) in the open dialog; nothing changes.
+#[test]
+fn tui_move_and_rename_dialogs_show_title_clashes_in_full() {
+    let env = Env::new();
+    let x = env.dir("x");
+    env.run(&["add", &x, "-t", "shell", "-g", "alpha"]);
+    env.run(&["add", &x, "-t", "shell", "-g", "beta"]);
+    env.run(&["add", &x, "-t", "notes", "-g", "beta"]);
+    let host = Host::tui(&env, 120, 30, &[]);
+    host.wait_for("notes");
+    let s = host.capture();
+    assert!(s.matches(" shell").count() >= 2, "{s}");
+    // move alpha's shell (the first session) into beta
+    host.wait_selected("shell");
+    host.keys(&["m"]);
+    host.wait_for("Move to group");
+    host.keys(&["C-u"]);
+    host.text("beta");
+    host.keys(&["Enter"]);
+    host.wait("move clash", |s| {
+        s.contains("cannot move 'shell': a session titled 'shell' already exists")
+            && s.contains("in group 'beta'; rename one of them first")
+            && s.contains("Move to group")
+    });
+    host.keys(&["Escape"]);
+    host.wait("dialog closed", |s| !s.contains("Move to group"));
+    assert_eq!(
+        env.json(&["session", "show", "alpha/shell"])["group"],
+        "alpha"
+    );
+    // rename beta's notes to beta's other title
+    host.select("notes");
+    host.keys(&["R"]);
+    host.wait_for("Rename 'notes'");
+    host.keys(&["C-u"]);
+    host.text("shell");
+    host.keys(&["Enter"]);
+    host.wait("rename clash", |s| {
+        s.contains("a session titled 'shell' already exists in group 'beta'")
+            && s.contains("Rename 'notes'")
+    });
+    host.keys(&["Escape"]);
+    host.wait("dialog closed", |s| !s.contains("Rename 'notes'"));
+    assert_eq!(
+        env.json(&["session", "show", "beta/notes"])["title"],
+        "notes"
+    );
     host.quit_and_check_restored();
 }
 

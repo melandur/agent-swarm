@@ -103,7 +103,8 @@ fn inst(id: &'static str, title: &'static str, dir: &'static str, tool: &'static
     }
 }
 
-/// The synthetic agent-deck sessions: duplicate titles, a parent link,
+/// The synthetic agent-deck sessions: duplicate titles (`shell` in three
+/// groups, `other` twice in one), a parent link,
 /// accounts with and without an agent-swarm counterpart, an archived row,
 /// an unknown tool, a missing directory and an empty title.
 fn fixture_instances() -> Vec<Inst> {
@@ -334,7 +335,15 @@ fn dry_run_writes_nothing_and_reports_the_plan() {
     assert_eq!(s["total"], 11);
     assert_eq!(s["imported"], 8, "{r:#}");
     assert_eq!(s["skipped"], 3, "{r:#}");
-    assert_eq!(entry(&r, "dddd4444-1700000004")["title"], "shell-dddd");
+    assert_eq!(s["renamed"], 0, "{r:#}");
+    // a title is only taken within its group: every "shell" stays "shell"
+    for id in [
+        "cccc3333-1700000003",
+        "dddd4444-1700000004",
+        "eeee5555-1700000005",
+    ] {
+        assert_eq!(entry(&r, id)["title"], "shell", "{id}");
+    }
     assert_eq!(
         entry(&r, "abab7777-1700000007")["reason"],
         "archived in agent-deck (use --include-archived)"
@@ -378,37 +387,41 @@ fn import_maps_sessions_and_is_idempotent() {
     assert!(skipped("acac8888-1700000008").contains("tool 'gemini'"));
     assert!(skipped("adad9999-1700000009").contains("does not exist"));
 
-    // titles: the oldest keeps "shell", later duplicates get the id prefix
+    // titles are agent-deck's: unique per group, so the three "shell"s
+    // (in Work, Play and ungrouped) keep theirs
     let list = env.json(&["list", "--no-refresh"]);
-    let by_title = |t: &str| -> Value {
+    let in_group = |g: Option<&str>, t: &str| -> Value {
         list.as_array()
             .unwrap()
             .iter()
-            .find(|s| s["title"] == t)
+            .find(|s| s["title"] == t && s["group"].as_str() == g)
             .cloned()
-            .unwrap_or_else(|| panic!("no session titled {t}: {list:#}"))
+            .unwrap_or_else(|| panic!("no session titled {t} in {g:?}: {list:#}"))
     };
-    for t in [
-        "api",
-        "worker",
-        "shell",
-        "shell-dddd",
-        "shell-eeee",
-        "other",
-        "misc",
-        "orphan-kid",
+    let by_title = |t: &str| in_group(None, t);
+    let mut tmux = std::collections::HashSet::new();
+    for (g, t) in [
+        (Some("Work/API"), "api"),
+        (Some("Work/API"), "worker"),
+        (Some("Work"), "shell"),
+        (Some("Play"), "shell"),
+        (None, "shell"),
+        (Some("Play"), "other"),
+        (None, "misc"),
+        (None, "orphan-kid"),
     ] {
-        let s = by_title(t);
+        let s = in_group(g, t);
         assert_eq!(s["status"], "stopped", "{s:#}");
         assert_eq!(s["status_detail"], "imported from agent-deck");
         assert_eq!(s["launch_gen"], 0);
         assert!(s["tmux_session"].as_str().unwrap().starts_with("as-"));
+        assert!(tmux.insert(s["tmux_session"].clone()), "{s:#}");
     }
     // an empty agent-deck title falls back to the directory name
     assert_eq!(by_title("misc")["tool"], "shell");
     assert_eq!(list.as_array().unwrap().len(), 8);
 
-    let api = by_title("api");
+    let api = in_group(Some("Work/API"), "api");
     assert_eq!(api["tool"], "claude");
     assert_eq!(api["group"], "Work/API");
     assert_eq!(api["account"], "personal");
@@ -421,7 +434,7 @@ fn import_maps_sessions_and_is_idempotent() {
         env.work.join("api-dir").to_string_lossy().as_ref()
     );
 
-    let worker = by_title("worker");
+    let worker = in_group(Some("Work/API"), "worker");
     assert_eq!(worker["parent_id"], api["id"]);
     // account "work" is not configured: no account, transcript not found
     assert_eq!(worker["account"], Value::Null);
@@ -435,8 +448,8 @@ fn import_maps_sessions_and_is_idempotent() {
     );
 
     // conversation id from session_links
-    assert_eq!(by_title("other")["tool_session_id"], U_OTHER);
-    assert_eq!(by_title("other")["tool_resumable"], true);
+    assert_eq!(in_group(Some("Play"), "other")["tool_session_id"], U_OTHER);
+    assert_eq!(in_group(Some("Play"), "other")["tool_resumable"], true);
     // parent was skipped (unknown tool): imported without a parent
     assert_eq!(by_title("orphan-kid")["parent_id"], Value::Null);
     assert!(
@@ -446,9 +459,18 @@ fn import_maps_sessions_and_is_idempotent() {
             .iter()
             .any(|n| n.as_str().unwrap().contains("not imported"))
     );
-    let shown = env.show("shell-dddd");
+    let shown = env.show("Play/shell");
     assert_eq!(shown["imported_from"], "agent-deck:dddd4444-1700000004");
     assert_eq!(shown["group"], "Play");
+    assert_eq!(
+        env.show("/shell")["imported_from"],
+        "agent-deck:eeee5555-1700000005"
+    );
+    let err = env.run_fail(&["session", "show", "shell"]);
+    assert!(err.contains("'shell' is ambiguous"), "{err}");
+    for q in ["  Work/shell", "  Play/shell", "  /shell"] {
+        assert!(err.contains(q), "{q}: {err}");
+    }
 
     // groups in agent-deck's order; the collapsed one stays collapsed; the
     // empty agent-deck group is not created
@@ -474,10 +496,19 @@ fn import_maps_sessions_and_is_idempotent() {
         8
     );
 
-    // archived sessions on request; they stay archived
+    // archived sessions on request; they stay archived. Its title is taken
+    // in its own group (Play has an older "other"): suffixed.
     let arch = import_json(&env, &deck, &["--include-archived"]);
     assert_eq!(arch["summary"]["imported"], 1, "{arch:#}");
     assert_eq!(entry(&arch, "abab7777-1700000007")["title"], "other-abab");
+    assert!(
+        entry(&arch, "abab7777-1700000007")["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n == "title 'other' is taken in its group; imported as 'other-abab'"),
+        "{arch:#}"
+    );
     assert_eq!(
         env.json(&["list", "--no-refresh"])
             .as_array()
@@ -497,7 +528,7 @@ fn import_maps_sessions_and_is_idempotent() {
     let refreshed = import_json(&env, &deck, &[]);
     let w = entry(&refreshed, "bbbb2222-1700000002");
     assert_eq!(w["action"], "updated", "{w:#}");
-    let worker = env.show("worker");
+    let worker = env.show("Work/API/worker");
     assert_eq!(worker["account"], "work");
     assert_eq!(worker["tool_resumable"], true);
     assert_eq!(refreshed["summary"]["imported"], 0);
@@ -608,4 +639,167 @@ fn imported_claude_session_resumes_its_conversation_but_never_twice() {
     let args = env.fake_args(&wid);
     assert_eq!(args[0], "--session-id");
     assert_ne!(args[1], U_WORKER);
+}
+
+/// Earlier versions kept titles globally unique and suffixed duplicates
+/// (`shell-dddd`, or 8 characters of the id when 4 were taken too). A
+/// re-import renames those back to agent-deck's title when it is free in
+/// the session's group (the oldest first), also a started session (whose
+/// tmux session stays); a title the user chose is never touched.
+#[test]
+fn reimport_renames_old_suffixed_titles_back_and_leaves_user_titles_alone() {
+    let env = Env::with_config(SWARM_ACCOUNTS);
+    let deck = build_deck(&env, "wal");
+    let first = import_json(&env, &deck, &["--include-archived"]);
+    assert_eq!(first["summary"]["imported"], 9, "{first:#}");
+    assert_eq!(env.show("other-abab")["group"], "Play");
+    // what the old importer left: suffixed titles (4 and 8 characters)
+    env.run(&["rename", "Play/shell", "shell-dddd"]);
+    env.run(&["rename", "/shell", "shell-eeee5555"]);
+    env.run(&["rename", "Play/other", "other-ffff"]);
+    // titles the user chose
+    env.run(&["rename", "api", "my-api"]);
+    env.run(&["rename", "Work/shell", "shell-cccc-mine"]);
+    // a suffixed one whose agent-deck title is taken in its group now
+    env.run(&["rename", "worker", "worker-bbbb"]);
+    let work = env.work.to_string_lossy().into_owned();
+    env.run(&["add", &work, "-t", "worker", "-g", "Work/API"]);
+    // a running session is renamed too, and keeps its tmux session
+    let id = env.show("shell-dddd")["id"].as_str().unwrap().to_string();
+    env.run(&["session", "start", &id]);
+    env.wait_status("shell-dddd", "idle", secs(10));
+    let before = env.show(&id);
+    let tmux = before["tmux_session"].as_str().unwrap().to_string();
+    let titles = |env: &Env| -> Vec<(Value, Value)> {
+        let mut v: Vec<(Value, Value)> = env
+            .json(&["list", "--no-refresh", "--all"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| (s["group"].clone(), s["title"].clone()))
+            .collect();
+        v.sort_by_key(|(g, t)| format!("{g}/{t}"));
+        v
+    };
+    let titles_before = titles(&env);
+
+    // a dry run reports the renames and changes nothing
+    let dry = import_json(&env, &deck, &["--dry-run", "--include-archived"]);
+    assert_eq!(dry["summary"]["renamed"], 3, "{dry:#}");
+    let args = import_args(&deck, &["--dry-run", "--include-archived"]);
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let text = env.run(&refs);
+    assert!(
+        text.contains("would rename 3 earlier import(s) back to their agent-deck title:"),
+        "{text}"
+    );
+    for line in [
+        "  shell-dddd -> shell\n",
+        "  shell-eeee5555 -> shell\n",
+        "  other-ffff -> other\n",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    assert_eq!(titles(&env), titles_before);
+
+    let r = import_json(&env, &deck, &["--include-archived"]);
+    let s = &r["summary"];
+    assert_eq!(
+        (&s["imported"], &s["renamed"], &s["skipped"]),
+        (&Value::from(0), &Value::from(3), &Value::from(2)),
+        "{r:#}"
+    );
+    let d = entry(&r, "dddd4444-1700000004");
+    assert_eq!(
+        (&d["title"], &d["renamed_from"]),
+        (&"shell".into(), &"shell-dddd".into())
+    );
+    assert_eq!(d["action"], "updated");
+    assert_eq!(
+        d["reason"],
+        "already imported and started in agent-swarm since; only its title was changed"
+    );
+    let e = entry(&r, "eeee5555-1700000005");
+    assert_eq!(
+        (&e["title"], &e["renamed_from"]),
+        (&"shell".into(), &"shell-eeee5555".into())
+    );
+    // two want "other" in Play: the older agent-deck session gets it
+    let f = entry(&r, "ffff6666-1700000006");
+    assert_eq!(
+        (&f["title"], &f["renamed_from"]),
+        (&"other".into(), &"other-ffff".into())
+    );
+    let ab = entry(&r, "abab7777-1700000007");
+    assert_eq!(
+        (&ab["title"], &ab["renamed_from"]),
+        (&"other-abab".into(), &Value::Null)
+    );
+    assert!(
+        ab["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n == "agent-deck's title 'other' is taken in its group; kept 'other-abab'"),
+        "{ab:#}"
+    );
+    let w = entry(&r, "bbbb2222-1700000002");
+    assert_eq!(
+        (&w["title"], &w["renamed_from"]),
+        (&"worker-bbbb".into(), &Value::Null)
+    );
+    assert!(
+        w["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n == "agent-deck's title 'worker' is taken in its group; kept 'worker-bbbb'"),
+        "{w:#}"
+    );
+    // the user's own titles are left alone
+    for (src, title) in [
+        ("aaaa1111-1700000001", "my-api"),
+        ("cccc3333-1700000003", "shell-cccc-mine"),
+    ] {
+        let x = entry(&r, src);
+        assert_eq!(
+            (&x["title"], &x["renamed_from"]),
+            (&title.into(), &Value::Null)
+        );
+        assert_eq!(
+            env.show(title)["imported_from"],
+            format!("agent-deck:{src}")
+        );
+    }
+    // the running one: same session, same tmux session, still running
+    let after = env.show("Play/shell");
+    assert_eq!(after["id"], before["id"]);
+    assert_eq!(after["tmux_session"], tmux.as_str());
+    assert_eq!(after["status"], "idle");
+    assert!(env.tmux_has(&tmux));
+    assert_eq!(env.db().count_events(&id, "import-rename").unwrap(), 1);
+    assert_eq!(
+        env.show("/shell")["imported_from"],
+        "agent-deck:eeee5555-1700000005"
+    );
+    assert_eq!(
+        env.show("Play/other")["imported_from"],
+        "agent-deck:ffff6666-1700000006"
+    );
+    assert_eq!(
+        env.json(&["list", "--no-refresh", "--all"])
+            .as_array()
+            .unwrap()
+            .len(),
+        10
+    );
+
+    // running it again renames nothing
+    let again = import_json(&env, &deck, &["--include-archived"]);
+    assert_eq!(again["summary"]["renamed"], 0, "{again:#}");
+    assert_eq!(again["summary"]["imported"], 0, "{again:#}");
+    let settled = titles(&env);
+    import_json(&env, &deck, &["--include-archived"]);
+    assert_eq!(titles(&env), settled);
+    env.run(&["session", "stop", &id]);
 }

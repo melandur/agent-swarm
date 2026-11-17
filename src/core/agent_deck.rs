@@ -27,11 +27,20 @@
 //! agent-swarm are refreshed (conversation id, account, activity), others
 //! are left alone.
 //!
-//! Titles stay globally unique in agent-swarm (they are the handles used by
-//! `session send <title>` and by agents). agent-deck allows duplicates, so
-//! the oldest session keeps the title and later ones get `-<first 4 chars of
-//! their agent-deck id>` (8 chars, then `-2`, `-3`, ... if that is taken too):
-//! deterministic, stable across runs, and traceable to the source row.
+//! Titles are unique within a group in agent-swarm, as in agent-deck, so a
+//! session keeps its agent-deck title. Only when that title is already
+//! taken in the same group (by an agent-swarm session, or by an older
+//! agent-deck session of that group: titles go to the oldest first) does it
+//! get `-<first 4 chars of its agent-deck id>` (8 chars, then `-2`, `-3`, ...
+//! if that is taken too): deterministic, stable across runs, and traceable
+//! to the source row.
+//!
+//! Earlier versions kept titles globally unique and suffixed every
+//! duplicate. Running the import again renames such a session back: an
+//! imported session whose title is exactly `<agent-deck title>-<first 4 (or
+//! 8) chars of its id>` gets the agent-deck title, if that is free in its
+//! (current agent-swarm) group. Any other title (a session the user
+//! renamed) is left alone.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -43,7 +52,7 @@ use serde::Serialize;
 
 use crate::core::Context;
 use crate::core::config::Config;
-use crate::core::db::{insert_event_tx, insert_session_tx, title_taken_tx};
+use crate::core::db::{insert_event_tx, insert_session_tx, title_holder_tx};
 use crate::core::error::{Error, Result};
 use crate::core::manager::tmux_name_for;
 use crate::core::model::{Session, Status, StatusSource, Tool};
@@ -420,6 +429,9 @@ pub struct Entry {
     pub action: Action,
     /// agent-swarm title (new or existing).
     pub title: Option<String>,
+    /// The title an earlier import gave it, when this run renamed it back
+    /// to agent-deck's title (see the module docs).
+    pub renamed_from: Option<String>,
     pub session_id: Option<String>,
     pub group: Option<String>,
     pub account: Option<String>,
@@ -439,6 +451,9 @@ pub struct Summary {
     pub updated: usize,
     pub unchanged: usize,
     pub skipped: usize,
+    /// Earlier imports renamed back to their agent-deck title (also counted
+    /// as updated).
+    pub renamed: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -499,22 +514,30 @@ pub fn clean_title(raw: &str) -> Option<String> {
     )
 }
 
-/// Deterministic disambiguation of a taken title (see the module docs).
-pub fn assign_title(base: &str, source_id: &str, taken: &HashSet<String>) -> String {
-    if !taken.contains(base) {
-        return base.to_string();
-    }
+/// `<base>-<first 4 alphanumerics of the id>` and `<base>-<first 8>`
+/// (lowercase; only those the id is long enough for): the suffixed titles
+/// [`assign_title`] tries first.
+pub fn suffixed_titles(base: &str, source_id: &str) -> Vec<String> {
     let tag: String = source_id
         .chars()
         .filter(char::is_ascii_alphanumeric)
         .map(|c| c.to_ascii_lowercase())
         .collect();
-    for len in [4, 8] {
-        if let Some(t) = tag.get(..len) {
-            let candidate = format!("{base}-{t}");
-            if !taken.contains(&candidate) {
-                return candidate;
-            }
+    [4, 8]
+        .into_iter()
+        .filter_map(|len| tag.get(..len).map(|t| format!("{base}-{t}")))
+        .collect()
+}
+
+/// Deterministic disambiguation of a title taken in its group: `taken`
+/// holds the titles of that group (see the module docs).
+pub fn assign_title(base: &str, source_id: &str, taken: &HashSet<String>) -> String {
+    if !taken.contains(base) {
+        return base.to_string();
+    }
+    for candidate in suffixed_titles(base, source_id) {
+        if !taken.contains(&candidate) {
+            return candidate;
         }
     }
     let mut n = 2;
@@ -732,6 +755,7 @@ fn draft(
 struct Existing {
     id: String,
     title: String,
+    group: Option<String>,
     launch_gen: i64,
     account: Option<String>,
     tool: Tool,
@@ -749,7 +773,7 @@ fn existing_imports(conn: &Connection) -> Result<HashMap<String, Existing>> {
     }
     let mut stmt = conn.prepare(
         "SELECT imported_from, id, title, launch_gen, account, tool, tool_session_id, tool_resumable, \
-         last_activity_at FROM sessions WHERE imported_from LIKE 'agent-deck:%'",
+         last_activity_at, group_name FROM sessions WHERE imported_from LIKE 'agent-deck:%'",
     )?;
     let rows = stmt
         .query_map([], |r| {
@@ -760,6 +784,7 @@ fn existing_imports(conn: &Connection) -> Result<HashMap<String, Existing>> {
                 Existing {
                     id: r.get(1)?,
                     title: r.get(2)?,
+                    group: r.get(9)?,
                     launch_gen: r.get(3)?,
                     account: r.get(4)?,
                     tool: Tool::from_stored(&tool),
@@ -773,12 +798,33 @@ fn existing_imports(conn: &Connection) -> Result<HashMap<String, Existing>> {
     Ok(rows)
 }
 
-fn all_titles(conn: &Connection) -> Result<HashSet<String>> {
-    let mut stmt = conn.prepare("SELECT title FROM sessions")?;
+/// Titles in use, per group (`None`: the ungrouped sessions).
+type Taken = HashMap<Option<String>, HashSet<String>>;
+
+fn all_titles(conn: &Connection) -> Result<Taken> {
+    let mut stmt = conn.prepare("SELECT group_name, title FROM sessions")?;
     let rows = stmt
-        .query_map([], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<HashSet<_>>>()?;
-    Ok(rows)
+        .query_map([], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Taken::new();
+    for (group, title) in rows {
+        out.entry(group).or_default().insert(title);
+    }
+    Ok(out)
+}
+
+/// The title a session is imported under before disambiguation: agent-deck's
+/// title, else its directory's name, else `session`.
+fn base_title(d: &Draft) -> String {
+    clean_title(&d.src.title).unwrap_or_else(|| {
+        Path::new(&d.path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .and_then(|n| clean_title(&n))
+            .unwrap_or_else(|| "session".into())
+    })
 }
 
 fn group_exists(conn: &Connection, name: &str) -> Result<bool> {
@@ -795,6 +841,15 @@ struct Refresh {
     last_activity_at: Option<i64>,
 }
 
+/// An earlier import renamed back to its agent-deck title.
+#[derive(Debug, Clone)]
+struct Rename {
+    id: String,
+    group: Option<String>,
+    from: String,
+    to: String,
+}
+
 /// What will be written.
 #[derive(Debug, Default)]
 struct Plan {
@@ -802,6 +857,8 @@ struct Plan {
     /// New sessions with their (optional) parent session id.
     inserts: Vec<(Session, Option<String>, String)>,
     refreshes: Vec<(String, Refresh)>,
+    /// Applied before the inserts.
+    renames: Vec<Rename>,
     /// Groups to create, in agent-deck order: (name, collapsed).
     groups: Vec<(String, bool)>,
 }
@@ -822,22 +879,46 @@ fn plan(
         let (x, y) = (&drafts[*a].src, &drafts[*b].src);
         (x.created_at, &x.id).cmp(&(y.created_at, &y.id))
     });
+    // Earlier imports first: one still carrying the suffix an older
+    // importer added (titles were globally unique then) gets agent-deck's
+    // title back when that is free in its group. Before new sessions are
+    // titled, so those never take it from them.
+    let mut renamed: HashMap<String, String> = HashMap::new();
+    let mut kept: HashMap<String, String> = HashMap::new();
+    for &i in &order {
+        let d = &drafts[i];
+        let Some(ex) = existing.get(&d.src.id) else {
+            continue;
+        };
+        let base = base_title(d);
+        if renamed.contains_key(&ex.id) || !suffixed_titles(&base, &d.src.id).contains(&ex.title) {
+            continue;
+        }
+        let titles = taken.entry(ex.group.clone()).or_default();
+        if titles.contains(&base) {
+            kept.insert(ex.id.clone(), base);
+            continue;
+        }
+        titles.remove(&ex.title);
+        titles.insert(base.clone());
+        renamed.insert(ex.id.clone(), base.clone());
+        out.renames.push(Rename {
+            id: ex.id.clone(),
+            group: ex.group.clone(),
+            from: ex.title.clone(),
+            to: base,
+        });
+    }
     let mut titles: HashMap<usize, String> = HashMap::new();
     let mut new_ids: HashMap<String, String> = HashMap::new();
-    for i in order {
+    for &i in &order {
         let d = &drafts[i];
         if d.skip.is_some() || existing.contains_key(&d.src.id) {
             continue;
         }
-        let base = clean_title(&d.src.title).unwrap_or_else(|| {
-            Path::new(&d.path)
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .and_then(|n| clean_title(&n))
-                .unwrap_or_else(|| "session".into())
-        });
-        let t = assign_title(&base, &d.src.id, &taken);
-        taken.insert(t.clone());
+        let in_group = taken.entry(d.group.clone()).or_default();
+        let t = assign_title(&base_title(d), &d.src.id, in_group);
+        in_group.insert(t.clone());
         titles.insert(i, t);
         new_ids.insert(d.src.id.clone(), uuid::Uuid::new_v4().to_string());
     }
@@ -856,6 +937,7 @@ fn plan(
             source_status: d.src.status.clone(),
             action: Action::Skipped,
             title: None,
+            renamed_from: None,
             session_id: None,
             group: d.group.clone(),
             account: d.account.clone(),
@@ -871,10 +953,17 @@ fn plan(
             e.account = ex.account.clone();
             e.conversation = ex.tool_session_id.clone();
             e.resumable = ex.tool_resumable;
+            // (an id several agent-deck rows share reports it once)
+            let rename = renamed.remove(&ex.id);
             if ex.launch_gen > 0 {
                 e.action = Action::Unchanged;
-                e.reason =
-                    Some("already imported and started in agent-swarm since; left alone".into());
+                e.reason = Some(if rename.is_some() {
+                    "already imported and started in agent-swarm since; only its title was \
+                     changed"
+                        .into()
+                } else {
+                    "already imported and started in agent-swarm since; left alone".into()
+                });
             } else if d.skip.is_some() {
                 e.action = Action::Unchanged;
                 e.reason = Some(format!(
@@ -925,6 +1014,25 @@ fn plan(
                     out.refreshes.push((ex.id.clone(), r));
                 }
             }
+            if let Some(to) = rename {
+                e.notes.insert(
+                    0,
+                    format!(
+                        "renamed from '{}' (an earlier import's suffix) back to agent-deck's title",
+                        ex.title
+                    ),
+                );
+                e.renamed_from = Some(ex.title.clone());
+                e.title = Some(to);
+                if e.action == Action::Unchanged {
+                    e.action = Action::Updated;
+                }
+            } else if let Some(base) = kept.get(&ex.id) {
+                e.notes.push(format!(
+                    "agent-deck's title '{base}' is taken in its group; kept '{}'",
+                    ex.title
+                ));
+            }
             out.entries.push(e);
             continue;
         }
@@ -945,9 +1053,9 @@ fn plan(
             None => e
                 .notes
                 .push(format!("no title in agent-deck; imported as '{title}'")),
-            Some(t) if t != title => e
-                .notes
-                .push(format!("title '{t}' is taken; imported as '{title}'")),
+            Some(t) if t != title => e.notes.push(format!(
+                "title '{t}' is taken in its group; imported as '{title}'"
+            )),
             Some(_) => {}
         }
         let parent = d.src.parent_id.trim();
@@ -1035,12 +1143,32 @@ fn apply(tx: &Transaction<'_>, p: &Plan, now: i64) -> Result<()> {
             params![name, collapsed, now],
         )?;
     }
+    // (planned in this same write transaction: the checks below are a
+    // safety net, never expected to fire)
+    let appeared = |title: &str| {
+        Error::Invalid(format!(
+            "a session titled '{title}' appeared during the import; nothing was imported, run it again"
+        ))
+    };
+    for r in &p.renames {
+        if title_holder_tx(tx, r.group.as_deref(), &r.to)?.is_some() {
+            return Err(appeared(&r.to));
+        }
+        tx.execute(
+            "UPDATE sessions SET title = ?3 WHERE id = ?1 AND title = ?2",
+            params![r.id, r.from, r.to],
+        )?;
+        insert_event_tx(
+            tx,
+            Some(&r.id),
+            "import-rename",
+            Some(&format!("{} -> {}", r.from, r.to)),
+            now,
+        )?;
+    }
     for (s, _, src) in &p.inserts {
-        if title_taken_tx(tx, &s.title)? {
-            return Err(Error::Invalid(format!(
-                "a session titled '{}' appeared during the import; nothing was imported, run it again",
-                s.title
-            )));
+        if title_holder_tx(tx, s.group.as_deref(), &s.title)?.is_some() {
+            return Err(appeared(&s.title));
         }
         insert_session_tx(tx, s)?;
         tx.execute(
@@ -1263,6 +1391,7 @@ pub fn import(ctx: &Context, opts: &ImportOptions) -> Result<ImportReport> {
 
     let mut summary = Summary {
         total: plan.entries.len(),
+        renamed: plan.renames.len(),
         ..Summary::default()
     };
     for e in &plan.entries {
@@ -1275,10 +1404,12 @@ pub fn import(ctx: &Context, opts: &ImportOptions) -> Result<ImportReport> {
     }
     if !opts.dry_run {
         log::info!(
-            "agent-deck import from {}: {} imported, {} updated, {} unchanged, {} skipped",
+            "agent-deck import from {}: {} imported, {} updated ({} renamed back), {} unchanged, \
+             {} skipped",
             opts.db_path.display(),
             summary.imported,
             summary.updated,
+            summary.renamed,
             summary.unchanged,
             summary.skipped
         );
@@ -1367,6 +1498,13 @@ mod tests {
         taken.insert("shell-1a2bc3d4".into());
         assert_eq!(assign_title("shell", "1a2bc3d4-1794", &taken), "shell-2");
         assert_eq!(assign_title("shell", "-", &taken), "shell-2");
+        // the forms a re-import recognises (and renames back)
+        assert_eq!(
+            suffixed_titles("shell", "1A2B-c3d4-1794"),
+            vec!["shell-1a2b", "shell-1a2bc3d4"]
+        );
+        assert_eq!(suffixed_titles("shell", "ab-cd-e"), vec!["shell-abcd"]);
+        assert!(suffixed_titles("shell", "abc").is_empty());
 
         let groups = vec![
             DeckGroup {

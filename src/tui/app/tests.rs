@@ -157,6 +157,20 @@ impl H {
         }
     }
 
+    /// Move down until the session titled `title` is selected.
+    fn select_title(&mut self, title: &str) {
+        for _ in 0..self.app.rows.len() {
+            self.key('k');
+        }
+        for _ in 0..self.app.rows.len() {
+            if self.selected() == title {
+                return;
+            }
+            self.key('j');
+        }
+        panic!("cannot select {title}: {:?}", self.titles());
+    }
+
     fn titles(&self) -> Vec<String> {
         self.app
             .rows
@@ -744,6 +758,54 @@ fn rename_dialog() {
             .text
             .contains("already exists")
     );
+}
+
+/// Titles are unique per group: a move into a group that has the title, or
+/// a rename to a title the group has, fails in the core and the error stays
+/// in the open dialog (typing clears it).
+#[test]
+fn title_clashes_are_shown_in_the_move_and_rename_dialogs() {
+    let mut h = H::new(
+        vec![
+            sess("a", "shell", Some("work"), Status::Idle),
+            sess("b", "shell", Some("play"), Status::Idle),
+            sess("c", "docs", Some("work"), Status::Idle),
+        ],
+        vec![group("work"), group("play")],
+    );
+    let clash = "cannot move 'shell': a session titled 'shell' already exists in group 'play'; \
+                 rename one of them first";
+    let open_error = |h: &H| match &h.app.mode {
+        Mode::Dialog(Dialog::Move(p) | Dialog::Rename(p)) => (p.error.clone(), p.busy),
+        m => panic!("dialog closed: {m:?}"),
+    };
+    h.select_title("shell");
+    h.key('m');
+    h.ctrl('u');
+    h.typ("play");
+    let fx = h.code(KeyCode::Enter);
+    assert_eq!(
+        runs(&fx),
+        vec![&Action::Move {
+            id: "a".into(),
+            group: Some("play".into())
+        }]
+    );
+    h.done(req_of(&fx), Err(clash.into()));
+    assert_eq!(open_error(&h), (Some(clash.to_string()), None));
+    assert!(h.app.flash.is_none(), "shown in the dialog, not flashed");
+    h.key('x');
+    assert_eq!(open_error(&h).0, None);
+    h.code(KeyCode::Esc);
+
+    h.select_title("docs");
+    h.key('R');
+    h.ctrl('u');
+    h.typ("shell");
+    let fx = h.code(KeyCode::Enter);
+    let taken = "a session titled 'shell' already exists in group 'work'";
+    h.done(req_of(&fx), Err(taken.into()));
+    assert_eq!(open_error(&h), (Some(taken.to_string()), None));
 }
 
 #[test]

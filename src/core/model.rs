@@ -237,6 +237,13 @@ impl Session {
     pub fn launch_open(&self) -> bool {
         self.launch_gen > self.ended_gen
     }
+
+    /// `<group>/<title>`, or `/<title>` for an ungrouped session: titles
+    /// are unique within a group, so this names one session (see
+    /// [`crate::core::manager::resolve_in`]).
+    pub fn qualified_title(&self) -> String {
+        format!("{}/{}", self.group.as_deref().unwrap_or(""), self.title)
+    }
 }
 
 /// A session group (flat names; a `/` may be used as a visual hierarchy).

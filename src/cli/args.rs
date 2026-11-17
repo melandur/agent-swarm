@@ -41,7 +41,7 @@ pub enum Cmd {
     Status(StatusArgs),
     /// Remove a session (kills its tmux session, deletes its runtime files).
     Rm {
-        /// Session id, id prefix or title.
+        /// Session id, id prefix, title or group/title.
         target: String,
         /// Remove even if it is running.
         #[arg(short, long)]
@@ -49,7 +49,7 @@ pub enum Cmd {
     },
     /// Rename a session.
     Rename {
-        /// Session id, id prefix or title.
+        /// Session id, id prefix, title or group/title.
         target: String,
         /// New title.
         title: String,
@@ -124,7 +124,7 @@ pub struct AddArgs {
     /// Account ([accounts.<name>]) for claude sessions.
     #[arg(long)]
     pub account: Option<String>,
-    /// Parent session (id, id prefix or title). Defaults to the current session.
+    /// Parent session (id, id prefix, title or group/title). Defaults to the current session.
     #[arg(long, conflicts_with = "no_parent")]
     pub parent: Option<String>,
     /// Do not link to the current session as parent.
@@ -301,7 +301,8 @@ pub enum GroupCmd {
     List,
     /// Create a group.
     Add { name: String },
-    /// Delete a group (its sessions become ungrouped).
+    /// Delete a group (its sessions become ungrouped; refused if that would
+    /// give two ungrouped sessions the same title).
     Rm { name: String },
     /// Move a session into a group (omit the group to ungroup).
     Move {

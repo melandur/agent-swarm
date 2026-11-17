@@ -537,7 +537,7 @@ fn a_v2_database_is_read_by_doctor_and_upgraded_by_the_next_command() {
     );
     // any other command migrates, keeping every row
     let list = env.json(&["list"]);
-    assert_eq!(version(), agent_swarm::core::db::SCHEMA_VERSION); // v2 -> current (v4)
+    assert_eq!(version(), agent_swarm::core::db::SCHEMA_VERSION); // v2 -> current (v5)
     assert_eq!(list.as_array().unwrap().len(), 2);
     let idle = env.show("was-idle");
     assert_eq!(idle["status"], "stopped");
@@ -595,4 +595,85 @@ fn restarting_the_only_dead_session_keeps_the_server_in_its_scope() {
         cg.contains("/agent-swarm-tmux-"),
         "server outside its scope: {cg}"
     );
+}
+
+/// Titles are unique per group only: two sessions titled `shell` in two
+/// groups start side by side, each in its own tmux session (named after
+/// its id, never its title) with its own runtime files, and are addressed
+/// as `group/title`; the bare title is ambiguous and starts nothing.
+#[test]
+fn same_titled_sessions_in_two_groups_run_side_by_side() {
+    let env = Env::new();
+    let work = env.work.to_string_lossy().into_owned();
+    let mut ids = Vec::new();
+    for g in ["alpha", "beta"] {
+        let s = env.json(&["add", &work, "-t", "shell", "-g", g, "-c", "claude"]);
+        ids.push(s["id"].as_str().unwrap().to_string());
+    }
+    let err = env.run_fail(&["session", "start", "shell"]);
+    assert!(err.contains("'shell' is ambiguous"), "{err}");
+    assert!(
+        err.contains(&format!("  {}  alpha/shell", &ids[0][..8]))
+            && err.contains(&format!("  {}  beta/shell", &ids[1][..8])),
+        "{err}"
+    );
+    assert!(
+        !env.tmux(&["list-sessions"]).status.success(),
+        "nothing ran"
+    );
+
+    env.run(&["session", "start", "alpha/shell"]);
+    env.run(&["session", "start", "beta/shell"]);
+    let wait_idle = |q: &str| {
+        let deadline = Instant::now() + secs(15);
+        loop {
+            let s = env.show(q);
+            if s["status"] == "idle" {
+                return s;
+            }
+            assert!(Instant::now() < deadline, "{q} not idle: {s:#}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let a = wait_idle("alpha/shell");
+    let b = wait_idle("beta/shell");
+    assert_eq!(
+        (a["id"].as_str(), b["id"].as_str()),
+        (Some(&*ids[0]), Some(&*ids[1]))
+    );
+    let (ta, tb) = (
+        a["tmux_session"].as_str().unwrap(),
+        b["tmux_session"].as_str().unwrap(),
+    );
+    assert_ne!(ta, tb);
+    assert!(ta.starts_with("as-") && tb.starts_with("as-"));
+    assert!(env.tmux_has(ta) && env.tmux_has(tb));
+    // runtime files and conversations are per session id
+    for id in &ids {
+        let rt = env.data_dir().join("runtime").join(id);
+        assert!(
+            rt.join("claude-settings-1.json").is_file(),
+            "{}",
+            rt.display()
+        );
+    }
+    let (fa, fb) = (env.fake_args(&ids[0]), env.fake_args(&ids[1]));
+    assert_eq!(
+        (fa[0].as_str(), fb[0].as_str()),
+        ("--session-id", "--session-id")
+    );
+    assert_ne!(fa[1], fb[1], "one conversation each");
+    // each is reached by group/title
+    env.run(&["session", "send", "alpha/shell", "hello-alpha"]);
+    env.run(&["session", "send", "beta/shell", "hello-beta"]);
+    let out_a = env.wait_output("alpha/shell", "got: hello-alpha", secs(10));
+    let out_b = env.wait_output("beta/shell", "got: hello-beta", secs(10));
+    assert!(!out_a.contains("hello-beta") && !out_b.contains("hello-alpha"));
+    // renaming one keeps its tmux session
+    env.run(&["rename", "beta/shell", "other"]);
+    assert_eq!(env.show("beta/other")["tmux_session"], tb);
+    assert!(env.tmux_has(tb));
+    env.run(&["session", "stop", "shell"]); // unique again
+    env.run(&["session", "stop", "beta/other"]);
+    assert!(!env.tmux_has(ta) && !env.tmux_has(tb));
 }

@@ -1,8 +1,8 @@
 //! High-level session operations — the API front ends (CLI, TUI) use.
 //!
 //! All methods live on [`Context`]. Methods taking `id` expect an exact
-//! session id; use [`Context::resolve`] to turn user input (id, id prefix or
-//! title) into a [`Session`] first.
+//! session id; use [`Context::resolve`] to turn user input (id, id prefix,
+//! title or `group/title`) into a [`Session`] first.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -55,14 +55,15 @@ pub fn capture_tmux(tmux: &Tmux, tmux_name: &str, lines: usize, escapes: bool) -
 pub struct NewSession {
     /// Working directory (must exist; `~` is expanded).
     pub path: PathBuf,
-    /// Defaults to the directory name (de-duplicated with `-2`, `-3`, ...).
+    /// Defaults to the directory name (de-duplicated within the group with
+    /// `-2`, `-3`, ...).
     pub title: Option<String>,
     pub group: Option<String>,
     /// "claude", "shell" or a configured tool; defaults to `default_tool`.
     pub tool: Option<String>,
     /// Defaults to `default_account` for claude sessions.
     pub account: Option<String>,
-    /// Parent session (id, id prefix or title). When `None` and
+    /// Parent session (id, id prefix, title or `group/title`). When `None` and
     /// `no_parent` is false, the current session (`$AGENT_SWARM_SESSION_ID`)
     /// becomes the parent.
     pub parent: Option<String>,
@@ -161,9 +162,16 @@ pub fn normalize_group(g: &str) -> &str {
     g.trim()
 }
 
-/// Pure session lookup: exact id, exact tmux session name, exact title,
-/// unique id prefix, then case-insensitive title. Ambiguity is an error
-/// listing the candidates.
+/// Pure session lookup: exact id or tmux session name; then the exact
+/// title, `<group>/<title>` or (ungrouped) `/<title>`; then a unique id
+/// prefix; then the same names case-insensitively. Titles are unique only
+/// within a group, so a bare title can match several sessions: that, like
+/// any ambiguity, is an error listing the candidates as `<group>/<title>`
+/// with their short ids (never one picked silently). Titles and groups may
+/// contain `/`: every way of reading the query counts, so `a/b/c` names
+/// title `c` in group `a/b`, title `b/c` in group `a`, or the title
+/// `a/b/c` itself; more than one of them is ambiguous (the id always
+/// works).
 pub fn resolve_in(sessions: &[Session], query: &str) -> Result<Session> {
     let q = query.trim();
     if q.is_empty() {
@@ -177,7 +185,7 @@ pub fn resolve_in(sessions: &[Session], query: &str) -> Result<Session> {
                 query: q.to_string(),
                 candidates: matches
                     .iter()
-                    .map(|s| (s.id.clone(), s.title.clone()))
+                    .map(|s| (s.id.clone(), s.qualified_title()))
                     .collect(),
             })),
         }
@@ -185,7 +193,12 @@ pub fn resolve_in(sessions: &[Session], query: &str) -> Result<Session> {
     if let Some(s) = sessions.iter().find(|s| s.id == q || s.tmux_session == q) {
         return Ok(s.clone());
     }
-    if let Some(r) = pick(sessions.iter().filter(|s| s.title == q).collect()) {
+    if let Some(r) = pick(
+        sessions
+            .iter()
+            .filter(|s| s.title == q || s.qualified_title() == q)
+            .collect(),
+    ) {
         return r;
     }
     // An id prefix needs a few characters: `rm -f 3` must not hit whichever
@@ -201,10 +214,11 @@ pub fn resolve_in(sessions: &[Session], query: &str) -> Result<Session> {
             return r;
         }
     }
+    let lq = q.to_lowercase();
     if let Some(r) = pick(
         sessions
             .iter()
-            .filter(|s| s.title.to_lowercase() == q.to_lowercase())
+            .filter(|s| s.title.to_lowercase() == lq || s.qualified_title().to_lowercase() == lq)
             .collect(),
     ) {
         return r;
@@ -335,7 +349,8 @@ impl Context {
             .ok_or_else(|| Error::SessionNotFound(id.to_string()))
     }
 
-    /// Resolve user input (id, id prefix, tmux name or title).
+    /// Resolve user input (id, id prefix, tmux name, title or `group/title`;
+    /// see [`resolve_in`]).
     pub fn resolve(&self, query: &str) -> Result<Session> {
         resolve_in(&self.db.list_sessions(true)?, query)
     }
@@ -426,9 +441,10 @@ impl Context {
                 .filter(|id| all.iter().any(|s| &s.id == id)),
             (None, true) => None,
         };
-        // The title is checked (and, when defaulted, de-duplicated) inside
-        // the insert transaction; a unique index backs it up, so two
-        // concurrent adds can never end up with the same title.
+        // The title is checked (and, when defaulted, de-duplicated) within
+        // its group inside the insert transaction; a unique index backs it
+        // up, so two concurrent adds can never end up with the same title
+        // in one group.
         let (title, dedupe) = match &req.title {
             Some(t) => (validate_title(t)?, false),
             None => {
@@ -1017,8 +1033,9 @@ impl Context {
         Ok(())
     }
 
-    /// Rename / regroup / (un)archive. A title used by another session is an
-    /// "already exists" error (checked atomically by the database).
+    /// Rename / regroup / (un)archive. A title another session of the same
+    /// group uses is an "already exists" error, also when moving into a
+    /// group (checked atomically by the database).
     pub fn update_session(&self, id: &str, u: SessionUpdate) -> Result<Session> {
         let s = self.get_session(id)?;
         if let Some(t) = u.title {
@@ -1320,7 +1337,8 @@ impl Context {
     }
 
     /// Delete a group; its sessions become ungrouped. The name is trimmed
-    /// like [`Context::add_group`] trims it.
+    /// like [`Context::add_group`] trims it. Refused when one of its titles
+    /// is already used by an ungrouped session.
     pub fn remove_group(&self, name: &str) -> Result<()> {
         let n = normalize_group(name);
         if self.db.delete_group(n)? {
@@ -1431,6 +1449,204 @@ pub(crate) mod tests {
             resolve_in(&all, "beta"),
             Err(Error::Ambiguous { .. })
         ));
+    }
+
+    fn grouped(id: &str, title: &str, group: Option<&str>) -> Session {
+        let mut s = sample(id, title);
+        s.group = group.map(str::to_string);
+        s.tmux_session = tmux_name_for(id);
+        s
+    }
+
+    #[test]
+    fn resolve_by_group_and_title() {
+        let w = grouped(
+            "aaaa0001-0000-4000-8000-000000000000",
+            "shell",
+            Some("work"),
+        );
+        let p = grouped(
+            "bbbb0002-0000-4000-8000-000000000000",
+            "shell",
+            Some("play"),
+        );
+        let u = grouped("cccc0003-0000-4000-8000-000000000000", "shell", None);
+        let d = grouped("dddd0004-0000-4000-8000-000000000000", "docs", Some("play"));
+        let all = vec![w.clone(), p.clone(), u.clone(), d.clone()];
+        let id = |q: &str| resolve_in(&all, q).map(|s| s.id);
+        // a bare title resolves when exactly one session has it
+        assert_eq!(id("docs").unwrap(), d.id);
+        assert_eq!(id("DOCS").unwrap(), d.id);
+        // group/title, and /title for the ungrouped one
+        assert_eq!(id("work/shell").unwrap(), w.id);
+        assert_eq!(id("play/shell").unwrap(), p.id);
+        assert_eq!(id("/shell").unwrap(), u.id);
+        assert_eq!(id(" play/docs ").unwrap(), d.id);
+        // case-insensitive like a bare title
+        assert_eq!(id("WORK/Shell").unwrap(), w.id);
+        assert!(matches!(id("work/docs"), Err(Error::SessionNotFound(_))));
+        assert!(matches!(
+            id("nowhere/shell"),
+            Err(Error::SessionNotFound(_))
+        ));
+        // an ambiguous bare title lists group/title and short ids
+        let err = resolve_in(&all, "shell").unwrap_err();
+        match &err {
+            Error::Ambiguous { candidates, .. } => {
+                let names: Vec<&str> = candidates.iter().map(|(_, t)| t.as_str()).collect();
+                assert_eq!(names, vec!["work/shell", "play/shell", "/shell"]);
+            }
+            other => panic!("expected ambiguity, got {other:?}"),
+        }
+        assert_eq!(
+            err.to_string(),
+            "'shell' is ambiguous; candidates:\n  aaaa0001  work/shell\n  bbbb0002  play/shell\n  \
+             cccc0003  /shell"
+        );
+        assert!(matches!(id("SHELL"), Err(Error::Ambiguous { .. })));
+        // ids, prefixes and tmux names still work as before
+        assert_eq!(id(&w.id).unwrap(), w.id);
+        assert_eq!(id("bbbb").unwrap(), p.id);
+        assert_eq!(id(&u.tmux_session).unwrap(), u.id);
+    }
+
+    #[test]
+    fn resolve_titles_and_groups_containing_slashes() {
+        // group "a/b" + title "c", group "a" + title "b/c", ungrouped "a/b/c"
+        let x = grouped("aaaa0001-0000-4000-8000-000000000000", "c", Some("a/b"));
+        let y = grouped("bbbb0002-0000-4000-8000-000000000000", "b/c", Some("a"));
+        let z = grouped("cccc0003-0000-4000-8000-000000000000", "a/b/c", None);
+        let all = vec![x.clone(), y.clone(), z.clone()];
+        let id = |q: &str| resolve_in(&all, q).map(|s| s.id);
+        // every reading of "a/b/c" matches one session: ambiguous
+        match resolve_in(&all, "a/b/c") {
+            Err(Error::Ambiguous { candidates, .. }) => assert_eq!(candidates.len(), 3),
+            other => panic!("expected ambiguity, got {other:?}"),
+        }
+        // the bare title "b/c" is y's title only; "c" is x's only
+        assert_eq!(id("b/c").unwrap(), y.id);
+        assert_eq!(id("c").unwrap(), x.id);
+        // a leading slash means ungrouped
+        assert_eq!(id("/a/b/c").unwrap(), z.id);
+        // alone, each reading resolves
+        assert_eq!(
+            resolve_in(std::slice::from_ref(&x), "a/b/c").unwrap().id,
+            x.id
+        );
+        assert_eq!(
+            resolve_in(std::slice::from_ref(&y), "a/b/c").unwrap().id,
+            y.id
+        );
+        assert_eq!(
+            resolve_in(std::slice::from_ref(&z), "a/b/c").unwrap().id,
+            z.id
+        );
+    }
+
+    #[test]
+    fn an_id_prefix_still_beats_a_case_insensitive_title() {
+        // as before: exact title, then id prefix, then case-insensitive
+        let a = grouped("beef0001-0000-4000-8000-000000000000", "x", Some("g"));
+        let b = grouped("cccc0002-0000-4000-8000-000000000000", "BEEF", Some("g"));
+        let c = grouped("dddd0003-0000-4000-8000-000000000000", "beef", Some("h"));
+        let all = vec![a.clone(), b.clone(), c.clone()];
+        assert_eq!(resolve_in(&all, "beef").unwrap().id, c.id, "exact title");
+        assert_eq!(resolve_in(&all, "Beef").unwrap().id, a.id, "id prefix");
+        assert_eq!(resolve_in(&all, "g/BEEF").unwrap().id, b.id);
+        assert_eq!(resolve_in(&all, "h/beef").unwrap().id, c.id);
+    }
+
+    #[test]
+    fn same_title_in_two_groups_through_the_context() {
+        let (dir, ctx) = test_ctx();
+        let new = |title: &str, group: Option<&str>| {
+            ctx.add_session(NewSession {
+                path: dir.path().to_path_buf(),
+                title: Some(title.into()),
+                group: group.map(str::to_string),
+                no_parent: true,
+                ..NewSession::default()
+            })
+        };
+        let a = new("shell", Some("a")).unwrap();
+        let b = new("shell", Some("b")).unwrap();
+        let u = new("shell", None).unwrap();
+        assert_ne!(a.tmux_session, b.tmux_session);
+        assert_ne!(a.tmux_session, u.tmux_session);
+        let e = new("shell", Some("a")).unwrap_err().to_string();
+        assert_eq!(e, "a session titled 'shell' already exists in group 'a'");
+        let e = new("shell", None).unwrap_err().to_string();
+        assert!(e.contains("among the ungrouped sessions"), "{e}");
+        // a parent named by group/title
+        let kid = ctx
+            .add_session(NewSession {
+                path: dir.path().to_path_buf(),
+                title: Some("kid".into()),
+                parent: Some("b/shell".into()),
+                ..NewSession::default()
+            })
+            .unwrap();
+        assert_eq!(kid.parent_id.as_deref(), Some(b.id.as_str()));
+        let e = ctx
+            .add_session(NewSession {
+                path: dir.path().to_path_buf(),
+                parent: Some("shell".into()),
+                ..NewSession::default()
+            })
+            .unwrap_err();
+        assert!(matches!(e, Error::Ambiguous { .. }), "{e}");
+        // defaulted titles are de-duplicated within the group only
+        let work = dir.path().join("proj");
+        std::fs::create_dir(&work).unwrap();
+        let mut titles = Vec::new();
+        for g in [Some("a"), Some("b"), Some("a")] {
+            let s = ctx
+                .add_session(NewSession {
+                    path: work.clone(),
+                    group: g.map(str::to_string),
+                    no_parent: true,
+                    ..NewSession::default()
+                })
+                .unwrap();
+            titles.push(s.title);
+        }
+        assert_eq!(titles, vec!["proj", "proj", "proj-2"]);
+        // rename and move are checked against the session's (target) group
+        let e = ctx.rename_session(&kid.id, "shell").unwrap_err();
+        assert!(
+            e.to_string().contains("among the ungrouped sessions"),
+            "{e}"
+        );
+        let kid = ctx.move_session(&kid.id, Some("c")).unwrap();
+        assert_eq!(ctx.rename_session(&kid.id, "shell").unwrap().title, "shell");
+        let e = ctx
+            .move_session(&kid.id, Some("a"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.starts_with("cannot move 'shell'"), "{e}");
+        assert!(e.contains("in group 'a'"), "{e}");
+        assert_eq!(
+            ctx.get_session(&kid.id).unwrap().group.as_deref(),
+            Some("c")
+        );
+        let e = ctx.move_session(&kid.id, None).unwrap_err().to_string();
+        assert!(e.contains("among the ungrouped sessions"), "{e}");
+        // deleting a group whose titles clash with ungrouped ones is refused
+        let e = ctx.remove_group("c").unwrap_err().to_string();
+        assert!(
+            e.contains("cannot delete group 'c'") && e.contains("'shell'"),
+            "{e}"
+        );
+        assert_eq!(
+            ctx.get_session(&kid.id).unwrap().group.as_deref(),
+            Some("c")
+        );
+        ctx.rename_session(&kid.id, "kid").unwrap();
+        ctx.remove_group("c").unwrap();
+        assert_eq!(ctx.get_session(&kid.id).unwrap().group, None);
+        assert_eq!(ctx.resolve("/kid").unwrap().id, kid.id);
+        assert_eq!(ctx.resolve("a/shell").unwrap().id, a.id);
+        assert_eq!(ctx.resolve("/shell").unwrap().id, u.id);
     }
 
     #[test]

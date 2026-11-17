@@ -1024,6 +1024,79 @@ mod tests {
         assert!(perform(&ctx, Action::Stop(id)).is_err());
     }
 
+    /// Titles are unique per group: the dialogs' actions succeed for the
+    /// same title in another group and fail with errors naming the group.
+    #[test]
+    fn title_clash_errors_reach_the_dialogs() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = dir.path().join("work");
+        std::fs::create_dir(&work).unwrap();
+        let paths = crate::core::paths::Paths::under(dir.path());
+        let mut config = crate::core::config::Config::default();
+        config.tmux.socket_name = format!("agent-swarm-tui-unit-{}", std::process::id());
+        config.default_tool = "shell".into();
+        let ctx = Context::from_parts(paths, config).unwrap();
+        let add = |title: &str, group: Option<&str>| {
+            perform(
+                &ctx,
+                Action::Add(crate::tui::app::AddRequest {
+                    path: work.to_string_lossy().into_owned(),
+                    title: Some(title.into()),
+                    group: group.map(str::to_string),
+                    tool: "shell".into(),
+                    account: None,
+                    start: false,
+                    parent: None,
+                }),
+            )
+        };
+        let a = add("shell", Some("a")).unwrap().select.unwrap();
+        let b = add("shell", Some("b")).unwrap().select.unwrap();
+        let u = add("shell", None).unwrap().select.unwrap();
+        assert_eq!(
+            add("shell", Some("a")).unwrap_err().to_string(),
+            "a session titled 'shell' already exists in group 'a'"
+        );
+        let moved = |id: &str, group: Option<&str>| {
+            perform(
+                &ctx,
+                Action::Move {
+                    id: id.into(),
+                    group: group.map(str::to_string),
+                },
+            )
+        };
+        let e = moved(&a, Some("b")).unwrap_err().to_string();
+        assert!(
+            e.contains("cannot move 'shell'") && e.contains("in group 'b'"),
+            "{e}"
+        );
+        let e = moved(&b, None).unwrap_err().to_string();
+        assert!(e.contains("among the ungrouped sessions"), "{e}");
+        let ok = perform(
+            &ctx,
+            Action::Rename {
+                id: u.clone(),
+                title: "solo".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(ok.message.as_deref(), Some("renamed to solo"));
+        let e = perform(
+            &ctx,
+            Action::Rename {
+                id: u,
+                title: "shell".into(),
+            },
+        );
+        assert!(e.is_ok(), "'shell' is free among the ungrouped again");
+        let e = perform(&ctx, Action::DeleteGroup("a".into()))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("cannot delete group 'a'"), "{e}");
+        assert_eq!(ctx.list_groups().unwrap().len(), 2);
+    }
+
     #[test]
     fn input_events_are_translated() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};

@@ -891,11 +891,22 @@ fn v1_store_with_duplicate_titles_migrates_through_v2_to_v3_keeping_every_row() 
     assert!(groups.iter().any(|g| g.name == "work" && g.collapsed));
     assert!(db.last_deaths().unwrap().is_empty());
 
-    // the constraints of the new schema hold
-    let err = db.insert_session(&sample("x1", "dup")).unwrap_err();
+    // the constraints of the new schema hold: titles are unique within a
+    // group (d1 "dup" and d2 "dup [d2]" are in work, d3 is ungrouped)
+    let mut x1 = sample("x1", "dup");
+    x1.group = Some("work".into());
+    let err = db.insert_session(&x1).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("a session titled 'dup' already exists in group 'work'"),
+        "{err}"
+    );
+    let err = db.rename_session("d2", "dup").unwrap_err();
     assert!(err.to_string().contains("already exists"), "{err}");
-    let err = db.rename_session("d3", "dup [d2]").unwrap_err();
-    assert!(err.to_string().contains("already exists"), "{err}");
+    // ... and the same title in another group is fine (v5)
+    assert!(db.rename_session("d3", "dup [d2]").unwrap());
+    assert!(db.insert_session(&sample("x0", "dup")).is_ok());
+    assert_eq!(db.get_session("x0").unwrap().unwrap().group, None);
     let fk: Vec<String> = db
         .conn()
         .prepare("PRAGMA foreign_key_check")
@@ -955,7 +966,14 @@ fn v1_store_is_read_as_is_by_doctor_and_dry_run_import_and_upgraded_by_list() {
     let deck = env.path("deck/state.db");
     {
         let c = deck_db(&deck, "delete", DECK_SCHEMA);
-        deck_instance(&c, "aaaa0001", "dup", &env.dir("p"), &[]);
+        // ungrouped, like the v1 rows: the title is taken in its group
+        deck_instance(
+            &c,
+            "aaaa0001",
+            "dup",
+            &env.dir("p"),
+            &[("group_path", tv(""))],
+        );
     }
     let r = env.import_json(&deck, &["--dry-run"]);
     assert_eq!(r["summary"]["imported"], 1);
@@ -1022,11 +1040,16 @@ fn every_schema_version_reopens_idempotently() {
             assert_eq!(mode, "wal", "v{version}");
         }
         assert_eq!(dump(&p), first, "re-opening a v{version} store changed it");
+        // titles are unique per group (v5): one index, the global one gone
         let indexes = first
             .iter()
-            .filter(|l| l.starts_with("index sessions_title:"))
+            .filter(|l| l.starts_with("index sessions_group_title:"))
             .count();
         assert_eq!(indexes, 1, "v{version}: {first:#?}");
+        assert!(
+            !first.iter().any(|l| l.starts_with("index sessions_title:")),
+            "v{version}: {first:#?}"
+        );
         assert!(
             first.iter().any(|l| l.starts_with("table session_deaths:")),
             "v{version}"
@@ -3272,8 +3295,17 @@ fn a_thousand_row_agent_deck_imports_quickly_and_idempotently() {
 
     let rows = imported_rows(&env);
     assert_eq!(rows.len(), expect_imported);
-    let titles: HashSet<&str> = rows.values().map(|(_, _, t)| t.as_str()).collect();
-    assert_eq!(titles.len(), rows.len(), "duplicate titles");
+    // titles are unique within each group, and agent-deck's titles are
+    // kept across groups (25 titles over 41 groups)
+    let all = env.db().list_sessions(true).unwrap();
+    assert_eq!(all.len(), rows.len());
+    let pairs: HashSet<(Option<&str>, &str)> = all
+        .iter()
+        .map(|s| (s.group.as_deref(), s.title.as_str()))
+        .collect();
+    assert_eq!(pairs.len(), all.len(), "duplicate titles within a group");
+    let plain_t1 = all.iter().filter(|s| s.title == "t1").count();
+    assert!(plain_t1 > 1, "'t1' kept in {plain_t1} groups");
     for i in (4..N).step_by(4) {
         let (child, parent) = (id(i), id(i / 2));
         let Some((_, parent_id, _)) = rows.get(&child) else {
@@ -3353,8 +3385,9 @@ fn titles_by_source(r: &Value) -> BTreeMap<String, String> {
 fn long_title_collision_chains_resolve_deterministically() {
     let run_once = || -> (Env, Value) {
         let env = Env::new();
+        // in the group the agent-deck sessions land in (my-sessions)
         for t in ["shell", "shell-2", "shell-abcd"] {
-            env.add(t, &[]);
+            env.add(t, &["-g", "my-sessions"]);
         }
         let deck = collision_deck(&env);
         let r = env.import_json(&deck, &[]);
@@ -3385,6 +3418,9 @@ fn long_title_collision_chains_resolve_deterministically() {
     env.ok(&["rename", "shell-5", "renamed-by-user"]);
     let again = env.import_json(&collision_deck_path(&env), &[]);
     assert_eq!(again["summary"]["imported"], 0);
+    // "shell" is the user's own session: the suffixed ones are not renamed
+    assert_eq!(again["summary"]["renamed"], 0);
+    assert!(has_note(entry(&again, &sid(0)), "is taken in its group"));
     assert_eq!(entry(&again, &sid(3))["title"], "renamed-by-user");
     let mut want = map.clone();
     want.insert(sid(3), "renamed-by-user".into());
@@ -3680,8 +3716,17 @@ fn concurrent_imports_and_conflicting_adds_never_duplicate_anything() {
         let mut c = env.cmd();
         c.args(["--json", "import", "agent-deck", "--from", &deck_s]);
         running.push(("import", spawn(c, None)));
+        // into the group the imported sessions land in: titles are unique
+        // per group, so that is where they compete
         let mut c = env.cmd();
-        c.args(["add", &work, "-t", &format!("t{}", i % 6)]);
+        c.args([
+            "add",
+            &work,
+            "-g",
+            "my-sessions",
+            "-t",
+            &format!("t{}", i % 6),
+        ]);
         running.push(("add", spawn(c, None)));
     }
     for (kind, r) in running {
@@ -3700,6 +3745,10 @@ fn concurrent_imports_and_conflicting_adds_never_duplicate_anything() {
         "a source row was imported twice or not at all"
     );
     let all = env.db().list_sessions(true).unwrap();
+    assert!(
+        all.iter()
+            .all(|s| s.group.as_deref() == Some("my-sessions"))
+    );
     let titles: HashSet<&str> = all.iter().map(|s| s.title.as_str()).collect();
     assert_eq!(titles.len(), all.len(), "duplicate titles");
     let again = env.import_json(&deck, &[]);

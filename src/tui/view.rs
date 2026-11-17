@@ -724,7 +724,9 @@ fn input_spans(input: &TextInput, w: usize, focused: bool) -> (Vec<Span<'static>
 
 fn render_new(app: &App, f: &mut Frame<'_>, area: Rect, form: &NewForm) {
     let w = 76u16.min(area.width);
-    let r = centered(area, w, 11);
+    let error = error_lines(form.error.as_ref(), w);
+    let extra = u16::try_from(error.len().saturating_sub(1)).unwrap_or(u16::MAX);
+    let r = centered(area, w, 11u16.saturating_add(extra));
     let title = match &form.parent {
         Some((_, p)) => format!(
             "New child of '{}'",
@@ -814,8 +816,8 @@ fn render_new(app: &App, f: &mut Frame<'_>, area: Rect, form: &NewForm) {
         lines.push(Line::from(spans));
     }
     lines.push(Line::from(""));
-    if let Some(e) = &form.error {
-        lines.push(Line::styled(e.clone(), Style::new().fg(Color::Red)));
+    if !error.is_empty() {
+        lines.extend(error);
     } else if form.busy.is_some() {
         lines.push(Line::styled("creating…", theme::busy()));
     } else {
@@ -833,9 +835,23 @@ fn render_new(app: &App, f: &mut Frame<'_>, area: Rect, form: &NewForm) {
     }
 }
 
+/// A dialog's error message, wrapped to the dialog's inner width `w` (the
+/// dialog grows by the extra lines: an error such as "a session titled
+/// '…' already exists in group '…'" must be readable in full).
+fn error_lines(error: Option<&String>, w: u16) -> Vec<Line<'static>> {
+    error.map_or_else(Vec::new, |e| {
+        wrap(
+            &[Line::styled(e.clone(), Style::new().fg(Color::Red))],
+            usize::from(w.saturating_sub(2)).max(1),
+        )
+    })
+}
+
 fn render_prompt(f: &mut Frame<'_>, area: Rect, p: &Prompt, title: &str, label: &str, hint: &str) {
     let w = 64u16.min(area.width);
-    let r = centered(area, w, 6);
+    let error = error_lines(p.error.as_ref(), w);
+    let extra = u16::try_from(error.len().saturating_sub(1)).unwrap_or(u16::MAX);
+    let r = centered(area, w, 6u16.saturating_add(extra));
     let full_title = format!("{title} '{}'", p.session_title);
     let t = truncate(&full_title, usize::from(w.saturating_sub(6))).into_owned();
     let inner = popup(f, r, &t, theme::ACCENT);
@@ -850,16 +866,15 @@ fn render_prompt(f: &mut Frame<'_>, area: Rect, p: &Prompt, title: &str, label: 
     let (spans, c) = input_spans(&p.input, field_w, focused);
     let mut first = vec![Span::styled(label_txt.clone(), theme::key())];
     first.extend(spans);
-    let status = match (&p.error, p.busy) {
-        (Some(e), _) => Line::styled(e.clone(), Style::new().fg(Color::Red)),
-        (None, Some(_)) => Line::styled("saving…", theme::busy()),
-        _ => Line::from(""),
-    };
-    let lines = vec![
-        Line::from(first),
-        status,
-        Line::styled(hint.to_string(), theme::secondary()),
-    ];
+    let mut lines = vec![Line::from(first)];
+    if !error.is_empty() {
+        lines.extend(error);
+    } else if p.busy.is_some() {
+        lines.push(Line::styled("saving…", theme::busy()));
+    } else {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::styled(hint.to_string(), theme::secondary()));
     f.render_widget(Paragraph::new(lines), inner);
     if focused {
         let x = inner.x + u16::try_from(width(&label_txt) + c).unwrap_or(0);

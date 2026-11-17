@@ -312,6 +312,18 @@ pub fn import_report(r: &ImportReport, config_file: &std::path::Path) -> String 
         s.total,
         r.groups_created.len()
     ));
+    if s.renamed > 0 {
+        out.push_str(&format!(
+            "{} {} earlier import(s) back to their agent-deck title:\n",
+            if r.dry_run { "would rename" } else { "renamed" },
+            s.renamed
+        ));
+        for e in &r.entries {
+            if let (Some(from), Some(to)) = (&e.renamed_from, &e.title) {
+                out.push_str(&format!("  {} -> {}\n", clean(from), clean(to)));
+            }
+        }
+    }
     if let Some(t) = &r.accounts_toml {
         out.push_str(&format!(
             "\nagent-deck account profiles missing from {} (add them, then import again):\n{t}",

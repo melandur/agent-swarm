@@ -154,6 +154,15 @@ const MIGRATIONS: &[&str] = &[
     ALTER TABLE sessions ADD COLUMN launch_pane_pid INTEGER;
     ALTER TABLE sessions ADD COLUMN launch_pane_start INTEGER;
     "#,
+    // v5: titles are unique within a group, not globally (agent-deck has a
+    // `shell` in many groups); "no group" counts as one group. Every v4
+    // store satisfies the new index (its titles were globally unique), so
+    // no row is touched.
+    r#"
+    DROP INDEX IF EXISTS sessions_title;
+    CREATE UNIQUE INDEX IF NOT EXISTS sessions_group_title
+        ON sessions(COALESCE(group_name, ''), title);
+    "#,
 ];
 
 /// Longest session title, in characters.
@@ -406,20 +415,41 @@ fn restrict_files(path: &Path) {
     }
 }
 
-/// True when `e` is a UNIQUE constraint failure on `column` (e.g.
-/// `sessions.title`).
-pub fn is_unique_violation(e: &Error, column: &str) -> bool {
+/// True when `e` is a UNIQUE constraint failure naming `what`: a column
+/// (`sessions.tmux_session`) or an expression index (`sessions_group_title`).
+pub fn is_unique_violation(e: &Error, what: &str) -> bool {
     matches!(
         e,
         Error::Db(rusqlite::Error::SqliteFailure(f, Some(msg)))
-            if f.code == rusqlite::ErrorCode::ConstraintViolation && msg.contains(column)
+            if f.code == rusqlite::ErrorCode::ConstraintViolation && msg.contains(what)
     )
 }
 
+/// The index that keeps titles unique within a group (schema v5).
+const TITLE_INDEX: &str = "sessions_group_title";
+
+/// "where" a title is taken: `in group 'g'` or `among the ungrouped
+/// sessions`.
+fn group_phrase(group: Option<&str>) -> String {
+    match group {
+        Some(g) => format!("in group '{g}'"),
+        None => "among the ungrouped sessions".to_string(),
+    }
+}
+
+/// The user-facing error for a title already used in `group` (`None`:
+/// the ungrouped sessions, which count as one group).
+pub fn title_taken_error(title: &str, group: Option<&str>) -> Error {
+    Error::Invalid(format!(
+        "a session titled '{title}' already exists {}",
+        group_phrase(group)
+    ))
+}
+
 /// Turn a unique-title violation into the user-facing "already exists" error.
-fn title_conflict(e: Error, title: &str) -> Error {
-    if is_unique_violation(&e, "sessions.title") {
-        Error::Invalid(format!("a session titled '{title}' already exists"))
+fn title_conflict(e: Error, title: &str, group: Option<&str>) -> Error {
+    if is_unique_violation(&e, TITLE_INDEX) {
+        title_taken_error(title, group)
     } else {
         e
     }
@@ -649,34 +679,34 @@ impl Db {
 
     // ----- sessions -------------------------------------------------------
 
-    /// Insert a session row. A taken title is an [`Error::Invalid`] ("already
-    /// exists"); uniqueness is enforced by the database, so this is atomic.
+    /// Insert a session row. A title taken in its group is an
+    /// [`Error::Invalid`] ("already exists"); uniqueness is enforced by the
+    /// database, so this is atomic.
     pub fn insert_session(&self, s: &Session) -> Result<()> {
         self.write(|tx| insert_session_tx(tx, s))
-            .map_err(|e| title_conflict(e, &s.title))
+            .map_err(|e| title_conflict(e, &s.title, s.group.as_deref()))
     }
 
     /// Insert a session, choosing its title atomically: the check and the
     /// insert run in one `BEGIN IMMEDIATE` transaction. When the title is
-    /// taken, `dedupe` picks `<title>-2`, `<title>-3`, ...; otherwise it is an
-    /// "already exists" error. Returns the session as stored.
+    /// taken in the session's group, `dedupe` picks `<title>-2`, `<title>-3`,
+    /// ...; otherwise it is an "already exists" error. Returns the session
+    /// as stored.
     pub fn insert_session_titled(&self, mut s: Session, dedupe: bool) -> Result<Session> {
         let requested = s.title.clone();
+        let group = s.group.clone();
         self.write(|tx| {
             let mut n = 2;
-            while title_taken_tx(tx, &s.title)? {
+            while title_holder_tx(tx, s.group.as_deref(), &s.title)?.is_some() {
                 if !dedupe {
-                    return Err(Error::Invalid(format!(
-                        "a session titled '{}' already exists",
-                        s.title
-                    )));
+                    return Err(title_taken_error(&s.title, s.group.as_deref()));
                 }
                 s.title = with_suffix(&requested, &format!("-{n}"), MAX_TITLE_CHARS);
                 n += 1;
             }
             insert_session_tx(tx, &s)
         })
-        .map_err(|e| title_conflict(e, &requested))?;
+        .map_err(|e| title_conflict(e, &requested, group.as_deref()))?;
         Ok(s)
     }
 
@@ -752,21 +782,39 @@ impl Db {
         })
     }
 
-    /// Rename; a title used by another session is an "already exists" error
-    /// (enforced by the unique index, so it cannot race).
+    /// Rename; a title another session of the same group uses is an
+    /// "already exists" error (checked inside the write transaction and
+    /// backed by the unique index, so it cannot race).
     pub fn rename_session(&self, id: &str, title: &str) -> Result<bool> {
         self.write(|tx| {
+            let Some((_, group)) = title_and_group_tx(tx, id)? else {
+                return Ok(false);
+            };
+            if title_holder_tx(tx, group.as_deref(), title)?.is_some_and(|h| h != id) {
+                return Err(title_taken_error(title, group.as_deref()));
+            }
             Ok(tx.execute(
                 "UPDATE sessions SET title = ?2 WHERE id = ?1",
                 params![id, title],
             )? > 0)
         })
-        .map_err(|e| title_conflict(e, title))
     }
 
     /// Move a session into `group` (created if missing) or out of any group.
+    /// Refused when the target group (or the ungrouped sessions) already
+    /// has a session with this title: nothing is changed then.
     pub fn set_session_group(&self, id: &str, group: Option<&str>, now: i64) -> Result<bool> {
         self.write(|tx| {
+            let Some((title, _)) = title_and_group_tx(tx, id)? else {
+                return Ok(false);
+            };
+            if title_holder_tx(tx, group, &title)?.is_some_and(|h| h != id) {
+                return Err(Error::Invalid(format!(
+                    "cannot move '{title}': a session titled '{title}' already exists {}; \
+                     rename one of them first",
+                    group_phrase(group)
+                )));
+            }
             if let Some(g) = group {
                 ensure_group_tx(tx, g, now)?;
             }
@@ -1096,9 +1144,30 @@ impl Db {
     }
 
     /// Delete a group; its sessions become ungrouped. Returns false if the
-    /// group did not exist.
+    /// group did not exist. Refused (nothing changes) when one of its
+    /// sessions has a title an ungrouped session already uses: the
+    /// ungrouped sessions count as one group, where titles are unique too.
     pub fn delete_group(&self, name: &str) -> Result<bool> {
-        self.write(|tx| Ok(tx.execute("DELETE FROM groups WHERE name = ?1", [name])? > 0))
+        self.write(|tx| {
+            let clashes: Vec<String> = tx
+                .prepare(
+                    "SELECT s.title FROM sessions s JOIN sessions u \
+                     ON u.group_name IS NULL AND u.title = s.title \
+                     WHERE s.group_name = ?1 ORDER BY s.title",
+                )?
+                .query_map([name], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            if !clashes.is_empty() {
+                let list: Vec<String> = clashes.iter().map(|t| format!("'{t}'")).collect();
+                return Err(Error::Invalid(format!(
+                    "cannot delete group '{name}': its sessions would become ungrouped, but \
+                     ungrouped sessions already use the title(s) {}; rename or move those \
+                     sessions first",
+                    list.join(", ")
+                )));
+            }
+            Ok(tx.execute("DELETE FROM groups WHERE name = ?1", [name])? > 0)
+        })
     }
 
     pub fn set_group_collapsed(&self, name: &str, collapsed: bool) -> Result<bool> {
@@ -1474,11 +1543,28 @@ pub(crate) fn set_launch_unit_tx(
     Ok(())
 }
 
-/// Whether a session already uses exactly this title.
-pub(crate) fn title_taken_tx(conn: &Connection, title: &str) -> Result<bool> {
+/// The id of the session that uses exactly this title in `group` (`None`:
+/// among the ungrouped sessions), if any.
+pub(crate) fn title_holder_tx(
+    conn: &Connection,
+    group: Option<&str>,
+    title: &str,
+) -> Result<Option<String>> {
     Ok(conn
-        .prepare_cached("SELECT 1 FROM sessions WHERE title = ?1")?
-        .exists([title])?)
+        .prepare_cached(
+            "SELECT id FROM sessions WHERE COALESCE(group_name, '') = COALESCE(?1, '') \
+             AND title = ?2",
+        )?
+        .query_row(params![group, title], |r| r.get(0))
+        .optional()?)
+}
+
+/// A session's title and group (None if there is no such session).
+fn title_and_group_tx(conn: &Connection, id: &str) -> Result<Option<(String, Option<String>)>> {
+    Ok(conn
+        .prepare_cached("SELECT title, group_name FROM sessions WHERE id = ?1")?
+        .query_row([id], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?)
 }
 
 /// Insert a session row (creating its group) and log a `created` event.
@@ -1833,7 +1919,7 @@ pub(crate) mod tests {
             assert!(ro.last_deaths().unwrap().is_empty());
         }
         let db = Db::open(&p).unwrap();
-        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION); // v2 -> current (v4)
+        assert_eq!(db.schema_version().unwrap(), SCHEMA_VERSION); // v2 -> current (v5)
         assert!(db.has_deaths());
         let all = db.list_sessions(true).unwrap();
         let after: Vec<(String, String, String, i64, i64)> = {
@@ -2136,6 +2222,288 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("already exists"), "{err}");
         let err = db.rename_session("a3", "dup").unwrap_err();
         assert!(err.to_string().contains("already exists"), "{err}");
+    }
+
+    /// Every row of every table (and every index), as text.
+    fn dump_all(conn: &Connection) -> Vec<String> {
+        let mut out = Vec::new();
+        let objects: Vec<(String, String, Option<String>)> = conn
+            .prepare("SELECT type, name, sql FROM sqlite_master ORDER BY type, name")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        for (kind, name, sql) in objects {
+            out.push(format!("{kind} {name}: {}", sql.unwrap_or_default()));
+            if kind != "table" {
+                continue;
+            }
+            let mut st = conn
+                .prepare(&format!("SELECT * FROM \"{name}\" ORDER BY rowid"))
+                .unwrap();
+            let n = st.column_count();
+            let rows: Vec<String> = st
+                .query_map([], |r| {
+                    let mut v = Vec::new();
+                    for i in 0..n {
+                        v.push(format!("{:?}", r.get::<_, rusqlite::types::Value>(i)?));
+                    }
+                    Ok(v.join("|"))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            out.extend(rows.into_iter().map(|r| format!("  {name}: {r}")));
+        }
+        out
+    }
+
+    /// A schema-v4 database as the previous release left it: globally
+    /// unique titles, sessions in two groups and ungrouped, imported, live,
+    /// archived, with inbox items, events, a death record and meta.
+    fn v4_fixture(p: &Path) {
+        let conn = Connection::open(p).unwrap();
+        for sql in &MIGRATIONS[..4] {
+            conn.execute_batch(sql).unwrap();
+        }
+        conn.pragma_update(None, "user_version", 4).unwrap();
+        conn.execute_batch(
+            "INSERT INTO groups(name, sort_order, collapsed, created_at) VALUES \
+             ('work', 1, 1, 5), ('play', 2, 0, 6);",
+        )
+        .unwrap();
+        type Row<'a> = (&'a str, &'a str, Option<&'a str>, &'a str, Option<&'a str>);
+        let rows: [Row<'_>; 5] = [
+            ("w1", "shell", Some("work"), "idle", None),
+            (
+                "p1",
+                "shell-dddd",
+                Some("play"),
+                "stopped",
+                Some("agent-deck:dddd"),
+            ),
+            ("u1", "shell-eeee", None, "stopped", Some("agent-deck:eeee")),
+            ("p2", "docs", Some("play"), "running", None),
+            ("u2", "alpha", None, "error", None),
+        ];
+        for (id, title, group, status, imported) in rows {
+            conn.execute(
+                "INSERT INTO sessions (id, title, path, group_name, tool, status, status_source, \
+                 status_updated_at, tmux_session, created_at, launch_gen, desired_running, \
+                 ended_gen, imported_from, launch_pane_id) \
+                 VALUES (?1, ?2, '/tmp', ?3, 'shell', ?4, 'tmux', 7, 'as-' || ?1, 3, 2, 1, 1, ?5, \
+                 '%' || ?1)",
+                params![id, title, group, status, imported],
+            )
+            .unwrap();
+        }
+        conn.execute_batch(
+            "UPDATE sessions SET archived_at = 99 WHERE id = 'u2';
+             INSERT INTO inbox(session_id, from_session_id, kind, body, created_at, notice)
+                 VALUES ('w1', 'p2', 'done', 'b', 1, 'n');
+             INSERT INTO events(session_id, kind, detail, created_at) VALUES ('w1', 'x', 'y', 1);
+             INSERT INTO session_deaths(session_id, launch_gen, cause, detected_at, summary)
+                 VALUES ('u2', 2, 'exit_code', 5, 'exit 1');
+             INSERT INTO meta(key, value) VALUES ('last_gc_at', '42');",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn v4_database_migrates_to_v5_keeping_every_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("v4.db");
+        v4_fixture(&p);
+        let rows = |dump: &[String]| -> Vec<String> {
+            dump.iter()
+                .filter(|l| l.starts_with("  "))
+                .cloned()
+                .collect()
+        };
+        let before = dump_all(&Connection::open(&p).unwrap());
+        assert!(
+            before
+                .iter()
+                .any(|l| l.starts_with("index sessions_title:"))
+        );
+        // doctor reads v4 as is
+        {
+            let ro = Db::open_read_only(&p).unwrap();
+            assert_eq!(ro.schema(), 4);
+            assert_eq!(ro.list_sessions(true).unwrap().len(), 5);
+        }
+        let db = Db::open(&p).unwrap();
+        assert_eq!(db.schema_version().unwrap(), 5);
+        let after = dump_all(db.conn());
+        assert_eq!(rows(&after), rows(&before), "no row may change");
+        assert!(!after.iter().any(|l| l.starts_with("index sessions_title:")));
+        assert!(
+            after
+                .iter()
+                .any(|l| l.starts_with("index sessions_group_title:")
+                    && l.contains("COALESCE(group_name, '')")),
+            "{after:#?}"
+        );
+        assert_eq!(db.quick_check().unwrap(), "ok");
+        // the old suffixed title can now go back to "shell" in its group,
+        // but "shell" stays unique within work
+        assert!(db.rename_session("p1", "shell").unwrap());
+        assert!(db.rename_session("u1", "shell").unwrap());
+        let err = db.insert_session(&{
+            let mut s = sample("w2", "shell");
+            s.group = Some("work".into());
+            s
+        });
+        assert!(
+            err.unwrap_err()
+                .to_string()
+                .contains("a session titled 'shell' already exists in group 'work'")
+        );
+        // re-opening (and re-running the v5 statements) changes nothing
+        drop(db);
+        let first = dump_all(&Connection::open(&p).unwrap());
+        drop(Db::open(&p).unwrap());
+        let c = Connection::open(&p).unwrap();
+        c.execute_batch(MIGRATIONS[4]).unwrap();
+        assert_eq!(dump_all(&c), first);
+    }
+
+    #[test]
+    fn a_failing_v5_migration_leaves_the_v4_store_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("v4.db");
+        v4_fixture(&p);
+        // a table squatting on the new index's name makes the step fail
+        // after the old index was dropped: all of it must roll back
+        Connection::open(&p)
+            .unwrap()
+            .execute_batch("CREATE TABLE sessions_group_title (x);")
+            .unwrap();
+        let before = dump_all(&Connection::open(&p).unwrap());
+        assert!(Db::open(&p).is_err());
+        let c = Connection::open(&p).unwrap();
+        assert_eq!(dump_all(&c), before);
+        let v: i64 = c
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(v, 4);
+    }
+
+    fn in_group(id: &str, title: &str, group: Option<&str>) -> Session {
+        let mut s = sample(id, title);
+        s.group = group.map(str::to_string);
+        s
+    }
+
+    #[test]
+    fn titles_are_unique_per_group() {
+        let db = Db::open_in_memory().unwrap();
+        for (id, g) in [("a", Some("a")), ("b", Some("b")), ("u", None)] {
+            db.insert_session(&in_group(id, "shell", g)).unwrap();
+        }
+        let msg = |r: Result<()>| r.unwrap_err().to_string();
+        assert_eq!(
+            msg(db.insert_session(&in_group("a2", "shell", Some("a")))),
+            "a session titled 'shell' already exists in group 'a'"
+        );
+        assert_eq!(
+            msg(db.insert_session(&in_group("u2", "shell", None))),
+            "a session titled 'shell' already exists among the ungrouped sessions"
+        );
+        // de-duplication of defaulted titles looks at the group only
+        let t = db
+            .insert_session_titled(in_group("c", "shell", Some("c")), true)
+            .unwrap();
+        assert_eq!(t.title, "shell");
+        let t = db
+            .insert_session_titled(in_group("c2", "shell", Some("c")), true)
+            .unwrap();
+        assert_eq!(t.title, "shell-2");
+        let e = db
+            .insert_session_titled(in_group("c3", "shell", Some("c")), false)
+            .unwrap_err();
+        assert!(e.to_string().contains("in group 'c'"), "{e}");
+
+        // rename: free in its group is fine, taken in its group is refused
+        db.insert_session(&in_group("a3", "docs", Some("a")))
+            .unwrap();
+        db.insert_session(&in_group("u3", "docs", None)).unwrap();
+        let e = db.rename_session("a3", "shell").unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "a session titled 'shell' already exists in group 'a'"
+        );
+        let e = db.rename_session("u3", "shell").unwrap_err();
+        assert!(
+            e.to_string().contains("among the ungrouped sessions"),
+            "{e}"
+        );
+        assert!(db.rename_session("a", "shell").unwrap(), "its own title");
+        assert!(db.rename_session("a3", "docs-a").unwrap());
+        assert!(!db.rename_session("nope", "x").unwrap());
+
+        // move: refused when the target group (or ungrouped) has the title
+        let e = db.set_session_group("a", Some("b"), 1).unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "cannot move 'shell': a session titled 'shell' already exists in group 'b'; \
+             rename one of them first"
+        );
+        let e = db.set_session_group("a", None, 1).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("already exists among the ungrouped sessions"),
+            "{e}"
+        );
+        let e = db.set_session_group("b", Some("c"), 1).unwrap_err();
+        assert!(e.to_string().contains("in group 'c'"), "{e}");
+        assert_eq!(
+            db.get_session("a").unwrap().unwrap().group.as_deref(),
+            Some("a")
+        );
+        // into its own group, or a group without that title: fine
+        assert!(db.set_session_group("a", Some("a"), 1).unwrap());
+        assert!(db.set_session_group("a3", Some("b"), 1).unwrap());
+        assert!(db.set_session_group("u3", Some("new"), 1).unwrap());
+        assert!(db.group_exists("new").unwrap());
+        assert!(db.set_session_group("u3", None, 1).unwrap());
+    }
+
+    #[test]
+    fn deleting_a_group_never_merges_two_titles_into_the_ungrouped_sessions() {
+        let db = Db::open_in_memory().unwrap();
+        for (id, title, g) in [
+            ("w1", "shell", Some("work")),
+            ("w2", "docs", Some("work")),
+            ("w3", "api", Some("work")),
+            ("u1", "shell", None),
+            ("u2", "docs", None),
+        ] {
+            db.insert_session(&in_group(id, title, g)).unwrap();
+        }
+        db.set_archived("u2", Some(5)).unwrap(); // archived sessions count too
+        let before = db.list_sessions(true).unwrap();
+        let e = db.delete_group("work").unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "cannot delete group 'work': its sessions would become ungrouped, but ungrouped \
+             sessions already use the title(s) 'docs', 'shell'; rename or move those sessions \
+             first"
+        );
+        assert!(db.group_exists("work").unwrap());
+        assert_eq!(db.list_sessions(true).unwrap(), before, "nothing changed");
+        db.rename_session("u1", "shell-u").unwrap();
+        db.rename_session("w2", "docs-w").unwrap();
+        assert!(db.delete_group("work").unwrap());
+        let groups: Vec<Option<String>> = db
+            .list_sessions(true)
+            .unwrap()
+            .into_iter()
+            .map(|s| s.group)
+            .collect();
+        assert!(groups.iter().all(Option::is_none), "{groups:?}");
+        assert!(!db.delete_group("work").unwrap());
     }
 
     #[test]

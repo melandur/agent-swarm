@@ -340,6 +340,52 @@ fn narrow_terminals_drop_the_preview() {
     assert!(!s.contains("PREVIEW") && !s.contains('┬'), "{s}");
 }
 
+/// A long error (a title clash in a group) wraps inside the move, rename
+/// and new-session dialogs instead of being cut at the dialog's edge.
+#[test]
+fn dialog_errors_wrap_and_are_shown_in_full() {
+    use crate::tui::app::{ActionOutcome, Effect};
+    let clash = "cannot move 'shell': a session titled 'shell' already exists in group \
+                 'a-rather-long-group-name'; rename one of them first";
+    for (open, w) in [('m', 64u16), ('R', 64), ('n', 76)] {
+        let mut app = sample_app((100, 30));
+        key(&mut app, KeyCode::Char(open));
+        // (the new-session dialog needs a path, which it has from the cwd)
+        let fx = app.update(
+            Msg::Key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)),
+            now(),
+        );
+        assert!(fx.is_empty());
+        let fx = app.update(
+            Msg::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            now(),
+        );
+        let req = fx
+            .iter()
+            .find_map(|e| match e {
+                Effect::Run(r) => Some(r.req),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("{open}: no action ran"));
+        app.update(
+            Msg::ActionDone(ActionOutcome {
+                req,
+                result: Err(clash.into()),
+            }),
+            now(),
+        );
+        let s = screen(&draw(&app, 100, 30));
+        let lines = error_lines(Some(&clash.to_string()), w);
+        assert!(lines.len() > 1, "{open}: the message should need wrapping");
+        for l in &lines {
+            let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
+            assert!(s.contains(text.trim()), "{open}: {text:?} missing:\n{s}");
+        }
+        // the hint line below the error is still there
+        assert!(s.contains("Esc cancel"), "{open}:\n{s}");
+    }
+}
+
 #[test]
 fn dialogs_and_overlays_render() {
     let mut app = sample_app((100, 30));

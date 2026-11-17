@@ -232,27 +232,40 @@ Notes:
 
 `--json` is a global flag. List-style and lookup commands print JSON with it.
 
+Titles are unique **within a group** (exact match), like in agent-deck:
+`work` and `play` can each have a `shell`. Ungrouped sessions count as one
+group. The database enforces it with a unique index, so two concurrent
+`add`s can never end up with the same title in one group: with an explicit
+`-t` one of them fails with "already exists in group 'work'", with a
+defaulted title the second gets `name-2`. Moving a session into a group
+that already has its title (or out of its group, when an ungrouped session
+has it) is refused, and so is `group rm` when one of the group's titles is
+already used by an ungrouped session; rename one of the two first.
+
 Sessions can be named by full id, a unique id prefix (at least 4
 characters, so `rm -f 3` cannot hit whichever id starts with `3`), their
-tmux session name, or their title (exact match first, then
-case-insensitive). Ambiguous input is an error that lists the candidates.
-
-Titles are unique (exact match). The database enforces it with a unique
-index, so two concurrent `add`s can never end up with the same title: with
-an explicit `-t` one of them fails with "already exists", with a defaulted
-title the second gets `name-2`.
+tmux session name, their title, or `group/title` (`/title` for an
+ungrouped session). In that order: id or tmux name; then an exact title
+or `group/title`; then an id prefix; then a title or `group/title`
+case-insensitively. A bare title works when exactly one session has it;
+otherwise, like any ambiguous input, it is an error that lists the
+candidates as `group/title` with their short ids, and nothing is done.
+Titles and group names may contain `/`: every way of splitting the query
+counts (`a/b/c` is title `c` in group `a/b`, title `b/c` in group `a`, or
+the title `a/b/c`), and more than one match is ambiguous; the id always
+works. `list --json` has `id`, `title` and `group` for scripts.
 
 Running `agent-swarm` without a subcommand opens the [TUI](#the-tui);
 `agent-swarm -g <group>` opens it scoped to one group.
 
 | Command | What it does |
 |---|---|
-| `add <path> [-t title] [-g group] [-c tool] [--account a] [--parent s \| --no-parent]` | Register a session (not started). The title defaults to the directory name (`name-2`, ... if taken). The parent defaults to the current session (`$AGENT_SWARM_SESSION_ID`). |
+| `add <path> [-t title] [-g group] [-c tool] [--account a] [--parent s \| --no-parent]` | Register a session (not started). The title defaults to the directory name (`name-2`, ... if taken in the group). The parent defaults to the current session (`$AGENT_SWARM_SESSION_ID`). |
 | `launch <path> [add options] [-m msg \| --message-file f] [--wait-secs 30]` | add + start. With a message (it may start with `-`, e.g. a markdown list): waits until the session is ready (claude: first hook event), then sends it. If it is not ready in time, the message is **not** sent and the exit code is 1. |
 | `list` / `ls [-a\|--all \| --archived] [-g group] [--no-refresh]` | Runs one status pass, then prints the sessions. Archived sessions are hidden unless `--all` (everything) or `--archived` (only archived). The REASON column says why a stopped/error session is down (`clean exit`, `exit 1, fast`, `SIGKILL`, `server exit`, `reboot`, `by user`, ...); `--json` adds `reason` and `last_death`. Titles are aligned by display width (CJK titles line up). |
 | `status [--no-refresh]` | Counts by status (archived sessions excluded). |
 | `rm <s> [-f]` | Kill the tmux session, delete runtime files, delete the row. A running session needs `-f`. |
-| `rename <s> <title>` | Rename. |
+| `rename <s> <title>` | Rename (refused if the session's group already has that title). |
 | `session start <s>` | Start a stopped session. Claude resumes its conversation when one exists. The session is now meant to be running (`recover` brings it back after a server exit). |
 | `session stop <s>` | Kill the tmux session and mark it `stopped`. It is no longer meant to be running. |
 | `session restart <s>` | Stop if running, then start (claude: `--resume`). |
@@ -264,7 +277,7 @@ Running `agent-swarm` without a subcommand opens the [TUI](#the-tui);
 | `session children [s]` | Child sessions (default: of the current session). |
 | `session ack <s>` | Mark a finished turn as seen (`waiting` → `idle`). |
 | `session archive <s> [--stop]` / `session unarchive <s>` | Archive: hidden from `list`/`status`, skipped by status passes, never recovered, cannot be started until unarchived. A running session needs `--stop`. Archiving runs a status pass first, so an end that happened before is recorded (and its dead pane reaped); like `start`, it refuses when tmux cannot be asked. |
-| `group list \| add <g> \| rm <g> \| move <s> [g]` | Groups. `rm` ungroups the group's sessions. `move` without a group ungroups. Names are trimmed everywhere (`add`, `rm`, `move`, `list -g`, `recover -g`, the TUI's `-g`) and are at most 100 bytes. |
+| `group list \| add <g> \| rm <g> \| move <s> [g]` | Groups. `rm` ungroups the group's sessions (refused if an ungrouped session already has one of their titles). `move` without a group ungroups; a move into a group that already has the title is refused. Names are trimmed everywhere (`add`, `rm`, `move`, `list -g`, `recover -g`, the TUI's `-g`) and are at most 100 bytes. |
 | `inbox drain [s]` / `inbox peek [s]` | Child→parent events (default: the current session's inbox). `drain` deletes them. |
 | `recover [--dry-run] [-y\|--yes] [-g group] [-n\|--limit n] [--spacing 2s]` | Restart the sessions that were meant to be running but are not (after a reboot, a server exit, a crash). See [Recovering](#recovering-after-a-reboot-or-server-exit). Without `--yes` it shows the list and asks (and refuses when stdin is not a terminal). Exit 1 if a restart failed or died again. |
 | `gc [--dry-run]` | Remove orphaned runtime dirs, orphaned `as-*` tmux sessions on our socket, leftover paste buffers, and old event-log rows. A `<data>/runtime` that is a symlink is left alone. |
@@ -711,12 +724,13 @@ Consequences:
   another process").
 * A recorded death of a child is posted to its parent's inbox, also when a
   Claude hook (`SessionEnd`) had already marked the child `stopped`.
-* Storage: schema v4, migrated in place by the first command after the
+* Storage: schema v5, migrated in place by the first command after the
   upgrade (v3: new columns on `sessions`, a new `session_deaths` table; no
   row or value is changed, sessions that were live become "meant to be
   running"; v4: the launch's pane id, pid and start time, unknown for
-  sessions launched before). `doctor` reads a v2 or v3 database without
-  migrating it. Sessions
+  sessions launched before; v5: titles unique per group instead of
+  globally, an index swap in one transaction that changes no row).
+  `doctor` reads a v2, v3 or v4 database without migrating it. Sessions
   launched before the upgrade have no launch facts (start time, boot id,
   server start), so their end is classified with less detail (no reboot
   detection, no uptime).
@@ -891,7 +905,7 @@ What is imported, per agent-deck session:
 
 | agent-deck | agent-swarm |
 |---|---|
-| title | title; duplicates are renamed (below) |
+| title | title; only duplicates within a group are renamed (below) |
 | `project_path` | path (must still exist, otherwise skipped) |
 | group (`groups.path`/`name`) | group with the display name, nested groups as `Parent/Child`; created in agent-deck's order, collapsed ones stay collapsed |
 | tool `claude` / `shell` | `claude` / `shell`; another tool only if a `[tools.<name>]` entry with that name exists, otherwise skipped with the reason |
@@ -913,20 +927,32 @@ failing the import. A profile name that cannot be an agent-swarm account
 is printed quoted in a comment by `--accounts-only`, so the suggestion
 stays valid TOML.
 
-**Titles.** agent-swarm titles stay globally unique, because they are the
-handles for `session send <title>` and for agents talking to each other.
-agent-deck allows duplicates (several `shell`s), so the oldest session keeps
-the title and later ones get `-<first 4 characters of their agent-deck id>`
+**Titles.** Sessions keep their agent-deck titles: titles only need to be
+unique within a group, as in agent-deck, so a `shell` in every group stays
+`shell` (address one with `group/title`, e.g. `session start Work/shell`).
+Only when the title is already taken in the same group (by an agent-swarm
+session, or by an older agent-deck session of that group: the oldest gets
+it) does a session get `-<first 4 characters of its agent-deck id>`
 (`shell-1a2b`; 8 characters, then `-2`, `-3`, ... if that is taken too). The
 names are deterministic and traceable to the source row, and an empty title
 becomes the directory name.
+
+Earlier versions kept titles globally unique and suffixed every duplicate.
+Running the import again renames such a session back: an imported session
+whose title is exactly `<agent-deck title>-<first 4 (or 8) characters of
+its agent-deck id>` (lowercase, the id's letters and digits only) gets the
+agent-deck title back, if no other session in its current group has it
+(started or archived sessions too). A session you renamed to anything else
+keeps your title; a `-2`-style name is never touched. The report lists the
+renames (`renamed_from` and `summary.renamed` in `--json`).
 
 **Running it again** never duplicates: every imported row records its source
 (`imported_from = agent-deck:<id>`, shown by `session show`). Rows that were
 never started in agent-swarm are refreshed (conversation id, newly
 configured account, activity time); rows you have started since are left
-alone. Re-running right before the switch picks up conversations agent-deck
-started in the meantime (for example after `/clear`).
+alone (apart from the title rename above). Re-running right before the
+switch picks up conversations agent-deck started in the meantime (for
+example after `/clear`).
 
 **Accounts and resuming.** Claude stores a conversation under the config dir
 of the account that ran it (`<config dir>/projects/<project>/<id>.jsonl`). The
@@ -959,7 +985,8 @@ refuses to resume a conversation another process holds (it names the pid).
 
 1. `agent-swarm import agent-deck --dry-run`; add missing accounts; import.
 2. Per session (or all at once): stop or close it in agent-deck, then
-   `agent-swarm session start <title>` (or `attach`). Check it resumed
+   `agent-swarm session start <title>` (or `attach`; `<group>/<title>` when
+   several groups have that title). Check it resumed
    (`agent-swarm session show <title>`: status detail `resume`).
 3. Re-run `agent-swarm import agent-deck` whenever agent-deck may have started
    new conversations; it only refreshes sessions you have not started yet.
@@ -1028,15 +1055,17 @@ restart/stop races, concurrent starts, tmux argument rewriting, reaping,
 hook bounds, file modes, broken pipes).
 `tests/lifecycle.rs` covers death records, `recover` (including a server
 killed under its sessions and the fast-death rule), a v2 database upgraded
-through the binary, `launch_as` scope/direct and `protect_panes`; the
+through the binary, two same-titled sessions in two groups running side by
+side, `launch_as` scope/direct and `protect_panes`; the
 systemd tests skip themselves when `systemd-run --user` (or `getfattr`) is
 not available, and their transient scopes belong to the private test socket
 and disappear with its server. `tests/tui_e2e.rs` runs the TUI inside a tmux
 pane on a second private socket (keys via `send-keys`, assertions on
 `capture-pane`), including signals, the recover banner, keys from
 `[keys]` and the keybinding screen saving them. `tests/import.rs` builds a synthetic agent-deck
-database with agent-deck's schema (duplicate titles, parent links, archived
-rows, unknown tools, locked database); no real agent-deck data is used. Each test uses
+database with agent-deck's schema (duplicate titles within and across
+groups, parent links, archived rows, unknown tools, locked database, a
+re-import over titles an older importer suffixed); no real agent-deck data is used. Each test uses
 private config, data and cache dirs, a private `HOME`, and its own tmux socket
 (`agent-swarm-test-<pid>-<n>`), which is killed when the test ends. They never
 launch the real `claude`: a fake script plays Claude and runs the hook
