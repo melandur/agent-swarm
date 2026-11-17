@@ -195,6 +195,18 @@ impl TmuxSnapshot {
         self.sessions.get(session_name)
     }
 
+    /// Whether tmux session `session_name` has a live pane: the fact every
+    /// front end and lifecycle rule decides "is it running" by, whatever
+    /// the session's status word says. Attach needs one
+    /// ([`crate::core::Context::is_running`]), start refuses one
+    /// ([`crate::core::Error::AlreadyRunning`]), `recover` leaves one
+    /// alone. An `error` reported by a hook leaves its process running
+    /// (live); a pane kept by `remain-on-exit` after its process exited is
+    /// dead (start reaps it).
+    pub fn pane_live(&self, session_name: &str) -> bool {
+        self.get(session_name).is_some_and(|p| !p.dead)
+    }
+
     /// Parse `list-panes -a -F PANE_FORMAT` output.
     pub fn parse(text: &str, taken_at_ms: i64) -> TmuxSnapshot {
         let mut sessions: HashMap<String, PaneInfo> = HashMap::new();

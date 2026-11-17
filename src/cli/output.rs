@@ -165,8 +165,85 @@ pub fn deaths_section(deaths: &[DeathRecord], now: i64, with_tail: bool) -> Stri
     out
 }
 
-/// Multi-line detail view of one session.
-pub fn session_details(s: &Session, now: i64) -> String {
+/// Whether a session's process runs, as `session show` found it: by its
+/// tmux pane ([`crate::core::Context::is_running`]), the fact start, attach
+/// and `recover` decide by, never by the status word.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneState {
+    /// Its pane is live: it runs (whatever the status says).
+    Live,
+    /// No live pane: none, or a dead one kept after its process exited.
+    NotLive,
+    /// tmux could not be asked (why): whether it runs is unknown.
+    Unknown(String),
+}
+
+impl PaneState {
+    pub fn from_result<E: std::fmt::Display>(r: Result<bool, E>) -> PaneState {
+        match r {
+            Ok(true) => PaneState::Live,
+            Ok(false) => PaneState::NotLive,
+            Err(e) => PaneState::Unknown(e.to_string().trim().to_string()),
+        }
+    }
+
+    /// For `--json`: true / false, null when unknown.
+    pub fn live(&self) -> Option<bool> {
+        match self {
+            PaneState::Live => Some(true),
+            PaneState::NotLive => Some(false),
+            PaneState::Unknown(_) => None,
+        }
+    }
+
+    /// Why it is unknown (`--json`).
+    pub fn error(&self) -> Option<&str> {
+        match self {
+            PaneState::Unknown(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+/// The "meant to run" line of `session show`: whether the session is meant
+/// to run (`desired_running`), and what that means now. Whether it runs is
+/// decided by its pane, as start, attach and `recover` decide; `deaths`
+/// (newest first) tell whether `recover` would leave it stopped.
+pub fn meant_to_run(s: &Session, pane: &PaneState, deaths: &[DeathRecord]) -> String {
+    let yn = if s.desired_running { "yes" } else { "no" };
+    let id = s.short_id();
+    let attach = format!("attach with `agent-swarm session attach {id}`");
+    let what = match pane {
+        PaneState::Unknown(e) => format!("state unknown: tmux could not be asked: {e}"),
+        PaneState::Live if s.status.is_live() => format!("running; {attach}"),
+        PaneState::Live => format!(
+            "running although the status is {}: its pane is live; {attach}",
+            s.status
+        ),
+        PaneState::NotLive if s.archived_at.is_some() => {
+            format!("not running; archived: `agent-swarm session unarchive {id}` to start it again")
+        }
+        // A launch whose end is not recorded: still creating its tmux
+        // session, or ended since the last status pass.
+        PaneState::NotLive if s.status.is_live() => format!(
+            "no live pane although the status is {}: still starting, or it ended and the next \
+             status pass records how",
+            s.status
+        ),
+        PaneState::NotLive if !s.desired_running => "not running".to_string(),
+        PaneState::NotLive if crate::core::recover::skip_reason(s, deaths).is_some() => format!(
+            "not running; `agent-swarm recover` leaves it stopped: it died within {} s of \
+             starting twice in a row",
+            crate::core::death::FAST_DEATH_MS / 1000
+        ),
+        PaneState::NotLive => "not running: `agent-swarm recover` restarts it".to_string(),
+    };
+    format!("{yn} ({what})")
+}
+
+/// Multi-line detail view of one session. `pane`: whether it runs (see
+/// [`meant_to_run`]); `deaths`: its newest death records, newest first.
+pub fn session_details(s: &Session, pane: &PaneState, deaths: &[DeathRecord], now: i64) -> String {
     let mut out = String::new();
     let mut kv = |k: &str, v: String| out.push_str(&format!("{k:<14} {}\n", clean(&v)));
     kv("id", s.id.clone());
@@ -200,18 +277,7 @@ pub fn session_details(s: &Session, now: i64) -> String {
     if let Some(a) = s.last_activity_at {
         kv("last activity", format!("{} ago", format_age(a, now)));
     }
-    kv(
-        "meant to run",
-        if s.desired_running {
-            if s.status.is_live() {
-                "yes".to_string()
-            } else {
-                "yes (not running: `agent-swarm recover` restarts it)".to_string()
-            }
-        } else {
-            "no".to_string()
-        },
-    );
+    kv("meant to run", meant_to_run(s, pane, deaths));
     if s.launch_gen > 0 {
         let mut l = format!("#{}", s.launch_gen);
         if let Some(t) = s.started_at {
@@ -379,6 +445,144 @@ mod tests {
         let lines: Vec<&str> = t.lines().collect();
         assert_eq!(col(lines[0], "NEXT"), col(lines[1], "x"));
         assert_eq!(col(lines[1], "x"), col(lines[2], "y"));
+    }
+
+    fn fast_death(launch_gen: i64) -> DeathRecord {
+        DeathRecord {
+            id: launch_gen,
+            session_id: "abcdef0123456789".into(),
+            launch_gen,
+            cause: crate::core::death::Cause::ServerGone,
+            exit_status: None,
+            exit_signal: None,
+            started_at: None,
+            died_at: None,
+            detected_at: 0,
+            uptime_ms: Some(100),
+            fast: true,
+            summary: "died fast".into(),
+            tail: None,
+            unit: None,
+            server_unit: None,
+        }
+    }
+
+    /// The "meant to run" line says what the pane says, never what the
+    /// status word alone suggests.
+    #[test]
+    fn meant_to_run_is_worded_by_the_pane() {
+        use crate::core::db::tests::sample;
+        let mut s = sample("abcdef0123456789", "alpha");
+        s.desired_running = true;
+        s.status = Status::Error;
+        let line = |s: &Session, p: &PaneState| meant_to_run(s, p, &[]);
+
+        // the bug: an error status whose process still runs
+        assert_eq!(
+            line(&s, &PaneState::Live),
+            "yes (running although the status is error: its pane is live; \
+             attach with `agent-swarm session attach abcdef01`)"
+        );
+        // a live status with a live pane
+        let mut idle = s.clone();
+        idle.status = Status::Idle;
+        assert_eq!(
+            line(&idle, &PaneState::Live),
+            "yes (running; attach with `agent-swarm session attach abcdef01`)"
+        );
+        // no live pane, meant to run: recover restarts it
+        assert_eq!(
+            line(&s, &PaneState::NotLive),
+            "yes (not running: `agent-swarm recover` restarts it)"
+        );
+        // ... unless it died fast twice in a row (recover's own rule)
+        let mut twice = s.clone();
+        twice.launch_gen = 3;
+        twice.ended_gen = 3;
+        assert_eq!(
+            meant_to_run(&twice, &PaneState::NotLive, &[fast_death(3), fast_death(2)]),
+            "yes (not running; `agent-swarm recover` leaves it stopped: it died within 15 s \
+             of starting twice in a row)"
+        );
+        // one fast death is not enough
+        assert_eq!(
+            meant_to_run(&twice, &PaneState::NotLive, &[fast_death(3)]),
+            "yes (not running: `agent-swarm recover` restarts it)"
+        );
+        // no live pane, not meant to run
+        let mut stopped = s.clone();
+        stopped.desired_running = false;
+        stopped.status = Status::Stopped;
+        assert_eq!(line(&stopped, &PaneState::NotLive), "no (not running)");
+        // a live pane counts even when not meant to run
+        assert_eq!(
+            line(&stopped, &PaneState::Live),
+            "no (running although the status is stopped: its pane is live; \
+             attach with `agent-swarm session attach abcdef01`)"
+        );
+        // a live status without a live pane: its launch end is not recorded
+        assert_eq!(
+            line(&idle, &PaneState::NotLive),
+            "yes (no live pane although the status is idle: still starting, or it ended \
+             and the next status pass records how)"
+        );
+        // archived
+        let mut archived = s.clone();
+        archived.archived_at = Some(5);
+        archived.desired_running = false;
+        assert_eq!(
+            line(&archived, &PaneState::NotLive),
+            "no (not running; archived: `agent-swarm session unarchive abcdef01` to start it again)"
+        );
+        // tmux could not be asked: unknown, never "not running"
+        let unknown = PaneState::Unknown("tmux list-panes failed: Permission denied".into());
+        for sess in [&s, &idle, &stopped, &archived] {
+            let l = line(sess, &unknown);
+            assert!(
+                l.ends_with(
+                    "(state unknown: tmux could not be asked: tmux list-panes failed: \
+                     Permission denied)"
+                ),
+                "{l}"
+            );
+            assert!(!l.contains("not running") && !l.contains("recover"), "{l}");
+        }
+    }
+
+    #[test]
+    fn pane_state_from_the_core_answer() {
+        let ok: Result<bool, String> = Ok(true);
+        assert_eq!(PaneState::from_result(ok), PaneState::Live);
+        assert_eq!(PaneState::Live.live(), Some(true));
+        assert_eq!(PaneState::Live.error(), None);
+        let no: Result<bool, String> = Ok(false);
+        assert_eq!(PaneState::from_result(no), PaneState::NotLive);
+        assert_eq!(PaneState::NotLive.live(), Some(false));
+        let err: Result<bool, String> = Err("tmux timed out\n".into());
+        let p = PaneState::from_result(err);
+        assert_eq!(p, PaneState::Unknown("tmux timed out".into()));
+        assert_eq!(p.live(), None);
+        assert_eq!(p.error(), Some("tmux timed out"));
+    }
+
+    /// The whole detail view of an error session with a live pane.
+    #[test]
+    fn details_of_an_error_session_whose_pane_is_live() {
+        use crate::core::db::tests::sample;
+        let mut s = sample("abcdef0123456789", "alpha");
+        s.desired_running = true;
+        s.status = Status::Error;
+        s.status_detail = Some("api error: overloaded".into());
+        let t = session_details(&s, &PaneState::Live, &[], 10_000);
+        assert!(t.contains("status         error ("), "{t}");
+        assert!(
+            t.contains(
+                "meant to run   yes (running although the status is error: its pane is live; \
+                 attach with `agent-swarm session attach abcdef01`)\n"
+            ),
+            "{t}"
+        );
+        assert!(!t.contains("not running"), "{t}");
     }
 
     #[test]

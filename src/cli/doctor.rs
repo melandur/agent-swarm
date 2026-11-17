@@ -262,7 +262,10 @@ pub fn run(json: bool, reset_perf: bool) -> Result<ExitCode> {
                     ),
                 ),
             }
-            if let Some(snap) = &r.snapshot {
+            // Only from a view recover itself would trust: with a tmux error
+            // (panes alive under a server this process cannot reach) a
+            // session missing from the snapshot is not known to be down.
+            if let (Some(snap), None) = (&r.snapshot, &r.tmux_error) {
                 let down = crate::core::recover::wanted_but_down(&r.sessions, snap, None);
                 if !down.is_empty() {
                     add(

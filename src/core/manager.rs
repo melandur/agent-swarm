@@ -390,10 +390,12 @@ impl Context {
         Ok(None)
     }
 
-    /// Whether the session's tmux session exists with a live pane.
+    /// Whether the session's tmux session exists with a live pane
+    /// ([`crate::core::TmuxSnapshot::pane_live`] on a fresh snapshot),
+    /// whatever its status says. Errors when tmux cannot be asked: then
+    /// whether it runs is unknown, not "no".
     pub fn is_running(&self, s: &Session) -> Result<bool> {
-        let snap = self.tmux.list_panes()?;
-        Ok(snap.get(&s.tmux_session).is_some_and(|p| !p.dead))
+        Ok(self.tmux.list_panes()?.pane_live(&s.tmux_session))
     }
 
     // ----- lifecycle ------------------------------------------------------
@@ -788,10 +790,10 @@ impl Context {
         // before anything is relaunched.
         let (snap, mut killed) = self.refresh()?;
         let s = self.get_session(id)?;
-        if let Some(p) = snap.get(&s.tmux_session) {
-            if !p.dead {
-                return Err(Error::AlreadyRunning(s.title.clone()));
-            }
+        if snap.pane_live(&s.tmux_session) {
+            return Err(Error::AlreadyRunning(s.title.clone()));
+        }
+        if snap.get(&s.tmux_session).is_some() {
             // A dead pane whose end was recorded earlier: clear it.
             killed |= self.tmux.kill_session(&s.tmux_session)?;
         }
@@ -1067,7 +1069,7 @@ impl Context {
         // launch ended (and reap its dead pane) now, or never.
         let (snap, _) = self.refresh()?;
         let s = self.get_session(id)?;
-        if snap.get(&s.tmux_session).is_some_and(|p| !p.dead) {
+        if snap.pane_live(&s.tmux_session) {
             if !stop {
                 return Err(Error::Invalid(format!(
                     "session '{}' is running; stop it first or pass --stop",

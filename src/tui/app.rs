@@ -706,13 +706,14 @@ impl App {
     }
 
     /// Whether the session's tmux session has a live pane (as of the last
-    /// status pass): the fact the core decides by, not the status word.
-    /// Attach needs one (`Context::is_running`), start refuses one
-    /// ([`crate::core::Error::AlreadyRunning`]). An `error` reported by a
-    /// hook leaves its process running (live); a pane kept by
-    /// `remain-on-exit` after its process exited is dead (start reaps it).
+    /// status pass): the core's own predicate
+    /// ([`crate::core::TmuxSnapshot::pane_live`]), not the status word.
+    /// Attach needs one, start refuses one; `session show` says "running"
+    /// by the same fact.
     pub fn pane_live(&self, s: &Session) -> bool {
-        self.pane(s).is_some_and(|p| !p.dead)
+        self.snapshot
+            .as_ref()
+            .is_some_and(|sn| sn.pane_live(&s.tmux_session))
     }
 
     /// Something runs, or is meant to run: a live pane, or a live status

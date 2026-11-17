@@ -125,7 +125,7 @@ pub fn wanted_but_down<'a>(
     sessions
         .iter()
         .filter(|s| s.desired_running && s.archived_at.is_none() && !s.status.is_live())
-        .filter(|s| snap.get(&s.tmux_session).is_none_or(|p| p.dead))
+        .filter(|s| !snap.pane_live(&s.tmux_session))
         .filter(|s| group.is_none_or(|g| s.group.as_deref() == Some(g)))
         .collect()
 }
@@ -321,8 +321,7 @@ fn verify(ctx: &Context, started: &Session, window: Duration) -> Result<(Outcome
         let pane_alive = report
             .snapshot
             .as_ref()
-            .and_then(|sn| sn.get(&s.tmux_session))
-            .is_some_and(|p| !p.dead);
+            .is_some_and(|sn| sn.pane_live(&s.tmux_session));
         match s.tool {
             Tool::Claude if s.status_source == StatusSource::Hook => {
                 return Ok((

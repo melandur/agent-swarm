@@ -713,3 +713,148 @@ fn titles_are_unique_per_group_and_addressed_as_group_slash_title() {
     assert_eq!(id_of(&env.show("/shell")), w);
     assert_eq!(id_of(&env.show("notes")), id_of(&env.show("/notes")));
 }
+
+/// Restores a file's permissions, also when an assertion fails meanwhile.
+struct ChmodBack(std::path::PathBuf, u32);
+
+impl Drop for ChmodBack {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+    }
+}
+
+/// The "meant to run" line of `session show`.
+fn meant_to_run_line(env: &Env, target: &str) -> String {
+    let text = env.run(&["session", "show", target]);
+    text.lines()
+        .find(|l| l.starts_with("meant to run"))
+        .unwrap_or_else(|| panic!("no 'meant to run' line:\n{text}"))
+        .to_string()
+}
+
+/// `session show` says whether a session runs by its pane, as start,
+/// attach and recover decide, never by the status word: an error reported
+/// while the process keeps running (a `StopFailure` hook) is running and
+/// can be attached; a process that ended is restarted by recover; when
+/// tmux cannot be asked the state is unknown, not "not running".
+#[test]
+fn session_show_decides_running_by_the_pane_not_the_status_word() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new();
+    let work = env.work.to_string_lossy().into_owned();
+    let added = env.json(&["add", &work, "-t", "alpha", "-c", "claude"]);
+    let id = id_of(&added);
+    let short = id[..8].to_string();
+    let name = added["tmux_session"].as_str().unwrap().to_string();
+    env.run(&["session", "start", "alpha"]);
+    env.wait_status("alpha", "idle", secs(20));
+    let o = env.hook("StopFailure", &id, r#"{"error":"overloaded"}"#);
+    assert!(o.status.success(), "{o:?}");
+    let shown = env.wait_status("alpha", "error", secs(10));
+    assert_eq!(shown["status_detail"], "api error: overloaded", "{shown:#}");
+    assert_eq!(env.pane_format(&name, "#{pane_dead}"), "0");
+
+    // error status, live pane: running, attachable
+    assert_eq!(
+        meant_to_run_line(&env, "alpha"),
+        format!(
+            "meant to run   yes (running although the status is error: its pane is live; \
+             attach with `agent-swarm session attach {short}`)"
+        )
+    );
+    let v = env.show("alpha");
+    assert_eq!(v["status"], "error", "{v:#}");
+    assert_eq!(v["desired_running"], true, "{v:#}");
+    assert_eq!(v["pane_live"], true, "{v:#}");
+    assert_eq!(v["tmux_error"], Value::Null, "{v:#}");
+    // ... which is what the core does: start refuses, recover leaves it
+    let err = env.run_fail(&["session", "start", "alpha"]);
+    assert!(err.contains("already running"), "{err}");
+    let dry = env.json(&["recover", "--dry-run"]);
+    assert!(dry["items"].as_array().unwrap().is_empty(), "{dry:#}");
+
+    // tmux cannot be asked (a socket we may not connect to): the state is
+    // unknown, never "not running"
+    let sock = std::env::var_os("TMUX_TMPDIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/tmp"))
+        .join(format!("tmux-{}", {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata("/proc/self").unwrap().uid()
+        }))
+        .join(&env.socket);
+    let mode = std::fs::metadata(&sock).unwrap().permissions().mode();
+    let back = ChmodBack(sock.clone(), mode & 0o777);
+    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let text = env.output(&["session", "show", "alpha"]);
+    let json = env.output(&["--json", "session", "show", "alpha"]);
+    drop(back);
+    assert!(text.status.success(), "{text:?}");
+    let text = String::from_utf8_lossy(&text.stdout).into_owned();
+    let line = text
+        .lines()
+        .find(|l| l.starts_with("meant to run"))
+        .unwrap_or_else(|| panic!("{text}"));
+    assert!(
+        line.starts_with("meant to run   yes (state unknown: tmux could not be asked: "),
+        "{line}"
+    );
+    assert!(line.contains("Permission denied"), "{line}");
+    assert!(!text.contains("not running"), "{text}");
+    assert!(json.status.success(), "{json:?}");
+    let v: Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(v["pane_live"], Value::Null, "{v:#}");
+    assert!(
+        v["tmux_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("Permission denied")),
+        "{v:#}"
+    );
+    assert_eq!(v["status"], "error", "{v:#}");
+    // reachable again: running
+    assert_eq!(env.show("alpha")["pane_live"], true);
+
+    // the process ends: no live pane, still meant to run → recover
+    // restarts it (and its dry run says so)
+    env.run(&["session", "send", "alpha", "crash"]);
+    common::wait_until("the crash recorded", secs(10), || {
+        env.run(&["list"]);
+        let v = env.show("alpha");
+        v["pane_live"] == false && !v["deaths"].as_array().unwrap().is_empty()
+    });
+    let v = env.show("alpha");
+    assert_eq!(v["desired_running"], true, "{v:#}");
+    assert_eq!(v["tmux_error"], Value::Null, "{v:#}");
+    assert_eq!(
+        meant_to_run_line(&env, "alpha"),
+        "meant to run   yes (not running: `agent-swarm recover` restarts it)"
+    );
+    let dry = env.json(&["recover", "--dry-run"]);
+    assert_eq!(dry["items"][0]["outcome"], "would_restart", "{dry:#}");
+
+    // stopped by the user: not meant to run (and no tmux server left at
+    // all: that is "not running", not "unknown")
+    env.run(&["session", "stop", "alpha"]);
+    common::wait_until("the tmux server exited", secs(10), || {
+        env.server_pid().is_none()
+    });
+    assert_eq!(
+        meant_to_run_line(&env, "alpha"),
+        "meant to run   no (not running)"
+    );
+    let v = env.show("alpha");
+    assert_eq!(v["pane_live"], false, "{v:#}");
+    assert_eq!(v["tmux_error"], Value::Null, "{v:#}");
+
+    // archived
+    env.run(&["session", "archive", "alpha"]);
+    assert_eq!(
+        meant_to_run_line(&env, "alpha"),
+        format!(
+            "meant to run   no (not running; archived: `agent-swarm session unarchive {short}` \
+             to start it again)"
+        )
+    );
+}

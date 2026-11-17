@@ -490,16 +490,22 @@ fn cmd_session(ctx: &Context, sc: SessionCmd, json: bool) -> Result<ExitCode> {
             // On demand only (never in a status pass): ask the user journal
             // whether an OOM killer ended the last launch.
             let oom = deaths.first().and_then(oom_lookup);
+            // Whether it runs: by its pane, as start/attach/recover decide
+            // (an error status can have a live process); unknown, not "no",
+            // when tmux cannot be asked.
+            let pane = output::PaneState::from_result(ctx.is_running(&s));
             if json {
                 let mut v = serde_json::to_value(&s)?;
                 if let Some(obj) = v.as_object_mut() {
                     obj.insert("imported_from".into(), json!(imported));
                     obj.insert("deaths".into(), json!(deaths));
                     obj.insert("oom".into(), json!(oom));
+                    obj.insert("pane_live".into(), json!(pane.live()));
+                    obj.insert("tmux_error".into(), json!(pane.error()));
                 }
                 print_json(&v)?;
             } else {
-                print!("{}", output::session_details(&s, now_ms()));
+                print!("{}", output::session_details(&s, &pane, &deaths, now_ms()));
                 if let Some(a) = s.archived_at {
                     println!(
                         "{:<14} {} ago",

@@ -1033,10 +1033,13 @@ fn json_output_of_every_command_has_a_stable_shape() {
     let show = env.show("one");
     assert_eq!(
         keys_of(&show),
-        session_keys_plus(&["imported_from", "deaths", "oom"])
+        session_keys_plus(&["imported_from", "deaths", "oom", "pane_live", "tmux_error"])
     );
     assert!(show["deaths"].as_array().unwrap().is_empty());
     assert_eq!(show["desired_running"], true);
+    // whether it runs, by its pane (null when tmux cannot be asked)
+    assert_eq!(show["pane_live"], true);
+    assert_eq!(show["tmux_error"], Value::Null);
 
     let sent = env.json(&["session", "send", "one", "echo json-$((2*21))"]);
     assert_eq!(keys_of(&sent), set(&["sent", "session", "from"]));
