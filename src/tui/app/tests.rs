@@ -554,46 +554,75 @@ fn actions_on_a_group_header_need_a_session() {
 }
 
 #[test]
-fn delete_asks_first_enter_deletes_esc_cancels() {
+fn delete_asks_first_and_defaults_to_yes() {
     let mut h = H::new(three(), vec![]);
     h.key('d');
     let Mode::Dialog(Dialog::Confirm(c)) = &h.app.mode else {
         panic!("expected a confirm dialog, got {:?}", h.app.mode);
     };
     assert_eq!(c.kind, ConfirmKind::Delete("a".into()));
+    assert!(c.default_yes);
     assert!(c.message.contains("alpha"));
     assert!(c.message.contains("idle"), "{}", c.message);
-    // Esc cancels
-    assert!(runs(&h.code(KeyCode::Esc)).is_empty());
-    assert_eq!(h.app.mode, Mode::Normal);
-    // every other key (y and n too) keeps the dialog open
-    h.key('d');
-    for k in ['z', 'y', 'Y', 'n', 'N', 'q'] {
-        assert!(runs(&h.key(k)).is_empty(), "{k}");
-        assert!(matches!(h.app.mode, Mode::Dialog(_)), "{k}");
+    // n, N, q and Esc cancel
+    for k in [
+        KeyCode::Char('n'),
+        KeyCode::Char('N'),
+        KeyCode::Char('q'),
+        KeyCode::Esc,
+    ] {
+        assert!(runs(&h.code(k)).is_empty(), "{k:?}");
+        assert_eq!(h.app.mode, Mode::Normal, "{k:?}");
+        h.key('d');
     }
-    // Enter deletes
+    // other keys keep the dialog open
+    for k in ['z', 'd', ' '] {
+        assert!(runs(&h.key(k)).is_empty(), "{k:?}");
+        assert!(matches!(h.app.mode, Mode::Dialog(_)), "{k:?}");
+    }
+    // Enter = yes
     let fx = h.code(KeyCode::Enter);
     assert_eq!(runs(&fx), vec![&Action::Delete("a".into())]);
     assert_eq!(h.app.mode, Mode::Normal);
     assert_eq!(h.app.pending.get("a").map(String::as_str), Some("deleting"));
+    // and so do y and Y
+    for k in ['y', 'Y'] {
+        let mut h = H::new(three(), vec![]);
+        h.key('d');
+        let fx = h.key(k);
+        assert_eq!(runs(&fx), vec![&Action::Delete("a".into())], "{k}");
+        assert_eq!(h.app.mode, Mode::Normal, "{k}");
+    }
 }
 
 #[test]
 fn delete_on_a_group_header_deletes_the_group() {
-    let mut h = H::new(
-        vec![sess("a", "alpha", Some("g"), Status::Idle)],
-        vec![group("g"), group("empty")],
-    );
-    h.key('G');
-    assert_eq!(h.selected(), "[empty]");
-    h.key('d');
+    let on_empty = || {
+        let mut h = H::new(
+            vec![sess("a", "alpha", Some("g"), Status::Idle)],
+            vec![group("g"), group("empty")],
+        );
+        h.key('G');
+        assert_eq!(h.selected(), "[empty]");
+        h.key('d');
+        h
+    };
+    let mut h = on_empty();
+    let Mode::Dialog(Dialog::Confirm(c)) = &h.app.mode else {
+        panic!("expected a confirm dialog, got {:?}", h.app.mode);
+    };
+    assert_eq!(c.kind, ConfirmKind::DeleteGroup("empty".into()));
+    assert!(c.default_yes);
     // Esc keeps it
     assert!(runs(&h.code(KeyCode::Esc)).is_empty());
     assert_eq!(h.app.mode, Mode::Normal);
+    // Enter deletes
     h.key('d');
-    assert!(runs(&h.key('y')).is_empty(), "y is not a key of the dialog");
     let fx = h.code(KeyCode::Enter);
+    assert_eq!(runs(&fx), vec![&Action::DeleteGroup("empty".into())]);
+    // so does y
+    let mut h = on_empty();
+    let fx = h.key('y');
     assert_eq!(runs(&fx), vec![&Action::DeleteGroup("empty".into())]);
 }
 
@@ -607,13 +636,12 @@ fn enter_attaches_live_sessions_and_offers_to_start_stopped_ones() {
         panic!("expected confirm");
     };
     assert_eq!(c.kind, ConfirmKind::StartAttach("c".into()));
-    // Esc cancels; y and n are not keys of the dialog
-    assert!(runs(&h.code(KeyCode::Esc)).is_empty());
-    assert_eq!(h.app.mode, Mode::Normal);
-    assert!(h.code(KeyCode::Enter).is_empty());
-    for k in ['y', 'n', 'q'] {
-        assert!(runs(&h.key(k)).is_empty(), "{k}");
-        assert!(matches!(h.app.mode, Mode::Dialog(_)), "{k}");
+    assert!(c.default_yes);
+    // Esc and n cancel
+    for k in [KeyCode::Esc, KeyCode::Char('n')] {
+        assert!(runs(&h.code(k)).is_empty(), "{k:?}");
+        assert_eq!(h.app.mode, Mode::Normal, "{k:?}");
+        assert!(h.code(KeyCode::Enter).is_empty());
     }
     // Enter starts and attaches
     let fx = h.code(KeyCode::Enter);
@@ -710,7 +738,7 @@ fn enter_goes_by_the_pane_not_the_status_word() {
         };
         assert_eq!(c.kind, ConfirmKind::StartAttach("e".into()));
         assert_eq!(c.message, "'echo' is error. Start it and attach?");
-        let fx = h.code(KeyCode::Enter);
+        let fx = h.key('y');
         assert_eq!(runs(&fx), vec![&Action::StartThenAttach("e".into())]);
     }
 
@@ -2101,6 +2129,14 @@ fn recover_key_asks_then_runs_recover() {
         panic!("expected a confirmation")
     };
     assert_eq!(c.kind, ConfirmKind::Recover(2));
+    assert!(c.default_yes);
+    // Esc and n decline
+    for k in [KeyCode::Esc, KeyCode::Char('n')] {
+        assert!(runs(&h.code(k)).is_empty(), "{k:?}");
+        assert_eq!(h.app.mode, Mode::Normal, "{k:?}");
+        h.key('v');
+    }
+    // Enter goes ahead
     let fx = h.code(KeyCode::Enter);
     assert_eq!(runs(&fx), vec![&Action::Recover { group: None }]);
     // progress lines from the worker show up in the status line
@@ -2109,8 +2145,7 @@ fn recover_key_asks_then_runs_recover() {
     assert!(h.app.flash.as_ref().unwrap().text.contains("alpha"));
     // declining does nothing
     h.key('v');
-    assert!(runs(&h.code(KeyCode::Esc)).is_empty());
-    assert_eq!(h.app.mode, Mode::Normal);
+    assert!(runs(&h.key('n')).is_empty());
     // after a crash (not a server exit) the banner says so
     h.status_full(
         three(),
@@ -2165,7 +2200,7 @@ fn group_scope_shows_one_group_and_defaults_new_sessions_to_it() {
     );
     h.key('v');
     assert_eq!(
-        runs(&h.code(KeyCode::Enter)),
+        runs(&h.key('y')),
         vec![&Action::Recover {
             group: Some("work".into())
         }]

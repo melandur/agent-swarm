@@ -3859,10 +3859,9 @@ fn start_then_enter_does_not_queue_a_second_start() {
         fx.iter()
             .any(|e| matches!(e, Effect::Run(r) if matches!(r.action, Action::Start(_))))
     );
-    // the start is in flight; the list still says "stopped" (a second
-    // Enter would confirm a start dialog, had the first one opened it)
+    // the start is in flight; the list still says "stopped"
     app.update(Msg::Key(key(KeyCode::Enter)), now);
-    let fx = app.update(Msg::Key(key(KeyCode::Enter)), now);
+    let fx = app.update(Msg::Key(key(KeyCode::Char('y'))), now);
     let second: Vec<_> = fx.iter().filter(|e| matches!(e, Effect::Run(_))).collect();
     assert!(
         second.is_empty(),
@@ -3891,7 +3890,7 @@ fn a_failed_group_delete_keeps_the_collapsed_state_consistent() {
         matches!(app.selected_row(), Some(Row::Group { name, collapsed: true, .. }) if *name == work)
     );
     app.update(Msg::Key(key(KeyCode::Char('d'))), now);
-    let fx = app.update(Msg::Key(key(KeyCode::Enter)), now);
+    let fx = app.update(Msg::Key(key(KeyCode::Char('y'))), now);
     let req = fx
         .iter()
         .find_map(|e| match e {
@@ -3920,7 +3919,7 @@ fn a_failed_group_delete_keeps_the_collapsed_state_consistent() {
     assert!(state, "the group is still collapsed in the database");
     // a delete that succeeds drops the state (with the rows) ...
     app.update(Msg::Key(key(KeyCode::Char('d'))), now);
-    let fx = app.update(Msg::Key(key(KeyCode::Enter)), now);
+    let fx = app.update(Msg::Key(key(KeyCode::Char('y'))), now);
     let req = fx
         .iter()
         .find_map(|e| match e {
@@ -4187,7 +4186,7 @@ mod render_props {
                 );
                 let s = screen(&draw(&app));
                 assert!(
-                    s.contains("Enter ok   Esc cancel"),
+                    s.contains("[Y]es") && s.contains("[n]o"),
                     "len {len} word {word}: buttons cut off\n{s}"
                 );
             }
@@ -4784,13 +4783,13 @@ fn tui_recover_banner_after_crashes_is_limited_to_the_group_scope() {
     host.wait_for("2 sessions were meant to be running but died — press v to recover");
     let s = host.capture();
     assert!(!s.contains("other-o"), "outside the scope:\n{s}");
-    // v asks; Esc declines and nothing restarts
+    // v asks; n declines and nothing restarts
     host.keys(&["v"]);
     host.wait_for("Recover sessions");
-    host.keys(&["Escape"]);
+    host.keys(&["n"]);
     host.wait("dialog closed", |s| !s.contains("Recover sessions"));
     assert_eq!(env.json(&["list", "--no-refresh"])[0]["status"], "error");
-    // Enter goes ahead; only the scoped group comes back
+    // Enter means yes; only the scoped group comes back
     host.keys(&["v"]);
     host.wait_for("Recover sessions");
     host.keys(&["Enter"]);

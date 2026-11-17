@@ -656,10 +656,10 @@ unbound action disappears everywhere. The defaults:
 
 `ctrl+c` always quits, from every screen and dialog, and cannot be bound.
 Dialogs, text fields and the keybinding screen have fixed keys (`Enter`,
-`Esc`, `Tab`, arrows, and `y`/`n` on the keybinding screen), so they always
-work. Every question (start and attach, delete, recover) takes `Enter` to go
-ahead and `Esc` to cancel, as its bottom row says (`Enter ok   Esc cancel`);
-other keys leave it open.
+`Esc`, `Tab`, arrows, `y`/`n`), so they always work. Every question (start
+and attach, recover, delete session, delete group) takes `y` or `Enter` for
+yes and `n` or `Esc` for no, as its bottom row says (`[Y]es   [n]o`): yes is
+the default for all of them, deletes included. Other keys leave it open.
 
 **Rebinding in the config.** A `[keys]` table in `config.toml` sets keys by
 action name, `action = "key"` or `action = ["key1", "key2"]`:

@@ -752,11 +752,10 @@ fn render_dialog(app: &App, f: &mut Frame<'_>, area: Rect, d: &Dialog) {
     }
 }
 
-/// A question with `Enter ok   Esc cancel` (the keys in the key style,
-/// their labels plain, as in the footer's hints): the message wraps inside
-/// the borders, the buttons keep a fixed bottom row (below a blank one)
-/// however long the message is; a message too long for the screen is cut
-/// instead.
+/// A question with `[Y]es`/`[n]o` (the capital one is what Enter means;
+/// every question defaults to yes): the message wraps inside the borders,
+/// the buttons keep a fixed bottom row (below a blank one) however long
+/// the message is; a message too long for the screen is cut instead.
 fn render_confirm(f: &mut Frame<'_>, area: Rect, c: &Confirm) {
     let w = 62u16.min(area.width);
     let msg = wrap(
@@ -777,6 +776,11 @@ fn render_confirm(f: &mut Frame<'_>, area: Rect, c: &Confirm) {
     if inner.height == 0 {
         return;
     }
+    let (yes, no) = if c.default_yes {
+        ("[Y]es", "[n]o")
+    } else {
+        ("[y]es", "[N]o")
+    };
     let buttons = Rect {
         y: inner.y + inner.height - 1,
         height: 1,
@@ -789,11 +793,9 @@ fn render_confirm(f: &mut Frame<'_>, area: Rect, c: &Confirm) {
     f.render_widget(Paragraph::new(msg), text);
     f.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("Enter", theme::key()),
-            Span::styled(" ok", theme::text()),
+            Span::styled(yes, theme::key()),
             Span::raw("   "),
-            Span::styled("Esc", theme::key()),
-            Span::styled(" cancel", theme::text()),
+            Span::styled(no, theme::key()),
         ])),
         buttons,
     );
