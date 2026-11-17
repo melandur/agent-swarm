@@ -587,7 +587,7 @@ impl Host {
     }
 
     /// The status filter chips (the second line). Only the active chip
-    /// names its status ("◐ waiting 0"); the others show glyph and count.
+    /// names its status ("◉ waiting 0"); the others show glyph and count.
     fn chips(screen: &str) -> &str {
         screen.lines().nth(1).unwrap_or("")
     }
@@ -4872,8 +4872,9 @@ fn tui_attach_and_detach_acknowledges_a_finished_turn() {
     assert_eq!(st["status_detail"], "turn-complete");
     let host = Host::tui(&env, 120, 30, &[]);
     host.wait_selected("agent ✓");
-    // (the redesign's waiting glyph is ◐, it was ◉)
-    host.wait("waiting glyph", |s| Host::selected(s).contains('◐'));
+    // (the waiting glyph is ◉, not agent-deck's U+25D0, which common
+    // terminal fonts lack)
+    host.wait("waiting glyph", |s| Host::selected(s).contains('◉'));
     host.keys(&["Enter"]);
     host.wait("attached", |s| {
         s.contains("got: hello") && !s.contains("agent-swarm")

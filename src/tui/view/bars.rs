@@ -60,14 +60,14 @@ pub(super) fn render_header(app: &App, f: &mut Frame<'_>, a: &Areas) {
 
 /// "agent-swarm · group", plus the active filters when there is no chips
 /// line to show them; with `logo` agent-deck's logo before the name,
-/// "● ◐ ○ agent-swarm": its dots a cell apart and always in their status
-/// colours (running, waiting, idle), a fixed brand mark.
+/// "● ● ○ agent-swarm": its dots a cell apart and always green, orange and
+/// grey, a fixed brand mark.
 fn brand(app: &App, with_filters: bool, logo: bool) -> Spans<'static> {
     let mut s = Spans::default();
     s.push(" ", theme::text());
     if logo {
-        for st in theme::LOGO {
-            s.push(glyph(st), theme::logo(st));
+        for (dot, role) in theme::LOGO {
+            s.push(dot, theme::logo(role));
             s.push(" ", theme::text());
         }
     }
@@ -95,7 +95,7 @@ fn brand(app: &App, with_filters: bool, logo: bool) -> Spans<'static> {
     s
 }
 
-/// Counts per status: "◐ 2 waiting · ● 3 running" or compact "◐ 2 ● 3",
+/// Counts per status: "◉ 2 waiting · ● 3 running" or compact "◉ 2 ● 3",
 /// each in its status colour as agent-deck draws them (the words in the
 /// theme's colour for status words).
 fn count_spans(app: &App, counts: &Counts, full: bool) -> Spans<'static> {
@@ -234,7 +234,7 @@ fn assemble(
     left.clip(w).line()
 }
 
-/// The status filter as chips ("All 9  ◐ 1  ● 2 …"): the active one in
+/// The status filter as chips ("All 9  ◉ 1  ● 2 …"): the active one in
 /// reverse video with its name; Tab moves to the next one on the right.
 fn chips_line(app: &App, counts: &Counts, w: usize) -> Line<'static> {
     let total: usize = counts.iter().sum();

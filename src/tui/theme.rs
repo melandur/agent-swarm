@@ -9,11 +9,12 @@
 //!   24-bit colour, drawn on its own background (popups on a lighter
 //!   surface), with agent-deck's roles: accent-blue headings, key chips and
 //!   selection bar, cyan group names, status colours on the glyphs and on
-//!   counted statuses, orange Claude, titles bold while a session works or
-//!   waits and underlined after an error, hints in italics. Text has a WCAG
-//!   contrast of at least 4.5 on what it is drawn on; only decoration
-//!   (rules, separators) and status glyphs (the header logo's dots among
-//!   them) use the dimmer colours, as in agent-deck.
+//!   counted statuses, orange Claude (and the header logo's middle dot),
+//!   titles bold while a session works or waits and underlined after an
+//!   error, hints in italics. Text has a WCAG contrast of at least 4.5 on
+//!   what it is drawn on; only decoration (rules, separators), status
+//!   glyphs and the header logo's dots use the dimmer colours, as in
+//!   agent-deck.
 //! * `terminal`: only the terminal's own ANSI palette and modifiers — never
 //!   RGB or 256-colour indices, no background — so the UI follows the
 //!   terminal theme. Within that palette only colours that read on both
@@ -210,7 +211,7 @@ pub struct Palette {
     pub chip_status: [Color; 6],
     /// Status glyphs, per status ([`status_index`]).
     pub status: [Color; 6],
-    /// A status counted, glyph and count ("● 2", "◐ 2"; the count is text):
+    /// A status counted, glyph and count ("● 2", "◉ 2"; the count is text):
     /// the header's counts, the filter chips', a group's.
     pub status_count: [Color; 6],
     /// A status named in words, per status ([`status_index`]).
@@ -218,6 +219,8 @@ pub struct Palette {
     /// A status named after a title (the preview's): quieter than the
     /// title, the quiet statuses (idle, stopped) dim.
     pub status_badge: [Style; 6],
+    /// The header logo's own colour, its middle dot ([`LogoRole::Logo`]).
+    pub logo: Color,
     pub error: Style,
     /// An error message in a dialog or the preview.
     pub error_text: Style,
@@ -328,6 +331,8 @@ pub static TERMINAL: Palette = {
             plain.add_modifier(Modifier::DIM),
             plain,
         ],
+        // ANSI has no orange
+        logo: Color::Yellow,
         error: bold(Color::Red),
         error_text: fg(Color::Red),
         warn: bold(Color::Yellow),
@@ -407,6 +412,7 @@ pub static AGENT_DECK: Palette = {
             fg(TEXT_SECONDARY),
             fg(RED),
         ],
+        logo: ORANGE,
         error: bold(RED),
         error_text: fg(RED),
         warn: bold(YELLOW),
@@ -482,12 +488,14 @@ pub const ALLOWED_FG: [Color; 8] = [
     Color::DarkGray,
 ];
 
-/// The glyph of a status, as agent-deck draws it.
+/// The glyph of a status, as agent-deck draws it, but for waiting: `◉`,
+/// not agent-deck's half-filled circle (U+25D0), which common terminal
+/// fonts lack (drawn from a fallback font, it spills into the next cell).
 pub fn glyph(s: Status) -> &'static str {
     match s {
         Status::Starting => "⟳",
         Status::Running => "●",
-        Status::Waiting => "◐",
+        Status::Waiting => "◉",
         Status::Idle => "○",
         Status::Stopped => "■",
         Status::Error => "✕",
@@ -502,16 +510,34 @@ pub fn status_color(s: Status) -> Color {
 /// keybinding screen), as agent-deck draws it.
 pub const MARKER: &str = "▶";
 
-/// The statuses of the header logo's dots, left to right: their glyphs,
-/// as agent-deck draws its logo, drawn a cell apart ("● ◐ ○"; some fonts
-/// draw `◐` wider than its cell, and it would run into the next dot).
-pub const LOGO: [Status; 3] = [Status::Running, Status::Waiting, Status::Idle];
+/// The palette role a dot of the header logo is drawn in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LogoRole {
+    /// A status glyph's colour.
+    Status(Status),
+    /// The logo's own colour ([`Palette::logo`]).
+    Logo,
+}
 
-/// A dot of the header logo ([`LOGO`]): a fixed brand mark, always in its
-/// status glyph's colour, whatever the sessions' statuses (the counts next
-/// to it tell which are present).
-pub fn logo(s: Status) -> Style {
-    status_glyph(s)
+/// The header logo's dots, left to right, each a glyph and its palette
+/// role: "● ● ○" in green (running's colour), orange (the logo's own; the
+/// waiting glyph stays `◉` in yellow) and grey (idle's colour), drawn a
+/// cell apart (a glyph drawn from a fallback font can be wider than its
+/// cell, and it would run into the next dot).
+pub const LOGO: [(&str, LogoRole); 3] = [
+    ("●", LogoRole::Status(Status::Running)),
+    ("●", LogoRole::Logo),
+    ("○", LogoRole::Status(Status::Idle)),
+];
+
+/// A dot of the header logo ([`LOGO`]) in its role's colour, plain: a fixed
+/// brand mark, whatever the sessions' statuses (the counts next to it tell
+/// which are present).
+pub fn logo(role: LogoRole) -> Style {
+    match role {
+        LogoRole::Status(s) => status_glyph(s),
+        LogoRole::Logo => Style::new().fg(palette().logo),
+    }
 }
 
 /// Statuses that need the user: their glyphs in the list and their words
@@ -540,7 +566,7 @@ pub fn status_glyph(s: Status) -> Style {
     Style::new().fg(status_color(s))
 }
 
-/// A status counted, glyph and count ("● 2", "◐ 2"): the header's counts,
+/// A status counted, glyph and count ("● 2", "◉ 2"): the header's counts,
 /// the filter chips', a group's, as agent-deck draws them (in a colour that
 /// also reads as text, never bold).
 pub fn status_count(s: Status) -> Style {
@@ -841,6 +867,7 @@ pub(crate) fn colours(p: &Palette) -> Vec<Color> {
         status_count,
         status_label,
         status_badge,
+        logo,
         error,
         error_text,
         warn,
@@ -906,7 +933,7 @@ pub(crate) fn colours(p: &Palette) -> Vec<Color> {
         .collect();
     out.extend(chip_text.iter().chain(tool_chip));
     out.extend(chip_status.iter().chain(status).chain(status_count));
-    out.extend([*chip_all, *other_tool, *group_chip]);
+    out.extend([*chip_all, *logo, *other_tool, *group_chip]);
     out.extend(tools.iter().map(|(_, c)| *c));
     out.sort_by_key(|c| format!("{c:?}"));
     out.dedup();

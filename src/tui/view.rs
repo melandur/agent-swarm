@@ -150,9 +150,9 @@ impl<'a> Spans<'a> {
 
     /// Cut to at most `max` cells (the last span that does not fit is
     /// truncated with `…`). A cut never leaves a status glyph against the
-    /// `…` ("■…": a glyph without its count or word says nothing, and some
-    /// fonts draw `◐` wider than its cell, over the next one): the glyph
-    /// goes too.
+    /// `…` ("■…": a glyph without its count or word says nothing, and one
+    /// drawn from a fallback font can be wider than its cell, over the next
+    /// one): the glyph goes too.
     fn clip(mut self, max: usize) -> Spans<'a> {
         if self.width <= max {
             return self;
@@ -209,7 +209,7 @@ fn trailing_glyph(s: &str) -> Option<usize> {
         .map(|g| s.len() - g.len())
 }
 
-/// Compact per-status badges ("◐ 1 ● 2", a cell between glyph and count
+/// Compact per-status badges ("◉ 1 ● 2", a cell between glyph and count
 /// as everywhere) for the statuses in `only`.
 fn badges(counts: &Counts, only: &[Status]) -> Spans<'static> {
     let mut out = Spans::default();

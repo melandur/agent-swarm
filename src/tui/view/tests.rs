@@ -192,7 +192,7 @@ fn main_screen_shows_groups_sessions_preview_and_summary() {
     // sessions hang off their group as a tree, the child one level deeper
     let api = lines.iter().position(|l| l.contains("├─ ● api ")).unwrap();
     assert!(
-        lines[api + 1].contains("│  └─ ◐ api-tests"),
+        lines[api + 1].contains("│  └─ ◉ api-tests"),
         "{}",
         lines[api + 1]
     );
@@ -209,7 +209,7 @@ fn main_screen_shows_groups_sessions_preview_and_summary() {
     // header: name, counts, pass time, tmux state, version
     let top = &lines[0];
     assert!(top.contains("agent-swarm"), "{top}");
-    assert!(top.contains("◐ 1 waiting"), "{top}");
+    assert!(top.contains("◉ 1 waiting"), "{top}");
     assert!(top.contains("✕ 1 error"), "{top}");
     assert!(top.contains("pass 2.3ms"), "{top}");
     assert!(top.contains("tmux ✓"), "{top}");
@@ -646,7 +646,7 @@ fn header_counts_and_status_filter_chips() {
     let top = &lines[0];
     // every status with its glyph, count and name, in the Tab order
     for want in [
-        "◐ 1 waiting",
+        "◉ 1 waiting",
         "● 1 running",
         "○ 1 idle",
         "✕ 1 error",
@@ -659,7 +659,7 @@ fn header_counts_and_status_filter_chips() {
     // the default one; nothing bold (changed deliberately: the glyphs of
     // waiting and error were bold, the counts in the default colour)
     for (count, c) in [
-        ("◐ 1", Color::Yellow),
+        ("◉ 1", Color::Yellow),
         ("✕ 1", Color::Red),
         ("● 1", Color::Green),
         ("○ 1", Color::Reset),
@@ -691,7 +691,7 @@ fn header_counts_and_status_filter_chips() {
             .iter()
             .all(|c| c.modifier.contains(Modifier::REVERSED))
     );
-    for chip in ["◐ 1", "● 1", "○ 1", "✕ 1", "■ 1"] {
+    for chip in ["◉ 1", "● 1", "○ 1", "✕ 1", "■ 1"] {
         assert!(
             cells_of(&buf, 1, chip)
                 .iter()
@@ -703,11 +703,11 @@ fn header_counts_and_status_filter_chips() {
     key(&mut app, KeyCode::Tab);
     let buf = draw(&app, 120, 30);
     let chips = &text(&buf)[1];
-    assert!(chips.contains(" ◐ waiting 1 "), "{chips}");
+    assert!(chips.contains(" ◉ waiting 1 "), "{chips}");
     assert!(chips.contains("Esc clears"), "{chips}");
     // reverse video in the default colours: the strongest contrast in any
     // theme (a yellow chip would be faint on a light one)
-    let active = cells_of(&buf, 1, " ◐ waiting 1 ");
+    let active = cells_of(&buf, 1, " ◉ waiting 1 ");
     assert!(
         active
             .iter()
@@ -723,7 +723,7 @@ fn header_counts_and_status_filter_chips() {
     // a short terminal has no chips line: the header shows the filter
     app.update(Msg::Resize(120, 12), now());
     let lines = text(&draw(&app, 120, 12));
-    assert!(lines[0].contains(" ◐ waiting "), "{}", lines[0]);
+    assert!(lines[0].contains(" ◉ waiting "), "{}", lines[0]);
     // a text filter shows next to the chips
     key(&mut app, KeyCode::Esc);
     app.update(Msg::Resize(120, 30), now());
@@ -737,7 +737,7 @@ fn header_counts_and_status_filter_chips() {
     // narrow: compact counts, the health indicator stays
     let app = sample_app((60, 20));
     let top = &text(&draw(&app, 60, 20))[0];
-    assert!(top.contains("◐ 1 ● 1 ○ 1 ✕ 1 ■ 1"), "{top}");
+    assert!(top.contains("◉ 1 ● 1 ○ 1 ✕ 1 ■ 1"), "{top}");
     assert!(top.contains("tmux ✓"), "{top}");
 }
 
@@ -770,7 +770,7 @@ fn tree_guides_follow_siblings_and_last_children() {
     assert!(row("▾ g (5)").starts_with("▾ g (5)"), "{lines:?}");
     assert!(row("parent").starts_with("├─ ● parent"), "{lines:?}");
     assert!(row("kid-one").starts_with("│  ├─ ○ kid-one"), "{lines:?}");
-    assert!(row("kid-two").starts_with("│  └─ ◐ kid-two"), "{lines:?}");
+    assert!(row("kid-two").starts_with("│  └─ ◉ kid-two"), "{lines:?}");
     // under a last child, the parent's rail stays but its own is blank
     assert!(
         row("grandkid").starts_with("│     └─ ○ grandkid"),
@@ -797,7 +797,7 @@ fn tree_guides_follow_siblings_and_last_children() {
     let has = |p: &str| lines.iter().any(|l| l.starts_with(p));
     assert!(has("● parent"), "{lines:?}");
     assert!(has("├─ ○ kid-one"), "{lines:?}");
-    assert!(has("└─ ◐ kid-two"), "{lines:?}");
+    assert!(has("└─ ◉ kid-two"), "{lines:?}");
     assert!(has("   └─ ○ grandkid"), "{lines:?}");
 }
 
@@ -854,7 +854,7 @@ fn collapsed_groups_keep_their_status_badges() {
     let s = screen(&buf);
     let y = row_of(&buf, "▸ work (3)");
     let line = &text(&buf)[usize::from(y)];
-    assert!(line.contains("◐ 1 ● 1"), "{line}");
+    assert!(line.contains("◉ 1 ● 1"), "{line}");
     let list_w = usize::from(app.areas().list.width);
     let list: Vec<String> = text(&buf)
         .iter()
@@ -866,14 +866,14 @@ fn collapsed_groups_keep_their_status_badges() {
     );
     // the preview lists the members of the collapsed group
     assert!(s.contains("State         collapsed"), "{s}");
-    assert!(s.contains("◐ api-tests"), "{s}");
+    assert!(s.contains("◉ api-tests"), "{s}");
     assert!(s.contains("expand"), "{s}");
     // on a not-selected row the badges keep their colours (glyph and
     // count, never bold: agent-deck's group summary)
     key(&mut app, KeyCode::Up);
     let buf = draw(&app, 100, 30);
     let y = row_of(&buf, "▸ work (3)");
-    for (badge, c) in [("◐ 1", Color::Yellow), ("● 1", Color::Green)] {
+    for (badge, c) in [("◉ 1", Color::Yellow), ("● 1", Color::Green)] {
         assert!(
             cells_of(&buf, y, badge)
                 .iter()
@@ -1610,7 +1610,7 @@ fn no_color_keeps_states_distinguishable() {
     );
     let s = screen(&buf);
     // one glyph per status
-    for g in ["◐", "●", "○", "■", "✕"] {
+    for g in ["◉", "●", "○", "■", "✕"] {
         assert!(s.contains(g), "{g}:\n{s}");
     }
     // attention: bold titles; the selection and chips: reverse video
@@ -2573,7 +2573,7 @@ fn chrome_cells(app: &App, buf: &Buffer) -> Vec<(u16, u16)> {
 fn agent_deck_draws_every_cell_from_its_palette() {
     use crate::tui::theme::{AGENT_DECK, colours, contrast, tokyo_night};
     let palette = colours(&AGENT_DECK);
-    let glyphs = ["⟳", "●", "◐", "○", "■", "✕"];
+    let glyphs = ["⟳", "●", "◉", "○", "■", "✕"];
     let mut popups = 0;
     for (name, mut app) in deck_states() {
         for (w, h) in [(120u16, 35u16), (60, 20), (40, 12)] {
@@ -2697,7 +2697,7 @@ fn agent_deck_selection_chips_and_names() {
     // a status filter: its chip active in the status colour
     key(&mut app, KeyCode::Tab);
     let buf = draw(&app, 120, 35);
-    let waiting = cells_of(&buf, 1, " ◐ waiting 1 ");
+    let waiting = cells_of(&buf, 1, " ◉ waiting 1 ");
     assert!(waiting.iter().all(|c| (c.fg, c.bg) == (BG, YELLOW)));
     assert!(cells_of(&buf, 1, " All 5 ").iter().all(|c| c.bg == SURFACE));
     // the keybinding screen: a purple frame on the surface, a key cap on
@@ -2816,7 +2816,7 @@ fn text_roles_follow_agent_deck_in_both_themes() {
         // glyph and count in one colour, idle in the text colour; the word
         // too in agent-deck (the default colour in the terminal theme)
         for (count, word, cc, wc) in [
-            ("◐ 1", " waiting", yellow, c(tn::YELLOW, Color::Reset)),
+            ("◉ 1", " waiting", yellow, c(tn::YELLOW, Color::Reset)),
             ("● 1", " running", green, c(tn::GREEN, Color::Reset)),
             ("○ 1", " idle", text_c, text_c),
             ("✕ 1", " error", red, c(tn::RED, Color::Reset)),
@@ -2864,7 +2864,7 @@ fn text_roles_follow_agent_deck_in_both_themes() {
             "group",
         );
         is(list_cells(&buf, "(3)"), text_c, none, "group count");
-        is(list_cells(&buf, "◐ 1"), yellow, none, "group summary");
+        is(list_cells(&buf, "◉ 1"), yellow, none, "group summary");
         is(list_cells(&buf, "● 1"), green, none, "group summary");
 
         // the selected title is bold in the bar, whatever its status
@@ -3621,14 +3621,15 @@ fn the_marker_is_on_the_selected_row_only() {
     }
 }
 
-/// The header starts with agent-deck's logo, "● ◐ ○" right before the
-/// name: its dots a cell apart (a `◐` some fonts draw wider than its cell
+/// The header starts with agent-deck's logo, "● ● ○" right before the
+/// name: its dots a cell apart (a glyph a font draws wider than its cell
 /// does not run into the next dot) and always lit, a fixed brand mark in
-/// the running, waiting and idle colours, whatever the sessions' statuses
-/// (none of them, before the first status pass, or all), in both themes.
+/// green, orange (yellow in the terminal theme) and grey, whatever the
+/// sessions' statuses (none of them, before the first status pass, or
+/// all), in both themes; a waiting session's count keeps its yellow `◉`.
 #[test]
 fn the_header_logo_is_a_fixed_mark_its_dots_a_cell_apart() {
-    use crate::tui::theme::tokyo_night::{BG, DIM, GREEN, YELLOW};
+    use crate::tui::theme::tokyo_night::{BG, DIM, GREEN, ORANGE, YELLOW};
     let mixes: [&[Status]; 8] = [
         &[],
         &[Status::Running],
@@ -3646,21 +3647,25 @@ fn the_header_logo_is_a_fixed_mark_its_dots_a_cell_apart() {
         ],
     ];
     for t in Theme::ALL {
-        let (dots, bg) = match t {
-            Theme::AgentDeck => ([GREEN, YELLOW, DIM], BG),
-            Theme::Terminal => ([Color::Green, Color::Yellow, Color::Reset], Color::Reset),
+        let (dots, bg, yellow) = match t {
+            Theme::AgentDeck => ([GREEN, ORANGE, DIM], BG, YELLOW),
+            Theme::Terminal => (
+                [Color::Green, Color::Yellow, Color::Reset],
+                Color::Reset,
+                Color::Yellow,
+            ),
         };
         let check = |app: &App, present: &[Status]| {
             let buf = draw(app, 120, 30);
             let top = &text(&buf)[0];
             let at = format!("{} {present:?}: {top}", t.name());
-            assert!(top.starts_with(" ● ◐ ○ agent-swarm  "), "{at}");
-            for (i, st) in theme::LOGO.iter().enumerate() {
+            assert!(top.starts_with(" ● ● ○ agent-swarm  "), "{at}");
+            for (i, (dot, _)) in theme::LOGO.iter().enumerate() {
                 let x = 1 + 2 * u16::try_from(i).unwrap();
                 let c = &buf[(x, 0)];
-                assert_eq!(c.symbol(), glyph(*st), "{at}");
-                assert_eq!(c.fg, dots[i], "{st}: {at}");
-                assert_eq!(c.bg, bg, "{st}: {at}");
+                assert_eq!(c.symbol(), *dot, "{at}");
+                assert_eq!(c.fg, dots[i], "dot {i}: {at}");
+                assert_eq!(c.bg, bg, "dot {i}: {at}");
                 assert!(
                     !c.modifier
                         .intersects(Modifier::REVERSED | Modifier::DIM | Modifier::BOLD),
@@ -3668,11 +3673,17 @@ fn the_header_logo_is_a_fixed_mark_its_dots_a_cell_apart() {
                 );
                 // a blank cell after each dot, on the frame's background
                 let gap = &buf[(x + 1, 0)];
-                assert_eq!(gap.symbol(), " ", "{st}: {at}");
-                assert_eq!(gap.bg, bg, "{st}: {at}");
+                assert_eq!(gap.symbol(), " ", "dot {i}: {at}");
+                assert_eq!(gap.bg, bg, "dot {i}: {at}");
             }
             // the name right after it, a cell from the last dot
             assert_eq!(col_of(&buf, 0, "agent-swarm"), 7, "{at}");
+            // the waiting status is not the logo's: its own glyph, yellow
+            if present.contains(&Status::Waiting) {
+                let waiting = cells_of(&buf, 0, "◉ 1 waiting");
+                assert_eq!(waiting[0].symbol(), "◉", "{at}");
+                assert_eq!(waiting[0].fg, yellow, "{at}");
+            }
         };
         let mut loading = App::new(settings(), (120, 30), now());
         loading.settings.theme = t;
@@ -3697,7 +3708,7 @@ fn the_header_logo_is_a_fixed_mark_its_dots_a_cell_apart() {
 fn a_narrow_header_drops_the_logo_first() {
     let version = concat!("v", env!("CARGO_PKG_VERSION"));
     let parts = [
-        "◐ 1 waiting",
+        "◉ 1 waiting",
         "● 1 running",
         "○ 1 idle",
         "✕ 1 error",
@@ -3721,7 +3732,7 @@ fn a_narrow_header_drops_the_logo_first() {
                 let buf = draw(&app, w, h);
                 let top = text(&buf).into_iter().next().unwrap_or_default();
                 let at = format!("{} {w}x{h}: {top:?}", t.name());
-                let logo = top.starts_with(" ● ◐ ○ agent-swarm");
+                let logo = top.starts_with(" ● ● ○ agent-swarm");
                 match first {
                     None if logo => {
                         first = Some(w);
@@ -3731,7 +3742,7 @@ fn a_narrow_header_drops_the_logo_first() {
                             assert!(prev.contains(p), "{p}: {prev:?}");
                         }
                     }
-                    None => assert!(!top.contains("● ◐ ○"), "{at}"),
+                    None => assert!(!top.contains("● ● ○"), "{at}"),
                     Some(_) => assert!(logo, "the logo came and went: {at}"),
                 }
                 if logo {
@@ -3755,9 +3766,9 @@ fn a_narrow_header_drops_the_logo_first() {
 /// text: the logo's dots, the header's counts (full and compact), the
 /// filter chips (and the active filter in the header), a group's summary
 /// in the list and the preview, the list rows, the preview's title, fields
-/// and members; a cut takes the glyph with it rather than leave "◐…".
-/// Some fonts draw `◐` wider than its cell; with no gap it runs into what
-/// follows. Every status, in both themes, with each row selected and a
+/// and members; a cut takes the glyph with it rather than leave "◉…".
+/// A glyph drawn from a fallback font can be wider than its cell; with no
+/// gap it runs into what follows. Every status, in both themes, with each row selected and a
 /// group collapsed; the header and chips line (and the header alone,
 /// showing the active filter) at every width from 20 columns. (No pane is
 /// captured: the whole screen is chrome.)
@@ -3844,17 +3855,17 @@ fn a_cut_takes_a_status_glyph_with_it() {
         (text, c.width)
     };
     let is = |text: &str, w: usize| (text.to_string(), w);
-    // in the span that is cut: "◐ 1" in two cells
-    assert_eq!(clip(&["x ", "◐ 1"], 4), is("x …", 3));
+    // in the span that is cut: "◉ 1" in two cells
+    assert_eq!(clip(&["x ", "◉ 1"], 4), is("x …", 3));
     // ending the span before: "■", then " 1 " cut to one cell
     assert_eq!(clip(&[" ", "■", " 1 "], 3), is(" …", 2));
     assert_eq!(clip(&["a ●", " running"], 4), is("a …", 3));
     // otherwise as before: the glyph keeps its gap, the rest is cut
-    assert_eq!(clip(&["◐ 1 waiting"], 5), is("◐ 1 …", 5));
-    assert_eq!(clip(&["◐", " waiting"], 4), is("◐ w…", 4));
+    assert_eq!(clip(&["◉ 1 waiting"], 5), is("◉ 1 …", 5));
+    assert_eq!(clip(&["◉", " waiting"], 4), is("◉ w…", 4));
     assert_eq!(clip(&["abc", "def"], 4), is("abc…", 4));
     // a glyph in the last cell (nothing after it to cut) stays
-    assert_eq!(clip(&["◐", " 1"], 1), is("◐", 1));
+    assert_eq!(clip(&["◉", " 1"], 1), is("◉", 1));
 }
 
 /// `⟳` and `▶` take one cell like every other glyph: with a starting

@@ -501,12 +501,12 @@ unchanged.
 default to it, `recover` is limited to it).
 
 ```
- ● ◐ ○ agent-swarm  ◐ 1 waiting · ● 2 running · ○ 3 idle  pass 2.3ms · tmux ✓ · v0.1.0
-  All 6   ◐ 1   ● 2   ○ 3   ✕ 0   ■ 0   /api   Esc clears
+ ● ● ○ agent-swarm  ◉ 1 waiting · ● 2 running · ○ 3 idle  pass 2.3ms · tmux ✓ · v0.1.0
+  All 6   ◉ 1   ● 2   ○ 3   ✕ 0   ■ 0   /api   Esc clears
  SESSIONS 6 ───────────────────────┬─ PREVIEW ─────────────────────────────────────────
- ▾ work (3)                ◐ 1 ● 1 │ api  ● running                      claude   work
+ ▾ work (3)                ◉ 1 ● 1 │ api  ● running                      claude   work
 ▶├─ ● api                   claude │
- │  └─ ◐ api-tests          claude │ Status        ● running · 2m ago
+ │  └─ ◉ api-tests          claude │ Status        ● running · 2m ago
  └─ ○ docs                   shell │ Path          ~/code/api
  ▾ personal (3)                    │ …
                                    │ Output ─────────────────────────────────── live ─
@@ -515,8 +515,8 @@ default to it, `recover` is limited to it).
   ⏎  attach   x  stop   n  new  │   /  filter   ⇥  status        │   ?  keys   q  quit
 ```
 
-* **Header.** agent-deck's logo, `● ◐ ○` (a fixed mark: its dots a cell
-  apart and always in the running, waiting and idle colours; the counts
+* **Header.** agent-deck's logo, `● ● ○` (a fixed mark: its dots a cell
+  apart and always green, orange and grey, not status glyphs; the counts
   next to it say which statuses are present), the app name (and the `-g`
   group), the sessions per status, and on the right the
   time of the last status pass, the health of tmux (`tmux ✓`, `tmux: no
@@ -533,13 +533,16 @@ default to it, `recover` is limited to it).
 * **Sessions** (left): groups with their counts and status badges (`▾`
   expanded, `▸` collapsed, remembered in the database), sessions hanging off
   them as a tree (`├─`, `└─`, children under their parent). A row shows the
-  status glyph (agent-deck's: `⟳` starting, `●` running, `◐` waiting, `○`
+  status glyph (agent-deck's: `⟳` starting, `●` running, `◉` waiting, `○`
   idle, `■` stopped, `✕` error), the title (bold when the session works or
   waits, underlined after an error, as agent-deck draws it), why it waits
   or how it died, and the tool at the row's end
   (narrow rows shorten the title first; the times are in the preview). The
-  selection is a bar (reverse video in the `terminal` theme) with a `▶` in
-  the gutter; archived sessions are italic. The title says how many
+  waiting glyph differs from agent-deck's half-filled circle (U+25D0)
+  because common terminal fonts lack that character, and one drawn from a
+  fallback font comes out oversized, over the next cell. The selection is
+  a bar (reverse video in the `terminal` theme) with a `▶` in the gutter;
+  archived sessions are italic. The title says how many
   sessions are listed (`3/9` while filtering) and how many rows are
   scrolled off (`↑2 ↓5`).
 * **Preview** (right, from 72 columns): the selected session's title, status
@@ -716,10 +719,11 @@ still applies until the TUI exits and the error is shown.
   background (`#1a1b26`; popups on `#24283b`): accent blue (`#7aa2f7`) for
   the app name, section titles, the preview's title, key chips, the active
   filter chip and the selection bar (dark text on it, the selected title
-  bold); cyan group names; status colours on the glyphs (the logo's dots
-  too) and status words (green running, yellow waiting and starting, red
-  error, grey idle and stopped); a counted status in one colour, glyph,
-  count and word ("● 2 running" in the header, "● 2" on the filter chips
+  bold); cyan group names; the logo's dots green, orange (`#ff9e64`) and
+  grey; status colours on the glyphs and status words (green running,
+  yellow waiting and starting, red error, grey idle and stopped); a
+  counted status in one colour, glyph, count and word ("● 2 running" in
+  the header, "● 2" on the filter chips
   and after a group's name; idle in the text colour); session titles bold
   while the session works or waits and underlined after an error; filter chips with sessions
   on the surface colour, the active one filled in its status colour; tool
@@ -740,8 +744,8 @@ still applies until the TUI exits and the error is shown.
 * **`terminal`**: only the terminal's own palette (no RGB, no 256-colour
   indices) and its own background, so the UI follows the terminal theme;
   only colours that read on dark and light backgrounds; the selection and
-  chips in reverse video, the logo's dots green, yellow and in the default
-  colour. Counted
+  chips in reverse video, the logo's dots green, yellow (ANSI has no
+  orange) and in the default colour. Counted
   statuses have their glyph and count in the status colour, their words
   in the default colour; titles, notes and hints have the same weights,
   underlines and italics as in `agent-deck`, dim where it uses its dim

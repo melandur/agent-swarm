@@ -428,8 +428,8 @@ fn agent_deck_text_has_enough_contrast() {
     }
 }
 
-/// agent-deck's glyphs: one per status, the selection marker, the logo's
-/// dots. Each is one cell, measured as the TUI measures every glyph
+/// agent-deck's glyphs (but for waiting's `◉`, see [`glyph`]): one per
+/// status, the selection marker, the logo's dots. Each is one cell, measured as the TUI measures every glyph
 /// (`unicode-width`), and laid out so by ratatui.
 #[test]
 fn glyphs_are_agent_decks_and_one_cell_wide() {
@@ -438,7 +438,7 @@ fn glyphs_are_agent_decks_and_one_cell_wide() {
     let table = [
         (Status::Starting, "⟳"),
         (Status::Running, "●"),
-        (Status::Waiting, "◐"),
+        (Status::Waiting, "◉"),
         (Status::Idle, "○"),
         (Status::Stopped, "■"),
         (Status::Error, "✕"),
@@ -451,9 +451,14 @@ fn glyphs_are_agent_decks_and_one_cell_wide() {
     distinct.dedup();
     assert_eq!(distinct.len(), STATUSES.len(), "one glyph per status");
     assert_eq!(MARKER, "▶");
-    let logo: Vec<&str> = LOGO.iter().map(|s| glyph(*s)).collect();
-    assert_eq!(logo.join(" "), "● ◐ ○");
-    for g in STATUSES.iter().map(|s| glyph(*s)).chain([MARKER]) {
+    let logo = LOGO.map(|(g, _)| g);
+    assert_eq!(logo.join(" "), "● ● ○");
+    for g in STATUSES
+        .iter()
+        .map(|s| glyph(*s))
+        .chain([MARKER])
+        .chain(logo)
+    {
         assert_eq!(crate::tui::text::width(g), 1, "{g}");
         assert_eq!(crate::core::text::width(g), 1, "{g} in a terminal");
         let laid: usize = Span::raw(g)
@@ -464,31 +469,60 @@ fn glyphs_are_agent_decks_and_one_cell_wide() {
     }
 }
 
-/// The header logo is a fixed brand mark: each dot always in its status
-/// glyph's colour (running green, waiting yellow, idle the idle glyph's
-/// colour), plain (no bold, no dim), in both themes; the terminal theme in
-/// its ANSI green, yellow and default colour.
+/// The header logo is a fixed brand mark, "● ● ○": green (the running
+/// glyph's colour), orange (the logo's own role, not the waiting glyph's
+/// nor Claude's) and grey (the idle glyph's colour), plain (no bold, no
+/// dim), in both themes; the terminal theme, which has no orange, in its
+/// ANSI green, yellow and default colour. The waiting glyph stays `◉` in
+/// yellow.
 #[test]
-fn the_logo_dots_are_always_in_their_status_colours() {
+fn the_logo_dots_are_green_orange_and_grey() {
+    assert_eq!(
+        LOGO,
+        [
+            ("●", LogoRole::Status(Status::Running)),
+            ("●", LogoRole::Logo),
+            ("○", LogoRole::Status(Status::Idle)),
+        ]
+    );
     for (theme, want) in [
-        (Theme::AgentDeck, [GREEN, YELLOW, DIM]),
+        (Theme::AgentDeck, [GREEN, ORANGE, DIM]),
         (Theme::Terminal, [Color::Green, Color::Yellow, Color::Reset]),
     ] {
         let _t = apply(theme);
-        for (s, c) in LOGO.into_iter().zip(want) {
-            assert_eq!(logo(s), Style::new().fg(c), "{} {s}", theme.name());
-            assert_eq!(logo(s).fg, Some(status_color(s)), "{} {s}", theme.name());
+        let at = theme.name();
+        for ((g, role), c) in LOGO.into_iter().zip(want) {
+            assert_eq!(logo(role), Style::new().fg(c), "{at} {g} {role:?}");
+            if let LogoRole::Status(s) = role {
+                assert_eq!(logo(role).fg, Some(status_color(s)), "{at} {s}");
+            }
         }
+        assert_eq!(palette().logo, want[1], "{at}");
         // three different colours: the mark reads as a logo, not a smudge
-        let mut colours: Vec<String> = LOGO.iter().map(|s| format!("{:?}", logo(*s).fg)).collect();
+        let mut colours: Vec<String> = LOGO
+            .iter()
+            .map(|(_, r)| format!("{:?}", logo(*r).fg))
+            .collect();
         colours.sort_unstable();
         colours.dedup();
-        assert_eq!(colours.len(), LOGO.len(), "{}", theme.name());
+        assert_eq!(colours.len(), LOGO.len(), "{at}");
+        // the waiting status keeps its glyph and colour
+        assert_eq!(glyph(Status::Waiting), "◉", "{at}");
+        let yellow = if theme == Theme::AgentDeck {
+            YELLOW
+        } else {
+            Color::Yellow
+        };
+        assert_eq!(status_color(Status::Waiting), yellow, "{at}");
     }
-    // the dots are graphics: they read on the frame (3, as status glyphs)
+    // agent-deck: the orange is Tokyo Night's (Claude's too), a role of its own
     let _t = apply(Theme::AgentDeck);
-    for s in LOGO {
-        assert!(contrast(logo(s).fg.unwrap(), BG).unwrap() >= 3.0, "{s}");
+    assert_eq!(tool_color("claude"), ORANGE);
+    assert_ne!(logo(LogoRole::Logo).fg, Some(status_color(Status::Waiting)));
+    // the dots are graphics: they read on the frame (3, as status glyphs)
+    for (g, role) in LOGO {
+        let ratio = contrast(logo(role).fg.unwrap(), BG).unwrap();
+        assert!(ratio >= 3.0, "{g} {role:?} {ratio:.2}");
     }
 }
 
