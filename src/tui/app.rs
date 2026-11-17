@@ -319,10 +319,13 @@ pub struct Prompt {
     pub completion: Option<(String, usize)>,
 }
 
+/// A field of the new-session dialog. `Title` is the session's name (the
+/// dialog labels it "Name"); it comes first and has the focus when the
+/// dialog opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NewField {
-    Path,
     Title,
+    Path,
     Group,
     Tool,
     Account,
@@ -330,9 +333,10 @@ pub enum NewField {
 }
 
 impl NewField {
+    /// In display order (the order Tab moves through).
     pub const ALL: [NewField; 6] = [
-        NewField::Path,
         NewField::Title,
+        NewField::Path,
         NewField::Group,
         NewField::Tool,
         NewField::Account,
@@ -727,6 +731,105 @@ impl App {
 
     pub fn filtering(&self) -> bool {
         !self.filter.trim().is_empty() || self.status_filter.is_some()
+    }
+
+    /// Whether `cmd` does something for the selected row right now: the
+    /// reducer takes it (no "select a session first", no busy session, no
+    /// folding while filtering) and the core does not refuse what it asks
+    /// for (starting a live or archived session, stopping a stopped one,
+    /// acknowledging without a finished turn, deleting the ungrouped
+    /// pseudo-group). The footer offers the selection's actions only when
+    /// this holds. Actions that do not depend on the selection (moving,
+    /// filters, the keybinding screen, quit) are always offered.
+    pub fn offers(&self, cmd: Cmd) -> bool {
+        let row = self.selected_row();
+        let s = self.selected_session();
+        let busy = s.is_some_and(|s| self.pending.contains_key(&s.id));
+        // Something to stop: a live status, or a pane still there (start
+        // refuses a live pane whatever the status says).
+        let running =
+            s.is_some_and(|s| s.status.is_live() || self.pane(s).is_some_and(|p| !p.dead));
+        let archived = s.is_some_and(|s| s.archived_at.is_some());
+        let startable = s.is_some() && !running && !archived && !busy;
+        let group = match row {
+            Some(Row::Group {
+                name, collapsed, ..
+            }) => Some((name, *collapsed)),
+            _ => None,
+        };
+        let folds = !self.filtering();
+        match cmd {
+            Cmd::Attach => match row {
+                Some(Row::Group { .. }) => folds,
+                // live: attach; otherwise start first (asks)
+                Some(Row::Session { .. }) => s.is_some_and(|s| s.status.is_live()) || startable,
+                None => false,
+            },
+            Cmd::ToggleGroup => folds && group.is_some(),
+            Cmd::Expand => folds && group.is_some_and(|(_, c)| c),
+            Cmd::Collapse => {
+                folds
+                    && match (group, s) {
+                        (Some((_, collapsed)), _) => !collapsed,
+                        // a session folds its group (one with a header)
+                        (None, Some(s)) => self.find(&RowKey::Group(s.group.clone())).is_some(),
+                        (None, None) => false,
+                    }
+            }
+            Cmd::Start => startable,
+            Cmd::Stop => running && !busy,
+            Cmd::Restart => running && !archived && !busy,
+            Cmd::Ack => {
+                !busy
+                    && s.is_some_and(|s| {
+                        s.status == Status::Waiting
+                            && s.status_detail.as_deref()
+                                == Some(crate::core::hook::DETAIL_TURN_COMPLETE)
+                    })
+            }
+            Cmd::Delete => match group {
+                Some((name, _)) => name.is_some(),
+                None => s.is_some() && !busy,
+            },
+            Cmd::NewChild | Cmd::Rename | Cmd::Move => s.is_some(),
+            Cmd::NextWaiting => {
+                let listed = self.rows.iter().any(|r| match r {
+                    Row::Session { index, .. } => self
+                        .sessions
+                        .get(*index)
+                        .is_some_and(|s| s.status == Status::Waiting),
+                    Row::Group { .. } => false,
+                });
+                // (a hidden one is found by expanding its group, which a
+                // filter does not allow)
+                listed
+                    || (!self.filtering()
+                        && self.sessions.iter().any(|s| {
+                            s.status == Status::Waiting && self.collapsed.contains(&s.group)
+                        }))
+            }
+            Cmd::Recover => self.recover.count > 0,
+            Cmd::ClearFilters => self.filtering(),
+            Cmd::Down
+            | Cmd::Up
+            | Cmd::Top
+            | Cmd::Bottom
+            | Cmd::PageDown
+            | Cmd::PageUp
+            | Cmd::HalfPageDown
+            | Cmd::HalfPageUp
+            | Cmd::New
+            | Cmd::ToggleArchived
+            | Cmd::Filter
+            | Cmd::NextStatus
+            | Cmd::PrevStatus
+            | Cmd::Keys
+            | Cmd::Quit
+            | Cmd::FilterDown
+            | Cmd::FilterUp
+            | Cmd::FilterKeep
+            | Cmd::FilterClear => true,
+        }
     }
 
     /// The earliest timer the runtime must wake up for.
@@ -1876,7 +1979,7 @@ impl App {
             tool,
             account: 0,
             start: true,
-            focus: NewField::Path,
+            focus: NewField::Title,
             error: None,
             busy: None,
             parent,

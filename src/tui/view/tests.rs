@@ -351,7 +351,7 @@ fn dialog_errors_wrap_and_are_shown_in_full() {
     use crate::tui::app::{ActionOutcome, Effect};
     let clash = "cannot move 'shell': a session titled 'shell' already exists in group \
                  'a-rather-long-group-name'; rename one of them first";
-    for (open, w) in [('m', 64u16), ('R', 64), ('n', 76)] {
+    for (open, w) in [('m', 66u16), ('R', 66), ('n', 78)] {
         let mut app = sample_app((100, 30));
         key(&mut app, KeyCode::Char(open));
         // (the new-session dialog needs a path, which it has from the cwd)
@@ -379,7 +379,7 @@ fn dialog_errors_wrap_and_are_shown_in_full() {
             now(),
         );
         let s = screen(&draw(&app, 100, 30));
-        let lines = error_lines(Some(&clash.to_string()), w);
+        let lines = error_lines(Some(&clash.to_string()), popup_inner_width(w));
         assert!(lines.len() > 1, "{open}: the message should need wrapping");
         for l in &lines {
             let text: String = l.spans.iter().map(|s| s.content.as_ref()).collect();
@@ -782,6 +782,50 @@ fn tree_guides_follow_siblings_and_last_children() {
     assert!(has("   └─ ○ grandkid"), "{lines:?}");
 }
 
+/// A list row ends with the tool name, right-aligned; no age (the preview
+/// has the times). Narrow rows shorten the title first and keep the tool
+/// while there is room for it.
+#[test]
+fn list_rows_show_the_tool_and_no_age() {
+    let (mut s, g) = sample_sessions();
+    s[2].last_activity_at = Some(WALL0 - 20 * 3_600_000);
+    s[4].last_activity_at = Some(WALL0 - 3 * 86_400_000);
+    s[3].tool = crate::core::model::Tool::Shell;
+    let is_age = |t: &str| {
+        t.is_ascii()
+            && t.len() >= 2
+            && t[..t.len() - 1].bytes().all(|b| b.is_ascii_digit())
+            && t.ends_with(['s', 'm', 'h', 'd'])
+    };
+    for w in [200u16, 120, 100, 80, 60, 40, 30, 24, 20] {
+        let app = app_with(s.clone(), g.clone(), (w, 30));
+        let buf = draw(&app, w, 30);
+        let a = app.areas();
+        let mut list = a.list_inner;
+        list.width = list.width.min(a.divider.map_or(w, |d| d.x));
+        let rows = region_text(&buf, list);
+        for (row, line) in app.rows.iter().zip(rows.lines()) {
+            let Row::Session { index, .. } = row else {
+                continue;
+            };
+            let at = format!("width {w}: {line:?}\n{rows}");
+            assert!(!line.split_whitespace().any(is_age), "an age in {at}");
+            let tool = app.sessions[*index].tool.as_str();
+            let lw = usize::from(list.width);
+            if lw >= 24 {
+                // right-aligned, one cell from the edge
+                assert!(line.ends_with(&format!(" {tool} ")), "{at}");
+                // a long title gives way, not the tool
+                if app.sessions[*index].title.starts_with("a really long") {
+                    assert!(line.contains("a really") && line.contains('…'), "{at}");
+                }
+            } else {
+                assert!(!line.contains(&format!(" {tool} ")), "{at}");
+            }
+        }
+    }
+}
+
 #[test]
 fn collapsed_groups_keep_their_status_badges() {
     let mut app = sample_app((100, 30));
@@ -873,47 +917,601 @@ fn the_selection_is_a_bar_that_keeps_the_glyph_colour() {
     );
 }
 
-/// Footer hints from most to least important.
-const HINT_PRIORITY: [&str; 16] = [
-    "keys", "quit", "attach", "new", "filter", "start", "stop", "status", "waiting", "delete",
-    "restart", "rename", "move", "child", "ack", "archived",
-];
-
-#[test]
-fn footer_hints_degrade_by_importance() {
-    let mut previous = usize::MAX;
-    for w in [220u16, 170, 120, 100, 80, 60, 40, 24] {
-        let app = sample_app((w, 30));
-        let buf = draw(&app, w, 30);
-        let footer = text(&buf).last().unwrap().clone();
-        let words: Vec<&str> = footer.split_whitespace().collect();
-        let shown: Vec<bool> = HINT_PRIORITY.iter().map(|h| words.contains(h)).collect();
-        assert!(shown[0] && shown[1], "keys and quit always: {footer:?}");
-        let n = shown.iter().filter(|s| **s).count();
-        assert!(
-            shown.iter().take(n).all(|s| *s),
-            "least important dropped first at {w}: {footer:?}"
-        );
-        assert!(n <= previous, "{w}: {footer:?}");
-        previous = n;
-        // key caps are chips: the key in reverse video
-        let y = buf.area.height - 1;
-        let q = cells_of(&buf, y, " q ");
-        assert!(q.iter().all(|c| c.modifier.contains(Modifier::REVERSED)));
-        // keys and quit sit at the right edge
-        assert!(footer.trim_end().ends_with("quit"), "{footer:?}");
-        if w >= 220 {
-            assert_eq!(n, HINT_PRIORITY.len(), "{footer:?}");
+/// The text of a part of the screen, row by row.
+fn region_text(buf: &Buffer, r: Rect) -> String {
+    let mut out = String::new();
+    for y in r.y..r.y + r.height {
+        let mut skip = 0;
+        for x in r.x..r.x + r.width {
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            let sym = buf[(x, y)].symbol();
+            skip = width(sym).saturating_sub(1);
+            out.push_str(sym);
         }
-        if w <= 40 {
-            assert!(n < 6, "{footer:?}");
+        out.push('\n');
+    }
+    out
+}
+
+/// Whether a cell is drawn as a key cap of the app's theme.
+fn is_cap(app: &App, c: &ratatui::buffer::Cell) -> bool {
+    let _palette = theme::apply(app.settings.theme);
+    let cap = theme::key_chip();
+    c.fg == cap.fg.unwrap_or(Color::Reset)
+        && c.bg == cap.bg.unwrap_or(theme::base().bg.unwrap_or(Color::Reset))
+        && c.modifier.contains(cap.add_modifier)
+}
+
+/// The footer's key chips as drawn, in groups (split at the separators):
+/// (key, what it does). Chips are found by the key cap style, so a cut
+/// chip or a cap without its word shows.
+fn footer_groups(app: &App, buf: &Buffer) -> Vec<Vec<(String, String)>> {
+    let y = buf.area.height - 1;
+    // runs of cap / not-cap cells
+    let mut runs: Vec<(bool, String)> = Vec::new();
+    let mut skip = 0;
+    for x in 0..buf.area.width {
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        let c = &buf[(x, y)];
+        skip = width(c.symbol()).saturating_sub(1);
+        let cap = is_cap(app, c);
+        match runs.last_mut() {
+            Some((k, s)) if *k == cap => s.push_str(c.symbol()),
+            _ => runs.push((cap, c.symbol().to_string())),
         }
     }
-    // a group row: Enter folds it
-    let mut app = sample_app((120, 30));
-    key(&mut app, KeyCode::Down);
-    let footer = text(&draw(&app, 120, 30)).last().unwrap().clone();
-    assert!(footer.contains("⏎  fold"), "{footer}");
+    let mut groups: Vec<Vec<(String, String)>> = vec![Vec::new()];
+    let mut key: Option<String> = None;
+    for (cap, s) in runs {
+        if cap {
+            assert!(key.is_none(), "a key cap without its word: {s:?}");
+            key = Some(s.trim().to_string());
+            continue;
+        }
+        let mut parts = s.split('│');
+        let word = parts.next().unwrap_or("").trim().to_string();
+        if let Some(k) = key.take() {
+            groups.last_mut().unwrap().push((k, word));
+        } else {
+            assert!(word.is_empty(), "a word without a key cap: {word:?}");
+        }
+        for rest in parts {
+            assert!(rest.trim().is_empty(), "text after a separator: {rest:?}");
+            groups.push(Vec::new());
+        }
+    }
+    assert!(key.is_none(), "a key cap at the edge");
+    groups.retain(|g| !g.is_empty());
+    groups
+}
+
+/// The groups as "key label" strings (for readable expectations).
+fn chip_words(groups: &[Vec<(String, String)>]) -> Vec<Vec<String>> {
+    groups
+        .iter()
+        .map(|g| g.iter().map(|(k, l)| format!("{k} {l}")).collect())
+        .collect()
+}
+
+/// The footer's chips (all groups) as "key label" strings.
+fn footer_chips(app: &App, w: u16, h: u16) -> Vec<Vec<String>> {
+    chip_words(&footer_groups(app, &draw(app, w, h)))
+}
+
+/// Main-screen states, each with a different kind of selection (built
+/// fresh for every use: a key press changes the app).
+/// A named way to build an app in some state.
+type State = (&'static str, fn() -> App);
+
+fn selection_states() -> Vec<State> {
+    fn select_row(mut app: App, pick: impl Fn(&App, &Row) -> bool) -> App {
+        let i = app
+            .rows
+            .iter()
+            .position(|r| pick(&app, r))
+            .unwrap_or_else(|| panic!("no such row:\n{}", screen(&draw(&app, 220, 30))));
+        app.selected = i;
+        app.update(Msg::Tick, now());
+        app
+    }
+    fn select(app: App, title: &str) -> App {
+        select_row(
+            app,
+            |a, r| matches!(r, Row::Session { index, .. } if a.sessions[*index].title == title),
+        )
+    }
+    fn group_row(app: App, name: Option<&str>) -> App {
+        select_row(
+            app,
+            |_, r| matches!(r, Row::Group { name: n, .. } if n.as_deref() == name),
+        )
+    }
+    vec![
+        ("group expanded", || {
+            group_row(sample_app((220, 30)), Some("work"))
+        }),
+        ("group collapsed", || {
+            let mut a = group_row(sample_app((220, 30)), Some("work"));
+            key(&mut a, KeyCode::Char(' '));
+            a
+        }),
+        ("ungrouped group", || group_row(sample_app((220, 30)), None)),
+        ("group while filtering", || {
+            let mut a = sample_app((220, 30));
+            key(&mut a, KeyCode::Tab); // waiting: the work group and api-tests
+            group_row(a, Some("work"))
+        }),
+        ("running", || select(sample_app((220, 30)), "api")),
+        ("idle", || {
+            select(
+                sample_app((220, 30)),
+                "a really long session title that cannot possibly fit in the list pane",
+            )
+        }),
+        ("starting", || {
+            let (mut s, g) = sample_sessions();
+            s[2].status = Status::Starting;
+            select(app_with(s, g, (220, 30)), &s_title(2))
+        }),
+        ("waiting, turn complete", || {
+            select(sample_app((220, 30)), "api-tests")
+        }),
+        ("waiting, permission", || {
+            let (mut s, g) = sample_sessions();
+            s[1].status_detail = Some("permission_prompt".into());
+            select(app_with(s, g, (220, 30)), "api-tests")
+        }),
+        ("stopped", || select(sample_app((220, 30)), "docs")),
+        ("error", || {
+            select(
+                sample_app((220, 30)),
+                "日本語のタイトルはとても長いです本当に長い",
+            )
+        }),
+        ("error, pane still live", || {
+            let mut a = sample_app((220, 30));
+            let p = pane("as-a4");
+            a.snapshot
+                .as_mut()
+                .unwrap()
+                .sessions
+                .insert("as-a4".into(), p);
+            select(a, "日本語のタイトルはとても長いです本当に長い")
+        }),
+        ("archived", || {
+            let (mut s, g) = sample_sessions();
+            s[4].archived_at = Some(WALL0 - 1_000);
+            let mut a = app_with(s, g, (220, 30));
+            key(&mut a, KeyCode::Char('A'));
+            a.flash = None;
+            select(a, "docs")
+        }),
+        ("running, busy", || {
+            let mut a = select(sample_app((220, 30)), "api");
+            a.pending.insert("a1".into(), "stopping".into());
+            a
+        }),
+        ("stopped, busy", || {
+            let mut a = select(sample_app((220, 30)), "docs");
+            a.pending.insert("a5".into(), "starting".into());
+            a
+        }),
+        ("empty list", || app_with(vec![], vec![], (220, 30))),
+    ]
+}
+
+/// The title of `sample_sessions()[i]`.
+fn s_title(i: usize) -> String {
+    sample_sessions().0[i].title.clone()
+}
+
+/// The footer offers exactly what the selection can do, labelled for it;
+/// the list's and the app's chips follow in their own groups.
+#[test]
+fn footer_offers_what_the_selection_can_do() {
+    let list = ["/ filter", "⇥ status", "w waiting", "A archived"];
+    let app_group = ["? keys", "q quit"];
+    let session = |first: &[&str]| -> Vec<String> {
+        first
+            .iter()
+            .chain(&["n new", "c child", "R rename", "m move", "d delete"])
+            .map(|s| s.to_string())
+            .collect()
+    };
+    let expect: Vec<(&str, Vec<String>)> = vec![
+        (
+            "group expanded",
+            vec![
+                "⏎ fold".into(),
+                "n new session here".into(),
+                "d delete group".into(),
+            ],
+        ),
+        (
+            "group collapsed",
+            vec![
+                "⏎ expand".into(),
+                "n new session here".into(),
+                "d delete group".into(),
+            ],
+        ),
+        // the ungrouped sessions are no group that could be deleted
+        (
+            "ungrouped group",
+            vec!["⏎ fold".into(), "n new session here".into()],
+        ),
+        // groups stay expanded while filtering: no folding
+        (
+            "group while filtering",
+            vec!["n new session here".into(), "d delete group".into()],
+        ),
+        ("running", session(&["⏎ attach", "x stop", "r restart"])),
+        ("idle", session(&["⏎ attach", "x stop", "r restart"])),
+        ("starting", session(&["⏎ attach", "x stop", "r restart"])),
+        (
+            "waiting, turn complete",
+            session(&["⏎ attach", "x stop", "r restart", "a ack"]),
+        ),
+        (
+            "waiting, permission",
+            session(&["⏎ attach", "x stop", "r restart"]),
+        ),
+        ("stopped", session(&["⏎ start+attach", "s start"])),
+        ("error", session(&["⏎ start+attach", "s start"])),
+        // a live pane is stopped (start and attach would be refused)
+        ("error, pane still live", session(&["x stop", "r restart"])),
+        // archived: nothing can start it
+        ("archived", session(&[])),
+        // an action in flight: only what does not touch it
+        (
+            "running, busy",
+            vec![
+                "⏎ attach".into(),
+                "n new".into(),
+                "c child".into(),
+                "R rename".into(),
+                "m move".into(),
+            ],
+        ),
+        (
+            "stopped, busy",
+            vec![
+                "n new".into(),
+                "c child".into(),
+                "R rename".into(),
+                "m move".into(),
+            ],
+        ),
+        ("empty list", vec!["n new".into()]),
+    ];
+    let states = selection_states();
+    assert_eq!(states.len(), expect.len());
+    for ((name, make), (ename, want)) in states.iter().zip(&expect) {
+        assert_eq!(name, ename);
+        for theme in Theme::ALL {
+            let mut app = make();
+            app.settings.theme = theme;
+            let got = footer_chips(&app, 220, 30);
+            let mut list: Vec<String> = list.iter().map(|s| s.to_string()).collect();
+            if *name == "empty list" {
+                // nothing waits
+                list.retain(|s| s != "w waiting");
+            }
+            let want = vec![
+                want.clone(),
+                list,
+                app_group.iter().map(|s| s.to_string()).collect(),
+            ];
+            assert_eq!(
+                got,
+                want,
+                "{name} ({}):\n{}",
+                theme.name(),
+                screen(&draw(&app, 220, 30))
+            );
+        }
+    }
+    // nothing waits: no "waiting" chip
+    let (mut s, g) = sample_sessions();
+    s[1].status = Status::Idle;
+    let app = app_with(s, g, (220, 30));
+    let got = footer_chips(&app, 220, 30);
+    assert_eq!(got[1], ["/ filter", "⇥ status", "A archived"], "{got:?}");
+}
+
+/// What a key press did, as far as the selection's actions go: whether
+/// it was taken (and what it asked for would be done by the core), or
+/// refused / did nothing.
+fn accepted(app: &mut App, cmd: Cmd) -> Result<(), String> {
+    use crate::tui::app::{Action, ConfirmKind, Dialog, Effect};
+    let Some(k) = app.keymap.keys(cmd).first().copied() else {
+        return Err("unbound".into());
+    };
+    let state = |a: &App| {
+        (
+            a.mode.clone(),
+            a.selected,
+            a.collapsed.clone(),
+            a.status_filter,
+            a.show_archived,
+        )
+    };
+    app.flash = None;
+    let before = state(app);
+    let fx = app.update(Msg::Key(k.event()), now());
+    let after = state(app);
+    let flash = app.flash.as_ref().map(|f| f.text.clone());
+    // The core's rules (see core::manager): start refuses a live pane and
+    // an archived session; attach needs a live one; stop and restart only
+    // do something to a running one (a restart of a stopped one is a
+    // start); ack only changes a finished turn.
+    let session = |id: &str| app.session(id).unwrap().clone();
+    let live_pane = |s: &Session| app.pane(s).is_some_and(|p| !p.dead);
+    let running = |s: &Session| s.status.is_live() || live_pane(s);
+    let startable = |s: &Session| !running(s) && s.archived_at.is_none();
+    for e in &fx {
+        let ok = match e {
+            Effect::Run(r) => match &r.action {
+                Action::Start(id) => startable(&session(id)),
+                Action::Stop(id) => running(&session(id)),
+                Action::Restart(id) => {
+                    let s = session(id);
+                    running(&s) && s.archived_at.is_none()
+                }
+                Action::Ack(id) => {
+                    let s = session(id);
+                    s.status == Status::Waiting
+                        && s.status_detail.as_deref() == Some("turn-complete")
+                }
+                _ => true,
+            },
+            Effect::Attach(id) => session(id).status.is_live(),
+            _ => true,
+        };
+        if !ok {
+            return Err(format!("the core would refuse or ignore {e:?}"));
+        }
+    }
+    if let Mode::Dialog(Dialog::Confirm(c)) = &app.mode {
+        if let ConfirmKind::StartAttach(id) = &c.kind {
+            if !startable(&session(id)) {
+                return Err(format!("starting {id} would be refused"));
+            }
+        }
+    }
+    if cmd == Cmd::NextWaiting {
+        // (on the only waiting session it stays there)
+        return match flash {
+            Some(f) => Err(f),
+            None => Ok(()),
+        };
+    }
+    if fx.is_empty() && after == before {
+        return Err(flash.unwrap_or_else(|| "nothing happened".into()));
+    }
+    Ok(())
+}
+
+/// The footer and the reducer agree: every chip's key is taken for the
+/// selection, and what the selection can do is exactly what
+/// `App::offers` (which the footer shows) says, for every action that
+/// depends on it.
+#[test]
+fn every_footer_chip_is_taken_by_the_reducer() {
+    use crate::tui::keys::{ACTIONS, Scope};
+    let selection_cmds = [
+        Cmd::Attach,
+        Cmd::ToggleGroup,
+        Cmd::Collapse,
+        Cmd::Expand,
+        Cmd::New,
+        Cmd::NewChild,
+        Cmd::Start,
+        Cmd::Stop,
+        Cmd::Restart,
+        Cmd::Ack,
+        Cmd::Delete,
+        Cmd::Rename,
+        Cmd::Move,
+        Cmd::NextWaiting,
+    ];
+    let mut chips = 0;
+    for (name, make) in selection_states() {
+        for cmd in selection_cmds {
+            let offered = make().offers(cmd);
+            let got = accepted(&mut make(), cmd);
+            assert_eq!(
+                offered,
+                got.is_ok(),
+                "{name}: {} offered {offered}, pressed: {got:?}",
+                cmd.id()
+            );
+        }
+        // the chips on screen, pressed
+        let app = make();
+        for (key, label) in footer_groups(&app, &draw(&app, 220, 30)).concat() {
+            let cmd = ACTIONS
+                .iter()
+                .filter(|d| d.scope == Scope::List)
+                .find(|d| app.keymap.keys(d.cmd).iter().any(|k| k.label() == key))
+                .unwrap_or_else(|| panic!("{name}: no action has the key {key}"))
+                .cmd;
+            if matches!(cmd, Cmd::Keys | Cmd::Quit) {
+                continue;
+            }
+            let got = accepted(&mut make(), cmd);
+            assert!(got.is_ok(), "{name}: {key} {label}: {got:?}");
+            chips += 1;
+        }
+    }
+    assert!(chips > 80, "{chips}");
+}
+
+/// A narrower footer drops whole chips, the least important first (each
+/// group keeps its own order), keeps its groups apart, and keeps `keys`
+/// and `quit` as long as anything is shown.
+#[test]
+fn footer_hints_degrade_by_importance() {
+    let states = selection_states();
+    let wanted = [
+        "group expanded",
+        "running",
+        "stopped",
+        "waiting, turn complete",
+        "empty list",
+    ];
+    for (name, make) in states.iter().filter(|(n, _)| wanted.contains(n)) {
+        for theme in Theme::ALL {
+            let mut app = make();
+            app.settings.theme = theme;
+            // every chip the selection would show, by importance
+            let all = bars::footer_hints(&app);
+            let mut by_prio: Vec<String> = {
+                let mut v: Vec<&bars::Hint> = all.iter().collect();
+                v.sort_by_key(|h| h.prio);
+                v.iter().map(|h| format!("{} {}", h.key, h.label)).collect()
+            };
+            let mut previous = usize::MAX;
+            for w in [220u16, 160, 120, 100, 80, 60, 40, 30, 20, 12, 8] {
+                app.update(Msg::Resize(w, 30), now());
+                let buf = draw(&app, w, 30);
+                let footer = text(&buf).last().unwrap().clone();
+                let at = format!("{name} ({}) at {w}: {footer:?}", theme.name());
+                assert!(!footer.contains('…'), "{at}");
+                let groups = footer_groups(&app, &buf);
+                let shown: Vec<String> = chip_words(&groups).concat();
+                let n = shown.len();
+                // whole chips only: each one is one of the selection's
+                let mut sorted = shown.clone();
+                sorted.sort();
+                let mut first: Vec<String> = by_prio[..n].to_vec();
+                first.sort();
+                assert_eq!(sorted, first, "least important dropped first, {at}");
+                assert!(n <= previous, "{at}");
+                previous = n;
+                // the groups in their order, each with a separator before
+                // the next one, two spaces at least on each side
+                assert_eq!(
+                    footer.matches('│').count(),
+                    groups.len().saturating_sub(1),
+                    "{at}"
+                );
+                for (i, _) in footer.match_indices('│') {
+                    assert!(footer[..i].ends_with("  "), "{at}");
+                    assert!(footer[i + '│'.len_utf8()..].starts_with("  "), "{at}");
+                }
+                if n >= 1 {
+                    assert!(shown.contains(&"? keys".to_string()), "{at}");
+                }
+                if n >= 2 {
+                    assert!(shown.contains(&"q quit".to_string()), "{at}");
+                    assert!(footer.trim_end().ends_with("quit"), "{at}");
+                }
+                match w {
+                    220 => assert_eq!(n, all.len(), "{at}"),
+                    20.. => assert!(n >= 2, "{at}"),
+                    _ => {}
+                }
+                if w <= 40 {
+                    assert!(n < 6, "{at}");
+                }
+            }
+            by_prio.clear();
+        }
+    }
+    // the order of importance, for a running session
+    let (_, running) = states.iter().find(|(n, _)| *n == "running").unwrap();
+    let mut app = running();
+    let at = |app: &mut App, w: u16| {
+        app.update(Msg::Resize(w, 30), now());
+        footer_chips(app, w, 30)
+    };
+    assert_eq!(
+        at(&mut app, 100),
+        [
+            vec!["⏎ attach", "x stop", "n new"],
+            vec!["/ filter", "⇥ status", "w waiting"],
+            vec!["? keys", "q quit"],
+        ],
+        "{}",
+        screen(&draw(&app, 100, 30))
+    );
+    assert_eq!(
+        at(&mut app, 60),
+        [
+            vec!["⏎ attach", "n new"],
+            vec!["/ filter"],
+            vec!["? keys", "q quit"]
+        ]
+    );
+    assert_eq!(at(&mut app, 30), [vec!["? keys", "q quit"]]);
+    assert_eq!(at(&mut app, 15), [vec!["? keys"]]);
+    assert_eq!(at(&mut app, 8), Vec::<Vec<String>>::new());
+}
+
+/// The footer is the only row of key chips: the preview has none, a rule
+/// separates the footer from the panes (the divider ends on it), and no
+/// chip row sits right above another one.
+#[test]
+fn the_footer_sits_below_a_rule_and_no_chip_rows_touch() {
+    for (name, make) in selection_states() {
+        for theme in Theme::ALL {
+            for (w, h) in [
+                (165u16, 40u16),
+                (120, 35),
+                (100, 30),
+                (80, 24),
+                (60, 20),
+                (40, 12),
+                (80, 9),
+            ] {
+                let mut app = make();
+                app.settings.theme = theme;
+                app.update(Msg::Resize(w, h), now());
+                let buf = draw(&app, w, h);
+                let a = app.areas();
+                let at = format!("{name} ({}) {w}x{h}:\n{}", theme.name(), screen(&buf));
+                // the preview: information only
+                if let Some(p) = a.preview {
+                    for y in p.outer.y..p.outer.y + p.outer.height {
+                        for x in p.outer.x..p.outer.x + p.outer.width {
+                            assert!(!is_cap(&app, &buf[(x, y)]), "a key cap at {x},{y}: {at}");
+                        }
+                    }
+                }
+                let footer = a.footer.unwrap();
+                let caps = |y: u16| (0..w).filter(|x| is_cap(&app, &buf[(*x, y)])).count();
+                assert!(caps(footer.y) > 0, "{at}");
+                // nothing but the rule right above the footer
+                let Some(rule) = a.rule else {
+                    assert!(h < layout::RULE_MIN_HEIGHT, "{at}");
+                    // (agent-deck's selection bar looks like a key cap)
+                    if theme == Theme::Terminal {
+                        assert_eq!(caps(footer.y - 1), 0, "{at}");
+                    }
+                    continue;
+                };
+                assert_eq!(rule.y + 1, footer.y);
+                let _palette = theme::apply(app.settings.theme);
+                for x in 0..w {
+                    let c = &buf[(x, rule.y)];
+                    let junction = a.divider.is_some_and(|d| d.x == x);
+                    assert_eq!(c.symbol(), if junction { "┴" } else { "─" }, "{x}: {at}");
+                    assert_eq!(c.fg, theme::muted().fg.unwrap(), "{x}: {at}");
+                }
+                // the divider runs into the junction
+                if let Some(d) = a.divider {
+                    assert_eq!(buf[(d.x, rule.y - 1)].symbol(), "│", "{at}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -1075,13 +1673,19 @@ fn stopped_sessions_explain_themselves_and_offer_actions() {
         s.contains("Not running · starting resumes conversation 3f2a9c1e"),
         "{s}"
     );
-    for action in [
+    // the actions are offered in the footer, not in the preview
+    let footer = text(&draw(&app, 165, 40)).last().unwrap().clone();
+    for action in ["⏎  start+attach", "s  start", "R  rename", "d  delete"] {
+        assert!(footer.contains(action), "{action}: {footer}");
+    }
+    let preview = region_text(&buf, app.areas().preview.unwrap().outer);
+    for gone in [
         "start and attach",
         "start in the background",
         "rename",
         "delete",
     ] {
-        assert!(s.contains(action), "{action}:\n{s}");
+        assert!(!preview.contains(gone), "{gone}:\n{s}");
     }
     // ten fields at this height: all of them, in order
     let p = app.areas().preview.unwrap();
@@ -1164,12 +1768,12 @@ fn archived_sessions_count_while_they_are_listed() {
 
 /// The rows inside the first popup frame on screen (between its borders).
 fn popup_rows(buf: &Buffer) -> Vec<String> {
-    let (x0, y0) = find(buf, "╭").expect("a popup");
+    let (x0, y0) = find(buf, "┏").expect("a popup");
     let x1 = (x0 + 1..buf.area.width)
-        .find(|x| buf[(*x, y0)].symbol() == "╮")
+        .find(|x| buf[(*x, y0)].symbol() == "┓")
         .expect("its right corner");
     (y0 + 1..buf.area.height)
-        .take_while(|y| buf[(x0, *y)].symbol() == "│")
+        .take_while(|y| buf[(x0, *y)].symbol() == "┃")
         .map(|y| {
             let mut line = String::new();
             let mut skip = 0;
@@ -1355,7 +1959,14 @@ keys = "f1"
 ack = ""
 new_child = ""
 "#;
-    let app = with_keys(sample_app((220, 30)), keys);
+    // api-tests: running, with a finished turn to acknowledge
+    let select = |mut app: App, title: &str| {
+        while app.selected_session().is_none_or(|x| x.title != title) {
+            key(&mut app, KeyCode::Down);
+        }
+        app
+    };
+    let app = select(with_keys(sample_app((220, 30)), keys), "api-tests");
     let buf = draw(&app, 220, 30);
     let footer = text(&buf).last().unwrap().clone();
     assert!(footer.contains(" N  new"), "{footer}");
@@ -1371,8 +1982,11 @@ new_child = ""
         "{footer}"
     );
     // no gap where the hidden chips were
-    assert!(footer.contains(" N  new   s  start"), "{footer}");
-    assert!(footer.contains(" m  move  │   /  filter"), "{footer}");
+    assert!(
+        footer.contains(" ^r  restart   N  new   R  rename"),
+        "{footer}"
+    );
+    assert!(footer.contains(" d  delete  │   /  filter"), "{footer}");
     // the chip is a key cap (reverse video)
     let y = buf.area.height - 1;
     assert!(
@@ -1381,32 +1995,47 @@ new_child = ""
             .all(|c| c.modifier.contains(Modifier::REVERSED))
     );
     // the same with the defaults, for comparison
-    let footer = text(&draw(&sample_app((220, 30)), 220, 30))
-        .last()
-        .unwrap()
-        .clone();
+    let app = select(sample_app((220, 30)), "api-tests");
+    let footer = text(&draw(&app, 220, 30)).last().unwrap().clone();
     assert!(
-        footer.contains(" m  move   a  ack  │   /  filter"),
+        footer.contains(" r  restart   a  ack   n  new   c  child   R  rename"),
         "{footer}"
     );
 
-    // the preview's action list follows: rebound keys, no row for unbound ones
-    let mut app = with_keys(sample_app((120, 40)), keys);
+    // a stopped session's footer follows too; the preview has no key caps
+    let app = select(with_keys(sample_app((120, 40)), keys), "docs");
     let buf = draw(&app, 120, 40);
-    let lines = text(&buf);
-    let at = |t: &str| {
-        lines
-            .iter()
-            .position(|l| l.contains(t))
-            .unwrap_or_else(|| panic!("{t}:\n{}", screen(&buf)))
-    };
-    assert!(lines[at("start and attach")].contains(" ⏎ "));
-    assert_eq!(at("rename"), at("start in the background") + 1, "no hole");
-    assert!(!screen(&buf).contains("new child session"));
+    let footer = text(&buf).last().unwrap().clone();
+    assert!(
+        footer.contains(" ⏎  start+attach   s  start   N  new"),
+        "{footer}"
+    );
+    let p = app.areas().preview.unwrap().outer;
+    assert!(!region_text(&buf, p).contains("new child session"));
+    for y in p.y..p.y + p.height {
+        for x in p.x..p.x + p.width {
+            assert!(!is_cap(&app, &buf[(x, y)]), "{x},{y}:\n{}", screen(&buf));
+        }
+    }
     // a group's actions too
-    key(&mut app, KeyCode::Down);
-    let s = screen(&draw(&app, 120, 40));
-    assert!(s.contains(" N  new session here"), "{s}");
+    let mut app = with_keys(sample_app((120, 40)), keys);
+    key(&mut app, KeyCode::Down); // the work group
+    let footer = text(&draw(&app, 120, 40)).last().unwrap().clone();
+    assert!(footer.contains(" N  new session here"), "{footer}");
+    // without Enter a group folds with its other key, a session has no
+    // attach chip
+    let mut app = with_keys(sample_app((120, 40)), "attach = \"\"");
+    let footer = text(&draw(&app, 120, 40)).last().unwrap().clone();
+    assert!(
+        !footer.contains("attach") && !footer.contains('⏎'),
+        "{footer}"
+    );
+    key(&mut app, KeyCode::Down); // the work group
+    let footer = text(&draw(&app, 120, 40)).last().unwrap().clone();
+    assert!(
+        footer.starts_with("  Space  fold   n  new session here"),
+        "{footer}"
+    );
     // the keys screen shows the unbound ones (marked as changed)
     let mut app = with_keys(sample_app((120, 60)), keys);
     key(&mut app, KeyCode::F(1));
@@ -1634,26 +2263,27 @@ fn confirm_dialogs_keep_their_buttons_and_borders() {
             for h in [5u16, 7, 9, 12, 30] {
                 let mut app = app_with(vec![sess("x", t, None, Status::Idle)], vec![], (w, h));
                 key(&mut app, KeyCode::Char('d'));
-                let Mode::Dialog(crate::tui::app::Dialog::Confirm(c)) = &app.mode else {
-                    panic!("no confirm dialog");
-                };
-                let pw = 60u16.min(w);
-                let msg = wrap(
-                    &[Line::from(c.message.as_str())],
-                    usize::from(pw.saturating_sub(2)),
+                assert!(
+                    matches!(app.mode, Mode::Dialog(crate::tui::app::Dialog::Confirm(_))),
+                    "no confirm dialog"
                 );
-                let area = Rect::new(0, 0, w, h);
-                let r = centered(area, pw, u16::try_from(msg.len() + 4).unwrap());
                 let buf = draw(&app, w, h);
                 let s = screen(&buf);
+                let r = popup_rect(&buf).unwrap_or_else(|| panic!("{w}x{h}: no frame:\n{s}"));
+                assert!(r.width <= 62 && r.width <= w && r.height <= h, "{w}x{h}");
                 for y in r.y + 1..r.y + r.height - 1 {
                     for x in [r.x, r.x + r.width - 1] {
-                        assert_eq!(buf[(x, y)].symbol(), "│", "{w}x{h} ({x},{y}):\n{s}");
+                        assert_eq!(buf[(x, y)].symbol(), "┃", "{w}x{h} ({x},{y}):\n{s}");
                     }
                 }
-                if r.height >= 3 && pw >= 14 {
-                    let row = &text(&buf)[usize::from(r.y + r.height - 2)];
-                    assert!(row.contains("[y]es   [N]o"), "{w}x{h}:\n{s}");
+                // the buttons: the last row with something on it
+                let rows = popup_rows(&buf);
+                if r.height >= 3 && r.width >= 14 {
+                    let last = rows.iter().rev().find(|l| !l.trim().is_empty());
+                    assert!(
+                        last.is_some_and(|l| l.contains("[y]es   [N]o")),
+                        "{w}x{h}:\n{s}"
+                    );
                 }
                 if h >= 30 && w >= 40 {
                     // a full message: its last word is there
@@ -1752,9 +2382,9 @@ fn deck_states() -> Vec<(&'static str, App)> {
 
 /// The first popup frame on screen.
 fn popup_rect(buf: &Buffer) -> Option<Rect> {
-    let (x0, y0) = find(buf, "╭")?;
-    let x1 = (x0 + 1..buf.area.width).find(|x| buf[(*x, y0)].symbol() == "╮")?;
-    let y1 = (y0 + 1..buf.area.height).find(|y| buf[(x0, *y)].symbol() == "╰")?;
+    let (x0, y0) = find(buf, "┏")?;
+    let x1 = (x0 + 1..buf.area.width).find(|x| buf[(*x, y0)].symbol() == "┓")?;
+    let y1 = (y0 + 1..buf.area.height).find(|y| buf[(x0, *y)].symbol() == "┗")?;
     Some(Rect::new(x0, y0, x1 - x0 + 1, y1 - y0 + 1))
 }
 
@@ -1799,8 +2429,24 @@ fn agent_deck_draws_every_cell_from_its_palette() {
             let popup = popup_rect(&buf);
             popups += usize::from(popup.is_some());
             let at = |x: u16, y: u16| format!("{name} {w}x{h} at {x},{y}:\n{}", screen(&buf));
+            let open = matches!(app.mode, Mode::Keys(_) | Mode::Dialog(_));
             for (x, y) in chrome_cells(&app, &buf) {
                 let c = &buf[(x, y)];
+                if open && !popup.is_some_and(|p| p.contains(Position::new(x, y))) {
+                    // behind the popup: the backdrop only (inactive, so
+                    // dimmer than text has to be)
+                    assert_eq!(
+                        (c.fg, c.bg, c.modifier),
+                        (
+                            tokyo_night::DIM,
+                            tokyo_night::SURFACE_DARK,
+                            Modifier::empty()
+                        ),
+                        "backdrop, {}",
+                        at(x, y)
+                    );
+                    continue;
+                }
                 assert!(palette.contains(&c.fg), "fg {:?}, {}", c.fg, at(x, y));
                 assert!(palette.contains(&c.bg), "bg {:?}, {}", c.bg, at(x, y));
                 assert!(
@@ -2005,12 +2651,13 @@ fn themes_change_only_the_colours_and_no_color_wins() {
                     .iter()
                     .all(|c| c.fg == Color::Reset && c.bg == Color::Reset)
             );
-            assert!(
-                plain
-                    .content
-                    .iter()
-                    .any(|c| c.modifier.contains(Modifier::REVERSED))
-            );
+            // the selection (or behind a popup, the dimmed backdrop)
+            let shows = if matches!(a.mode, Mode::Keys(_) | Mode::Dialog(_)) {
+                Modifier::DIM
+            } else {
+                Modifier::REVERSED
+            };
+            assert!(plain.content.iter().any(|c| c.modifier.contains(shows)));
         }
     }
 }
@@ -2097,4 +2744,271 @@ fn draw_benchmark() {
         "draw_benchmark (unchanged frame): {:.1} us per frame",
         total.as_secs_f64() * 1e6 / f64::from(n)
     );
+}
+
+// ----- popups ------------------------------------------------------------------
+
+/// The content area of the popup frame `r` (inside the border and the
+/// padding).
+fn popup_content(r: Rect, vpad: bool) -> Rect {
+    let hp = hpad(r.width);
+    let vp = u16::from(vpad);
+    Rect {
+        x: r.x + 1 + hp,
+        y: r.y + 1 + vp,
+        width: r.width - 2 - 2 * hp,
+        height: r.height - 2 - 2 * vp,
+    }
+}
+
+/// While a popup is open everything behind it is drawn in the backdrop
+/// style only (no colours of its own, no bold); closing the popup brings
+/// the screen back exactly.
+#[test]
+fn popups_dim_what_is_behind_them_and_closing_restores_it() {
+    let opens: [(&str, &[KeyCode]); 6] = [
+        ("keys", &[KeyCode::Char('?')]),
+        ("new", &[KeyCode::Char('n')]),
+        ("child", &[KeyCode::Char('c')]),
+        ("delete", &[KeyCode::Char('d')]),
+        ("rename", &[KeyCode::Char('R')]),
+        ("move", &[KeyCode::Char('m')]),
+    ];
+    for theme in Theme::ALL {
+        for (w, h) in [(120u16, 35u16), (80, 24), (40, 12)] {
+            for (name, keys) in opens {
+                let mut app = sample_app((w, h));
+                app.settings.theme = theme;
+                capture(
+                    &mut app,
+                    "a4",
+                    "\u{1b}[1;31mred\u{1b}[0m \u{1b}[7mrev\u{1b}[0m",
+                );
+                let before = draw(&app, w, h);
+                for k in keys {
+                    key(&mut app, *k);
+                }
+                let buf = draw(&app, w, h);
+                let at = format!("{name} ({}) {w}x{h}:\n{}", theme.name(), screen(&buf));
+                let r = popup_rect(&buf).unwrap_or_else(|| panic!("no popup: {at}"));
+                let _palette = theme::apply(theme);
+                let b = theme::backdrop();
+                let mut behind = 0;
+                for y in 0..h {
+                    let mut skip = 0;
+                    for x in 0..w {
+                        // (the backend never gets the cell a wide
+                        // character covers)
+                        if skip > 0 {
+                            skip -= 1;
+                            continue;
+                        }
+                        skip = width(buf[(x, y)].symbol()).saturating_sub(1);
+                        if r.contains(Position::new(x, y)) {
+                            continue;
+                        }
+                        let c = &buf[(x, y)];
+                        assert_eq!(
+                            (c.fg, c.bg, c.modifier),
+                            (
+                                b.fg.unwrap_or(Color::Reset),
+                                b.bg.unwrap_or(Color::Reset),
+                                b.add_modifier
+                            ),
+                            "{x},{y}: {at}"
+                        );
+                        behind += 1;
+                    }
+                }
+                assert!(behind > 0, "{at}");
+                // the popup itself is in full colour
+                let inside = &buf[(r.x + 1, r.y + 1)];
+                assert!(!inside.modifier.contains(Modifier::DIM), "{at}");
+                assert_ne!(
+                    (buf[(r.x, r.y)].fg, buf[(r.x, r.y)].bg),
+                    (b.fg.unwrap_or(Color::Reset), b.bg.unwrap_or(Color::Reset)),
+                    "{at}"
+                );
+                drop(_palette);
+                key(&mut app, KeyCode::Esc);
+                assert_eq!(app.mode, Mode::Normal, "{name}");
+                assert_eq!(draw(&app, w, h), before, "{at}");
+            }
+        }
+    }
+}
+
+/// The new-session dialog: fields filled across their width, the focused
+/// one marked (accent bar, label, its own fill) and only that one, the
+/// name first; Tab moves the mark down the fields in order.
+#[test]
+fn dialog_fields_are_filled_and_one_is_focused() {
+    let labels = ["Name", "Path", "Group", "Tool", "Account", "Start"];
+    for theme in Theme::ALL {
+        for (w, h) in [(120u16, 35u16), (80, 24), (40, 12)] {
+            let mut app = sample_app((w, h));
+            app.settings.theme = theme;
+            key(&mut app, KeyCode::Char('n'));
+            for step in 0..labels.len() {
+                let buf = draw(&app, w, h);
+                let at = format!("{} {w}x{h} step {step}:\n{}", theme.name(), screen(&buf));
+                let r = popup_rect(&buf).unwrap_or_else(|| panic!("{at}"));
+                let rows = text(&buf);
+                // the field rows, in order
+                let ys: Vec<u16> = labels
+                    .iter()
+                    .map(|l| {
+                        (r.y + 1..r.y + r.height - 1)
+                            .find(|y| {
+                                let line: String = rows[usize::from(*y)].chars().collect();
+                                line.contains(&format!(" {l} "))
+                            })
+                            .unwrap_or_else(|| panic!("{l} missing: {at}"))
+                    })
+                    .collect();
+                assert!(ys.windows(2).all(|p| p[0] < p[1]), "in order: {at}");
+                let c = popup_content(r, h >= 35 || (h >= 24 && w >= 40));
+                let _palette = theme::apply(theme);
+                let marked: Vec<usize> = ys
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, y)| buf[(c.x, **y)].symbol() == "▌")
+                    .map(|(i, _)| i)
+                    .collect();
+                assert_eq!(marked, [step], "exactly one focused field: {at}");
+                for (i, y) in ys.iter().enumerate() {
+                    let focused = i == step;
+                    let label = &buf[(c.x + 2, *y)];
+                    let ls = theme::field_label(focused);
+                    assert_eq!(label.fg, ls.fg.unwrap_or(Color::Reset), "{i}: {at}");
+                    assert!(label.modifier.contains(ls.add_modifier), "{i}: {at}");
+                    // the field: from after the label to the content's edge
+                    let fill = theme::input(focused);
+                    let x0 = c.x + u16::try_from(FIELD_HEAD_W).unwrap();
+                    assert!(x0 < c.x + c.width, "{at}");
+                    let mut skip = 0;
+                    for x in x0..c.x + c.width {
+                        let cell = &buf[(x, *y)];
+                        // (the backend never gets the cell a wide
+                        // character covers)
+                        if skip > 0 {
+                            skip -= 1;
+                            continue;
+                        }
+                        skip = width(cell.symbol()).saturating_sub(1);
+                        match fill.bg {
+                            Some(bg) => assert_eq!(cell.bg, bg, "{i} at {x}: {at}"),
+                            None => assert!(
+                                cell.modifier.contains(fill.add_modifier),
+                                "{i} at {x}: {at}"
+                            ),
+                        }
+                    }
+                }
+                // the focused and the other fields look different
+                assert_ne!(theme::input(true), theme::input(false));
+                assert_ne!(theme::field_label(true), theme::field_label(false));
+                // the empty name shows its placeholder, not as typed text
+                if step == 0 {
+                    let y = ys[0];
+                    assert!(
+                        rows[usize::from(y)].contains("optional: defaults to the directory name")
+                            || w < 80,
+                        "{at}"
+                    );
+                    let x = c.x + u16::try_from(FIELD_HEAD_W).unwrap() + 1;
+                    let ph = theme::input(true).patch(theme::placeholder());
+                    assert!(buf[(x, y)].modifier.contains(ph.add_modifier), "{at}");
+                    assert_eq!(buf[(x, y)].fg, ph.fg.unwrap_or(Color::Reset), "{at}");
+                }
+                drop(_palette);
+                key(&mut app, KeyCode::Tab);
+            }
+        }
+    }
+    // typed text replaces the placeholder
+    let mut app = sample_app((120, 35));
+    key(&mut app, KeyCode::Char('n'));
+    for ch in "my name".chars() {
+        key(&mut app, KeyCode::Char(ch));
+    }
+    let s = screen(&draw(&app, 120, 35));
+    assert!(s.contains("▌ Name      my name"), "{s}");
+    assert!(!s.contains("optional: defaults"), "{s}");
+}
+
+/// The keybinding screen: the selected action is a selection bar across
+/// the popup like the list's; waiting for a key and asking a question
+/// fill the prompt line; the section headings are filled.
+#[test]
+fn the_keys_screen_has_a_selection_bar_and_a_filled_prompt() {
+    for theme in Theme::ALL {
+        for (w, h) in [(120u16, 35u16), (80, 24), (40, 12)] {
+            let mut app = sample_app((w, h));
+            app.settings.theme = theme;
+            key(&mut app, KeyCode::Char('?'));
+            key(&mut app, KeyCode::Down);
+            key(&mut app, KeyCode::Down);
+            let buf = draw(&app, w, h);
+            let at = format!("{} {w}x{h}:\n{}", theme.name(), screen(&buf));
+            let r = popup_rect(&buf).unwrap_or_else(|| panic!("{at}"));
+            let c = popup_content(r, false);
+            let _palette = theme::apply(theme);
+            let bar = theme::in_bar(theme::text());
+            let cap = theme::key_chip_in_bar();
+            let y = (c.y..c.y + c.height)
+                .find(|y| buf[(c.x, *y)].symbol() == "›")
+                .unwrap_or_else(|| panic!("no selected row: {at}"));
+            assert!(text(&buf)[usize::from(y)].contains("Go to the t"), "{at}");
+            for x in c.x + 1..c.x + c.width {
+                let cell = &buf[(x, y)];
+                let in_bar = |s: ratatui::style::Style| {
+                    cell.bg == s.bg.unwrap_or(Color::Reset)
+                        && cell.modifier.contains(s.add_modifier)
+                };
+                assert!(in_bar(bar) || in_bar(cap), "{x}: {at}");
+            }
+            // the headings are filled chips (scrolled away when short)
+            let heading = (c.y..c.y + c.height)
+                .find(|y| text(&buf)[usize::from(*y)].contains(" MAIN SCREEN "));
+            assert!(heading.is_some() || h < 35, "{at}");
+            if let Some(hy) = heading {
+                let hs = theme::popup_heading();
+                let mx = (c.x..c.x + c.width)
+                    .find(|x| buf[(*x, hy)].symbol() == "M")
+                    .unwrap();
+                assert_eq!(buf[(mx, hy)].fg, hs.fg.unwrap_or(Color::Reset), "{at}");
+                assert_eq!(buf[(mx, hy)].bg, hs.bg.unwrap_or(Color::Reset), "{at}");
+                assert!(buf[(mx, hy)].modifier.contains(hs.add_modifier), "{at}");
+            }
+            drop(_palette);
+            // waiting for a key, then a question: the prompt line filled
+            for (keys, warn, words) in [
+                (vec![KeyCode::Enter], false, "Press the new key"),
+                (vec![KeyCode::Char('j')], true, "is bound to"),
+            ] {
+                for k in keys {
+                    key(&mut app, k);
+                }
+                let buf = draw(&app, w, h);
+                let at = format!("{} {w}x{h}:\n{}", theme.name(), screen(&buf));
+                let r = popup_rect(&buf).unwrap();
+                let c = popup_content(r, false);
+                let _palette = theme::apply(theme);
+                let p = theme::prompt(warn);
+                let Some(y) =
+                    (c.y..c.y + c.height).find(|y| text(&buf)[usize::from(*y)].contains(words))
+                else {
+                    // (the line is cut where the popup is narrow)
+                    assert!(w < 80, "{words}: {at}");
+                    continue;
+                };
+                for x in c.x..c.x + c.width {
+                    let cell = &buf[(x, y)];
+                    assert_eq!(cell.bg, p.bg.unwrap_or(Color::Reset), "{x}: {at}");
+                    assert!(cell.modifier.contains(p.add_modifier), "{x}: {at}");
+                }
+            }
+        }
+    }
 }

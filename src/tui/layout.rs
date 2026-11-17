@@ -10,12 +10,14 @@
 //!  │  └─ ◐ api-tests   claude   2m │ …
 //!                                  │ Output ──────────────────────────────────     preview.separator
 //!                                  │ captured pane                                preview.body
-//!  ⏎ attach  n new … │ / filter …                               ? keys  q quit    footer
+//! ─────────────────────────────────┴────────────────────────────────────────────  rule
+//!  ⏎ attach  x stop … │ / filter …                           │ ? keys  q quit    footer
 //! ```
 //!
 //! Degrades step by step: no preview below 72 columns, one header line
-//! below 16 rows, no footer below 8 rows, no header and no section titles
-//! below 4 rows. The preview header shrinks with the height (fewer fields).
+//! below 16 rows, no rule above the footer below 10 rows, no footer below
+//! 8 rows, no header and no section titles below 4 rows. The preview header
+//! shrinks with the height (fewer fields).
 
 use ratatui::layout::Rect;
 
@@ -48,9 +50,15 @@ pub struct Areas {
     /// The vertical rule between list and preview (from the titles down).
     pub divider: Option<Rect>,
     pub preview: Option<PreviewAreas>,
+    /// The full-width rule between the panes and the footer (the divider
+    /// ends on it).
+    pub rule: Option<Rect>,
     /// Key hints, transient messages, the filter input.
     pub footer: Option<Rect>,
 }
+
+/// Rows from which the footer has a rule above it.
+pub const RULE_MIN_HEIGHT: u16 = 10;
 
 /// Rows of the preview header for a preview column of height `h`
 /// (title line, blank lines, fields).
@@ -71,6 +79,7 @@ pub fn compute(area: Rect) -> Areas {
         _ => 0,
     };
     let footer_h: u16 = u16::from(area.height >= 8);
+    let rule_h: u16 = u16::from(area.height >= RULE_MIN_HEIGHT);
     let header = (header_h >= 1).then_some(Rect { height: 1, ..area });
     let chips = (header_h == 2).then(|| Rect {
         y: area.y + 1,
@@ -82,9 +91,14 @@ pub fn compute(area: Rect) -> Areas {
         height: 1,
         ..area
     });
+    let rule = (rule_h == 1).then(|| Rect {
+        y: area.y + area.height - 2,
+        height: 1,
+        ..area
+    });
     let main = Rect {
         y: area.y + header_h,
-        height: area.height - header_h - footer_h,
+        height: area.height - header_h - rule_h - footer_h,
         ..area
     };
     let titles_h: u16 = u16::from(main.height >= 5 && main.width >= 16);
@@ -153,6 +167,7 @@ pub fn compute(area: Rect) -> Areas {
         list_inner,
         divider,
         preview,
+        rule,
         footer,
     }
 }
@@ -182,13 +197,21 @@ mod tests {
                 let a = compute(area);
                 assert!(within(a.list, area), "{w}x{h}");
                 assert!(within(a.list_inner, a.list), "{w}x{h}");
-                let bars = [a.header, a.chips, a.footer];
+                let bars = [a.header, a.chips, a.rule, a.footer];
                 for r in bars.iter().flatten().chain(a.titles.iter()) {
                     assert!(within(*r, area), "{w}x{h}");
                     assert!(!overlap(*r, a.list_inner), "{w}x{h}");
                 }
                 for r in bars.iter().flatten() {
                     assert!(!overlap(*r, a.list), "{w}x{h}");
+                }
+                // the rule: full width, right above the footer, right
+                // below the panes
+                assert_eq!(a.rule.is_some(), a.footer.is_some() && h >= RULE_MIN_HEIGHT);
+                if let (Some(r), Some(f)) = (a.rule, a.footer) {
+                    assert_eq!((r.x, r.width, r.height), (0, w, 1), "{w}x{h}");
+                    assert_eq!(r.y + 1, f.y, "{w}x{h}");
+                    assert_eq!(a.list.y + a.list.height, r.y, "{w}x{h}");
                 }
                 if let Some(p) = a.preview {
                     let d = a.divider.unwrap_or_else(|| panic!("divider expected"));
@@ -199,6 +222,9 @@ mod tests {
                     assert!(!overlap(p.header, p.body));
                     assert!(!overlap(d, a.list) && !overlap(d, p.outer));
                     assert_eq!(a.list.width + d.width + p.outer.width, w);
+                    // the divider runs down to the rule (or the footer)
+                    let below = a.rule.or(a.footer).map_or(h, |r| r.y);
+                    assert_eq!(d.y + d.height, below, "{w}x{h}");
                 } else {
                     assert!(a.divider.is_none());
                 }
@@ -211,14 +237,17 @@ mod tests {
         let a = compute(Rect::new(0, 0, 120, 40));
         assert!(a.header.is_some() && a.chips.is_some() && a.footer.is_some());
         assert!(a.titles.is_some());
+        assert_eq!(a.rule, Some(Rect::new(0, 38, 120, 1)));
+        assert_eq!(a.footer, Some(Rect::new(0, 39, 120, 1)));
         assert_eq!(a.list.width, 48);
         assert_eq!(a.list_inner.y, 3);
-        assert_eq!(a.list_inner.height, 40 - 2 - 1 - 1);
+        // header, chips, titles; rule, footer
+        assert_eq!(a.list_inner.height, 40 - 2 - 1 - 1 - 1);
         let p = a.preview.unwrap_or_else(|| panic!("preview expected"));
-        // 36 rows of preview: title, blank, ten fields, blank; the rule
+        // 35 rows of preview: title, blank, ten fields, blank; the rule
         assert_eq!(p.header.height, 13);
         assert_eq!(p.separator.height, 1);
-        assert_eq!(p.body.height, 36 - 13 - 1);
+        assert_eq!(p.body.height, 35 - 13 - 1);
         // fewer fields when shorter
         let a = compute(Rect::new(0, 0, 100, 30));
         let p = a.preview.unwrap_or_else(|| panic!("preview expected"));
@@ -228,6 +257,10 @@ mod tests {
         assert_eq!(a.list.width, 60);
         let a = compute(Rect::new(0, 0, 80, 12));
         assert!(a.chips.is_none() && a.header.is_some() && a.footer.is_some());
+        assert!(a.rule.is_some());
+        // very short: the footer without its rule
+        let a = compute(Rect::new(0, 0, 80, 9));
+        assert!(a.footer.is_some() && a.rule.is_none());
         let a = compute(Rect::new(0, 0, 40, 6));
         assert!(a.header.is_some() && a.footer.is_none());
         let a = compute(Rect::new(0, 0, 10, 3));

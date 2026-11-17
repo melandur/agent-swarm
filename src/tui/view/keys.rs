@@ -8,7 +8,7 @@ use ratatui::style::Modifier;
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
-use super::{Spans, centered, popup, push_warning};
+use super::{Spans, popup_for, popup_inner_width, push_warning};
 use crate::tui::app::{App, KeysState, KeysView, Level};
 use crate::tui::keys::{self, ANSWER_NO, ANSWER_YES, CAPTURE_CANCEL, Cmd, Scope, ScreenCmd};
 use crate::tui::text::{fit, truncate, width};
@@ -32,7 +32,7 @@ pub(super) fn render(app: &App, f: &mut Frame<'_>, area: Rect, v: &KeysView) {
         area
     };
     let w = MAX_W.min(outer.width);
-    let iw = usize::from(w.saturating_sub(2));
+    let iw = usize::from(popup_inner_width(w));
     let (rows, sel_line) = action_rows(app, v, iw);
     let problems = app.keymap.problems();
     let problem_lines = if problems.is_empty() {
@@ -40,13 +40,12 @@ pub(super) fn render(app: &App, f: &mut Frame<'_>, area: Rect, v: &KeysView) {
     } else {
         1 + problems.len().min(MAX_PROBLEMS) + usize::from(problems.len() > MAX_PROBLEMS)
     };
-    let want = problem_lines + rows.len() + 3 + 2;
-    let h = u16::try_from(want).unwrap_or(u16::MAX).min(outer.height);
-    let r = centered(outer, w, h);
-    let inner = popup(f, r, "Key bindings", theme::Popup::Plain);
+    let want = u16::try_from(problem_lines + rows.len() + 3).unwrap_or(u16::MAX);
+    let inner = popup_for(f, outer, (w, want), "Key bindings", theme::Popup::Plain);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
+    let iw = usize::from(inner.width);
     let ih = usize::from(inner.height);
     // The bottom lines (how to leave) first, then the problems, then rows.
     let bottom = match ih {
@@ -133,10 +132,9 @@ fn action_rows(app: &App, v: &KeysView, w: usize) -> (Vec<Line<'static>>, usize)
     };
     for scope in Scope::ALL {
         let mut t = Spans::default();
+        t.push(format!(" {} ", scope.title()), theme::popup_heading());
         t.push(" ", theme::text());
-        t.push(scope.title(), theme::section());
-        t.push(" ", theme::text());
-        t.push("─".repeat(w.saturating_sub(t.width + 1)), theme::muted());
+        t.push("─".repeat(w.saturating_sub(t.width)), theme::muted());
         out.push(t.clip(w).line());
         for (i, d) in keys::ACTIONS
             .iter()
@@ -221,12 +219,20 @@ fn action_row(
     s.clip(w).line()
 }
 
-/// What the screen waits for, or what the last key did.
+/// What the screen waits for, or what the last key did. While it waits
+/// for a key or asks a question the line is filled (accent, warning), so
+/// the state cannot be missed.
 fn status_line(app: &App, v: &KeysView, w: usize) -> Line<'static> {
     let label = v.cmd().label();
     let bold = theme::text().add_modifier(Modifier::BOLD);
     let mut s = Spans::default();
-    s.push(" ", theme::text());
+    let filled = |text: String, warn: bool| {
+        let style = theme::prompt(warn);
+        let mut s = Spans::default();
+        s.push(format!(" {text}"), style);
+        s.pad_styled(w.saturating_sub(s.width), style);
+        s.clip(w).line()
+    };
     match v.state {
         KeysState::Capture { add } => {
             let what = if add {
@@ -234,45 +240,46 @@ fn status_line(app: &App, v: &KeysView, w: usize) -> Line<'static> {
             } else {
                 format!("Press the new key for '{label}'")
             };
-            s.push(what, bold);
-            s.push(" (", theme::text());
-            s.push(keys::fixed_label(&[CAPTURE_CANCEL]), theme::key());
-            s.push(" cancels)", theme::text());
+            let cancel = keys::fixed_label(&[CAPTURE_CANCEL]);
+            return filled(format!("{what} ({cancel} cancels)"), false);
         }
         KeysState::Conflict { key, owner, .. } => {
-            push_warning(
-                &mut s,
-                &format!(
+            return filled(
+                format!(
                     "⚠ {} is bound to '{}'. Move it to '{label}'?",
                     key.label(),
                     owner.label()
                 ),
+                true,
             );
         }
         KeysState::ResetAll => {
-            push_warning(&mut s, "⚠ Reset every key to its default?");
+            return filled("⚠ Reset every key to its default?".into(), true);
         }
-        KeysState::Browse => match &v.notice {
-            Some((text, level)) => {
-                let style = match level {
-                    Level::Info => theme::text(),
-                    Level::Ok => theme::ok(),
-                    Level::Error => theme::error(),
-                };
-                s.push(text.clone(), style);
+        KeysState::Browse => {
+            s.push(" ", theme::text());
+            match &v.notice {
+                Some((text, level)) => {
+                    let style = match level {
+                        Level::Info => theme::text(),
+                        Level::Ok => theme::ok(),
+                        Level::Error => theme::error(),
+                    };
+                    s.push(text.clone(), style);
+                }
+                None => {
+                    // Any key that is not one of the screen's own binds.
+                    s.push(format!("Press a key to bind it to '{label}'."), bold);
+                    s.push(
+                        format!(
+                            "  Detach from an attached session with {} ([tmux] detach_key).",
+                            app.settings.detach_key
+                        ),
+                        theme::secondary(),
+                    );
+                }
             }
-            None => {
-                // Any key that is not one of the screen's own binds.
-                s.push(format!("Press a key to bind it to '{label}'."), bold);
-                s.push(
-                    format!(
-                        "  Detach from an attached session with {} ([tmux] detach_key).",
-                        app.settings.detach_key
-                    ),
-                    theme::secondary(),
-                );
-            }
-        },
+        }
     }
     s.clip(w).line()
 }

@@ -266,9 +266,10 @@ fn tui_lists_previews_filters_navigates_and_quits_cleanly() {
     assert!(s.contains("(ungrouped)"), "{s}");
     assert!(s.contains("▾ g1 (2)"), "{s}");
     assert!(Host::selected(&s).contains("gamma"), "{s}");
-    // gamma is stopped: the preview says so and offers to start it
+    // gamma is stopped: the preview says so, the footer offers to start it
     assert!(s.contains("Not running"), "{s}");
-    assert!(s.contains("start and attach"), "{s}");
+    assert!(footer(&s).contains("⏎  start+attach"), "{s}");
+    assert!(!footer(&s).contains("stop"), "{s}");
 
     // down twice: the g1 header, then alpha (running, previewed live)
     host.keys(&["j"]);
@@ -389,13 +390,15 @@ fn tui_empty_state_new_session_dialog_and_rename() {
     host.wait_for("No sessions yet.");
     host.wait_for("tmux: no server");
 
-    // n: the dialog defaults the path to the TUI's working directory
+    // n: the name first (focused, its placeholder shown), then the path,
+    // which defaults to the TUI's working directory
     host.keys(&["n"]);
     host.wait_for("New session");
+    host.wait_for("optional: defaults to the directory name");
+    host.text("from-dialog");
+    host.keys(&["Tab"]);
     host.keys(&["C-u"]);
     host.text(&dir(&env, "proj"));
-    host.keys(&["Tab"]);
-    host.text("from-dialog");
     host.keys(&["Enter"]);
     let s = host.wait("created", |s| {
         s.contains("created and started from-dialog") && Host::selected(s).contains("from-dialog")
@@ -406,6 +409,7 @@ fn tui_empty_state_new_session_dialog_and_rename() {
     // a bad path keeps the dialog open with the error
     host.keys(&["n"]);
     host.wait_for("New session");
+    host.keys(&["Tab"]);
     host.keys(&["C-u"]);
     host.text("/definitely/not/here");
     host.keys(&["Enter"]);
@@ -500,10 +504,10 @@ fn tui_group_scope_and_creating_a_child() {
     // c: a new session as a child of the selected one, in the scoped group
     host.keys(&["c"]);
     host.wait_for("New child of 'alpha'");
+    host.text("kid");
+    host.keys(&["Tab"]);
     host.keys(&["C-u"]);
     host.text(&dir(&env, "kid"));
-    host.keys(&["Tab"]);
-    host.text("kid");
     host.keys(&["Enter"]);
     let s = host.wait("child created", |s| {
         s.contains("created and started kid") && s.contains("└")
@@ -529,19 +533,20 @@ fn footer(screen: &str) -> String {
 fn tui_keys_come_from_the_config_and_the_keybinding_screen_saves_them() {
     let env = Env::with_config("[keys]\nnew = \"N\"\nack = \"\"\nrestart = \"ctrl+r\"\n");
     env.run(&["add", &dir(&env, "a"), "-t", "alpha"]);
+    // running: the footer offers stop and restart for it
+    env.run(&["session", "start", "alpha"]);
     let cfg = env.root.path().join("config/config.toml");
     let before = std::fs::read_to_string(&cfg).unwrap();
     // wide: every hint of the footer fits
     let host = Host::start(&env, 220, 30);
     let s = host.wait("the configured footer", |s| {
-        s.contains("alpha") && footer(s).contains(" N  new")
+        s.contains("alpha") && footer(s).contains(" N  new") && footer(s).contains(" ^r  restart")
     });
     let f = footer(&s);
-    assert!(f.contains(" ^r  restart"), "{f}");
     assert!(f.contains(" ?  keys") && f.contains(" q  quit"), "{f}");
     // the unbound action is hidden, without a hole
     assert!(!f.split_whitespace().any(|w| w == "ack"), "{f}");
-    assert!(f.contains(" m  move  │   /  filter"), "{f}");
+    assert!(f.contains(" d  delete  │   /  filter"), "{f}");
     assert!(!s.contains("[keys]"), "no problems: {s}");
     // the old key does nothing, the configured one works
     host.keys(&["n"]);

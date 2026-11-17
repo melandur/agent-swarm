@@ -1,6 +1,10 @@
 //! The bars around the panes: the header (app name, counts per status,
 //! health), the status filter chips, the section titles with the divider,
-//! and the footer (key hints, messages, the filter input).
+//! and the footer below its rule (key hints, messages, the filter input).
+//!
+//! The footer is the one place for key hints, in three groups: what the
+//! selected row offers (labelled for it, only what it takes), the list's
+//! actions, and the app's at the right edge.
 
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
@@ -379,49 +383,138 @@ pub(super) fn render_titles(app: &App, f: &mut Frame<'_>, a: &Areas) {
 
 // ----- footer ----------------------------------------------------------------
 
-/// One key hint: the action (its key comes from the keymap), its word,
-/// its group (session actions, navigation, app) and importance (1 = kept
-/// longest).
-struct Hint {
-    cmd: Cmd,
-    label: &'static str,
-    group: u8,
-    prio: u8,
+/// The footer's groups of key hints, left to right.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Group {
+    /// What the selected row offers (labelled for it).
+    Selection,
+    /// The list: filters, the next waiting session, archived ones.
+    List,
+    /// The keybinding screen and quit, at the right edge.
+    App,
 }
 
-const fn hint(cmd: Cmd, label: &'static str, group: u8, prio: u8) -> Hint {
-    Hint {
-        cmd,
-        label,
-        group,
-        prio,
-    }
+/// One key hint as the footer shows it: the key (from the keymap), what
+/// it does, its group and importance (1 = kept longest).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Hint {
+    pub cmd: Cmd,
+    pub key: String,
+    pub label: &'static str,
+    pub group: Group,
+    pub prio: u8,
 }
 
-/// In display order; the app group is drawn right-aligned.
-const HINTS: [Hint; 16] = [
-    hint(Cmd::Attach, "attach", 0, 3),
-    hint(Cmd::New, "new", 0, 4),
-    hint(Cmd::NewChild, "child", 0, 14),
-    hint(Cmd::Start, "start", 0, 6),
-    hint(Cmd::Stop, "stop", 0, 7),
-    hint(Cmd::Restart, "restart", 0, 11),
-    hint(Cmd::Delete, "delete", 0, 10),
-    hint(Cmd::Rename, "rename", 0, 12),
-    hint(Cmd::Move, "move", 0, 13),
-    hint(Cmd::Ack, "ack", 0, 15),
-    hint(Cmd::Filter, "filter", 1, 5),
-    hint(Cmd::NextStatus, "status", 1, 8),
-    hint(Cmd::NextWaiting, "waiting", 1, 9),
-    hint(Cmd::ToggleArchived, "archived", 1, 16),
-    hint(Cmd::Keys, "keys", 2, 1),
-    hint(Cmd::Quit, "quit", 2, 2),
-];
+/// Importance of an action's hint: the order in which hints go as the
+/// footer gets narrower (the last first). It keeps each group's own order
+/// (the selection's most useful actions, then filter and status, ...), and
+/// `keys` and `quit` stay as long as anything does.
+fn prio(cmd: Cmd) -> u8 {
+    const ORDER: [Cmd; 16] = [
+        Cmd::Keys,
+        Cmd::Quit,
+        Cmd::Attach,
+        Cmd::New,
+        Cmd::Filter,
+        Cmd::Start,
+        Cmd::Stop,
+        Cmd::Ack,
+        Cmd::NextStatus,
+        Cmd::NextWaiting,
+        Cmd::Delete,
+        Cmd::Restart,
+        Cmd::Rename,
+        Cmd::Move,
+        Cmd::NewChild,
+        Cmd::ToggleArchived,
+    ];
+    // (folding a group with another key ranks as Enter does)
+    let cmd = match cmd {
+        Cmd::ToggleGroup | Cmd::Collapse | Cmd::Expand => Cmd::Attach,
+        c => c,
+    };
+    ORDER
+        .iter()
+        .position(|c| *c == cmd)
+        .and_then(|i| u8::try_from(i + 1).ok())
+        .unwrap_or(u8::MAX)
+}
 
-const APP_GROUP: u8 = 2;
+/// What the selected row offers, in display order, labelled for it: only
+/// actions it takes ([`App::offers`]) and that have a key (an unbound one
+/// leaves no gap).
+fn selection_hints(app: &App) -> Vec<(Cmd, &'static str)> {
+    let wanted: Vec<(&[Cmd], &'static str)> = match app.selected_row() {
+        Some(Row::Group { collapsed, .. }) => vec![
+            // Enter folds a group; without it the other folding keys do
+            (
+                if *collapsed {
+                    &[Cmd::Attach, Cmd::ToggleGroup, Cmd::Expand]
+                } else {
+                    &[Cmd::Attach, Cmd::ToggleGroup, Cmd::Collapse]
+                },
+                if *collapsed { "expand" } else { "fold" },
+            ),
+            (&[Cmd::New], "new session here"),
+            (&[Cmd::Delete], "delete group"),
+        ],
+        Some(Row::Session { .. }) => {
+            let live = app.selected_session().is_some_and(|s| s.status.is_live());
+            vec![
+                (&[Cmd::Attach], if live { "attach" } else { "start+attach" }),
+                (&[Cmd::Start], "start"),
+                (&[Cmd::Stop], "stop"),
+                (&[Cmd::Restart], "restart"),
+                (&[Cmd::Ack], "ack"),
+                (&[Cmd::New], "new"),
+                (&[Cmd::NewChild], "child"),
+                (&[Cmd::Rename], "rename"),
+                (&[Cmd::Move], "move"),
+                (&[Cmd::Delete], "delete"),
+            ]
+        }
+        None => vec![(&[Cmd::New], "new")],
+    };
+    wanted
+        .into_iter()
+        .filter_map(|(cmds, label)| {
+            cmds.iter()
+                .find(|c| app.keymap.label(**c).is_some() && app.offers(**c))
+                .map(|c| (*c, label))
+        })
+        .collect()
+}
 
-/// Hints at least this important stay even when they do not fit.
-const ALWAYS: u8 = 2;
+/// Every hint the footer would show with room enough, in display order:
+/// the selection's actions, the list's, the app's.
+pub(super) fn footer_hints(app: &App) -> Vec<Hint> {
+    let list = [
+        (Cmd::Filter, "filter"),
+        (Cmd::NextStatus, "status"),
+        (Cmd::NextWaiting, "waiting"),
+        (Cmd::ToggleArchived, "archived"),
+    ]
+    .into_iter()
+    .filter(|(c, _)| app.offers(*c))
+    .map(|h| (h, Group::List));
+    selection_hints(app)
+        .into_iter()
+        .map(|h| (h, Group::Selection))
+        .chain(list)
+        .chain(APP_HINTS.into_iter().map(|h| (h, Group::App)))
+        .filter_map(|((cmd, label), group)| {
+            app.keymap.label(cmd).map(|key| Hint {
+                cmd,
+                key,
+                label,
+                group,
+                prio: prio(cmd),
+            })
+        })
+        .collect()
+}
+
+const APP_HINTS: [(Cmd, &str); 2] = [(Cmd::Keys, "keys"), (Cmd::Quit, "quit")];
 
 /// Gap between two hints of one group, and the group separator.
 const GAP: &str = "  ";
@@ -430,14 +523,8 @@ const GROUP_SEP: &str = "  │  ";
 /// Cells of [`GROUP_SEP`].
 const GROUP_SEP_W: usize = 5;
 
-/// A hint as drawn: the key chip and the word.
-struct Shown<'a> {
-    hint: &'a Hint,
-    key: String,
-}
-
-fn hint_width(h: &Shown<'_>) -> usize {
-    width(&h.key) + 2 + 1 + width(h.hint.label)
+fn hint_width(h: &Hint) -> usize {
+    width(&h.key) + 2 + 1 + width(h.label)
 }
 
 fn push_hint(s: &mut Spans<'static>, key: &str, label: &str) {
@@ -445,117 +532,80 @@ fn push_hint(s: &mut Spans<'static>, key: &str, label: &str) {
     s.push(format!(" {label}"), theme::text());
 }
 
-/// Width of the hints in `set` (bit i = `hints[i]`): the left groups with
-/// their gaps and separators, and the right-aligned app group.
-fn hints_width(set: u32, hints: &[Shown<'_>], widths: &[usize]) -> (usize, usize) {
-    let (mut left, mut right) = (0, 0);
-    let mut last_group: Option<u8> = None;
-    for (i, h) in hints.iter().enumerate() {
-        if set & (1 << i) == 0 {
-            continue;
-        }
-        let w = widths[i];
-        if h.hint.group == APP_GROUP {
-            right += w + if right > 0 { GAP.len() } else { 0 };
-            continue;
-        }
-        left += w + match last_group {
-            None => 0,
-            Some(g) if g == h.hint.group => GAP.len(),
-            Some(_) => GROUP_SEP_W,
-        };
-        last_group = Some(h.hint.group);
+/// Cells the hints in `shown` need in a line: a margin at each edge, the
+/// hints with their gaps, a separator between groups (also before the
+/// right-aligned app group).
+fn hints_width(hints: &[Hint], shown: &[bool]) -> usize {
+    let mut total = 0;
+    let mut last: Option<Group> = None;
+    for (h, _) in hints.iter().zip(shown).filter(|(_, s)| **s) {
+        total += hint_width(h)
+            + match last {
+                None => 0,
+                Some(g) if g == h.group => GAP.len(),
+                Some(_) => GROUP_SEP_W,
+            };
+        last = Some(h.group);
     }
-    (left, right)
+    if total > 0 { total + 2 } else { 0 }
 }
 
 /// The hints that fit in `w` cells: added by importance until the next
-/// one does not fit (so the least important ones go first).
-fn fitting_hints(hints: &[Shown<'_>], w: usize) -> u32 {
-    let widths: Vec<usize> = hints.iter().map(hint_width).collect();
+/// one does not fit, so the least important ones go first and no hint is
+/// ever cut.
+pub(super) fn fitting_hints(hints: &[Hint], w: usize) -> Vec<bool> {
     let mut order: Vec<usize> = (0..hints.len()).collect();
-    order.sort_by_key(|&i| hints[i].hint.prio);
-    let mut set = 0u32;
-    for &i in &order {
-        let next = set | (1 << i);
-        let (l, r) = hints_width(next, hints, &widths);
-        let need = 1 + l + if l > 0 && r > 0 { GROUP_SEP_W } else { 0 } + r + 1;
-        // The keys and quit hints stay even when they do not fit.
-        if need > w && hints[i].hint.prio > ALWAYS {
+    order.sort_by_key(|&i| hints[i].prio);
+    let mut shown = vec![false; hints.len()];
+    for i in order {
+        shown[i] = true;
+        if hints_width(hints, &shown) > w {
+            shown[i] = false;
             break;
         }
-        set = next;
     }
-    set
-}
-
-/// The hints of the bound actions (an unbound action has no hint, and
-/// leaves no gap).
-fn bound_hints(app: &App) -> Vec<Shown<'static>> {
-    HINTS
-        .iter()
-        .filter_map(|h| app.keymap.label(h.cmd).map(|key| Shown { hint: h, key }))
-        .collect()
+    shown
 }
 
 fn hints_line(app: &App, w: usize) -> Line<'static> {
-    let hints = bound_hints(app);
-    let set = fitting_hints(&hints, w);
-    let enter = match app.selected_row() {
-        Some(Row::Group { .. }) => "fold",
-        _ => "attach",
-    };
+    let hints = footer_hints(app);
+    let shown = fitting_hints(&hints, w);
     let mut left = Spans::default();
     let mut right = Spans::default();
-    left.push(" ", theme::text());
-    let mut last_group: Option<u8> = None;
-    for (i, h) in hints.iter().enumerate() {
-        if set & (1 << i) == 0 {
-            continue;
-        }
-        let label = if h.hint.cmd == Cmd::Attach {
-            enter
+    let mut last: Option<Group> = None;
+    for (h, _) in hints.iter().zip(&shown).filter(|(_, s)| **s) {
+        let side = if h.group == Group::App {
+            &mut right
         } else {
-            h.hint.label
+            &mut left
         };
-        if h.hint.group == APP_GROUP {
-            if right.width > 0 {
-                right.push(GAP, theme::text());
-            }
-            push_hint(&mut right, &h.key, label);
-            continue;
-        }
-        match last_group {
+        match last {
             None => {}
-            Some(g) if g == h.hint.group => left.push(GAP, theme::text()),
-            Some(_) => left.push(GROUP_SEP, theme::muted()),
+            Some(g) if g == h.group => side.push(GAP, theme::text()),
+            Some(_) => side.push(GROUP_SEP, theme::muted()),
         }
-        last_group = Some(h.hint.group);
-        push_hint(&mut left, &h.key, label);
+        last = Some(h.group);
+        push_hint(side, &h.key, h.label);
     }
-    // The app group sits at the right edge; close to the rest it gets a
-    // group separator.
-    let pad = w.saturating_sub(left.width + right.width + 1);
-    if left.width > 1 && right.width > 0 && pad < 2 * GROUP_SEP_W {
-        left.pad(pad.saturating_sub(GROUP_SEP_W));
-        left.push(GROUP_SEP, theme::muted());
-    } else {
-        left.pad(pad);
-    }
-    left.extend(right);
-    left.clip(w).line()
+    // The app group (with its separator) sits at the right edge.
+    let mut line = Spans::default();
+    line.push(" ", theme::text());
+    line.extend(left);
+    line.pad(w.saturating_sub(line.width + right.width + 1));
+    line.extend(right);
+    line.clip(w).line()
 }
 
 /// A message on the left, the keys and quit hints on the right when there
 /// is room.
 fn message_line(app: &App, msg: Spans<'static>, w: usize) -> Line<'static> {
     let mut right = Spans::default();
-    for h in HINTS.iter().filter(|h| h.group == APP_GROUP) {
-        if let Some(k) = app.keymap.label(h.cmd) {
+    for (cmd, label) in APP_HINTS {
+        if let Some(k) = app.keymap.label(cmd) {
             if right.width > 0 {
                 right.push(GAP, theme::text());
             }
-            push_hint(&mut right, &k, h.label);
+            push_hint(&mut right, &k, label);
         }
     }
     let mut s = Spans::default();
@@ -574,6 +624,7 @@ fn message_line(app: &App, msg: Spans<'static>, w: usize) -> Line<'static> {
 /// message, else the recover banner (when the header has no chips line
 /// for it), else the key hints.
 pub(super) fn render_footer(app: &App, f: &mut Frame<'_>, a: &Areas) {
+    render_rule(f, a);
     let Some(r) = a.footer else {
         return;
     };
@@ -605,6 +656,21 @@ pub(super) fn render_footer(app: &App, f: &mut Frame<'_>, a: &Areas) {
         hints_line(app, w)
     };
     f.render_widget(Paragraph::new(line), r);
+}
+
+/// The rule between the panes and the footer: full width, in the colour of
+/// the other rules, with the divider ending on it.
+fn render_rule(f: &mut Frame<'_>, a: &Areas) {
+    let Some(r) = a.rule else {
+        return;
+    };
+    let buf = f.buffer_mut();
+    for x in r.x..r.x + r.width {
+        let junction = a.divider.is_some_and(|d| d.x == x);
+        buf[(x, r.y)]
+            .set_symbol(if junction { "┴" } else { "─" })
+            .set_style(theme::muted());
+    }
 }
 
 /// The hint of the filter input: " ⏎ keep · Esc clear " (from the keymap).

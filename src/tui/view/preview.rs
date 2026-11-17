@@ -1,6 +1,7 @@
 //! The preview: a title line and labelled fields about the selected
 //! session (or group), then an "Output" rule and the live pane — or the
-//! recorded last lines of a dead session, or what can be done with it.
+//! recorded last lines of a dead session, or why it is not running. Only
+//! information: the keys for the selection are in the footer.
 
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -154,16 +155,6 @@ fn rule(f: &mut Frame<'_>, area: Rect, name: &str, note: &str) {
         s.push(format!(" {note} "), theme::secondary());
     }
     f.render_widget(Paragraph::new(s.clip(w).line()), area);
-}
-
-/// A key cap and what it does, for action lists in the body; nothing for
-/// an unbound action.
-fn action(app: &App, cmd: Cmd, what: &str) -> Option<Line<'static>> {
-    let key = app.keymap.label(cmd)?;
-    let mut s = Spans::default();
-    s.push(format!(" {key:^5} "), theme::key_chip());
-    s.push(format!("  {what}"), theme::text());
-    Some(s.line())
 }
 
 // ----- session -----------------------------------------------------------------
@@ -356,7 +347,7 @@ fn render_session_body(app: &App, f: &mut Frame<'_>, p: PreviewAreas, s: &Sessio
             return;
         }
         rule(f, p.separator, "Output", "");
-        render_not_running(app, f, area, s);
+        render_not_running(f, area, s);
         return;
     }
     let note = match pane {
@@ -393,8 +384,9 @@ fn render_session_body(app: &App, f: &mut Frame<'_>, p: PreviewAreas, s: &Sessio
     }
 }
 
-/// The body of a session without a pane: what it is and what can be done.
-fn render_not_running(app: &App, f: &mut Frame<'_>, area: Rect, s: &Session) {
+/// The body of a session without a pane: what it is (the keys for what
+/// can be done with it are in the footer).
+fn render_not_running(f: &mut Frame<'_>, area: Rect, s: &Session) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -402,7 +394,7 @@ fn render_not_running(app: &App, f: &mut Frame<'_>, area: Rect, s: &Session) {
     head.push(" ", theme::text());
     head.push(glyph(s.status), status_style(s.status));
     head.push("  ", theme::text());
-    let mut lines = Vec::with_capacity(10);
+    let mut lines = Vec::with_capacity(4);
     if s.archived_at.is_some() {
         head.push("Archived", theme::text().add_modifier(Modifier::BOLD));
         lines.push(head.line());
@@ -414,10 +406,6 @@ fn render_not_running(app: &App, f: &mut Frame<'_>, area: Rect, s: &Session) {
             format!(" agent-swarm session unarchive {}", short_id(&s.id)),
             theme::text().add_modifier(Modifier::BOLD),
         ));
-        if let Some(l) = action(app, Cmd::ToggleArchived, "hide archived sessions") {
-            lines.push(Line::from(""));
-            lines.push(l);
-        }
     } else {
         let what = if s.status == Status::Error {
             "Ended with an error"
@@ -432,19 +420,6 @@ fn render_not_running(app: &App, f: &mut Frame<'_>, area: Rect, s: &Session) {
             );
         }
         lines.push(head.line());
-        lines.push(Line::from(""));
-        lines.extend(
-            [
-                (Cmd::Attach, "start and attach"),
-                (Cmd::Start, "start in the background"),
-                (Cmd::NewChild, "new child session"),
-                (Cmd::Rename, "rename"),
-                (Cmd::Move, "move to a group"),
-                (Cmd::Delete, "delete"),
-            ]
-            .into_iter()
-            .filter_map(|(cmd, what)| action(app, cmd, what)),
-        );
     }
     f.render_widget(Paragraph::new(lines), area);
 }
@@ -509,17 +484,16 @@ fn render_group(
     if area.height == 0 || area.width == 0 {
         return;
     }
-    // Members (all of them, also while collapsed), then the actions.
+    // Members (all of them, also while collapsed); the keys for the group
+    // are in the footer.
     let bw = usize::from(area.width);
-    let h = usize::from(area.height);
-    let actions = if h >= 6 { 2 } else { 0 };
-    let room = h - actions;
+    let room = usize::from(area.height);
     let members: Vec<&Session> = app
         .sessions
         .iter()
         .filter(|s| s.group.as_deref() == name)
         .collect();
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(h);
+    let mut lines: Vec<Line<'static>> = Vec::with_capacity(room);
     let show = if members.len() > room {
         room.saturating_sub(1)
     } else {
@@ -554,27 +528,6 @@ fn render_group(
             " No sessions in this group.",
             theme::secondary(),
         ));
-    }
-    if actions > 0 {
-        while lines.len() < h - 1 {
-            lines.push(Line::from(""));
-        }
-        let mut a = Spans::default();
-        for (cmd, what) in [
-            (Cmd::Attach, if collapsed { "expand" } else { "collapse" }),
-            (Cmd::New, "new session here"),
-            (Cmd::Delete, "delete group"),
-        ] {
-            let Some(k) = app.keymap.label(cmd) else {
-                continue;
-            };
-            if a.width > 0 {
-                a.push("  ", theme::text());
-            }
-            a.push(format!(" {k} "), theme::key_chip());
-            a.push(format!(" {what}"), theme::text());
-        }
-        lines.push(a.clip(bw).line());
     }
     f.render_widget(Paragraph::new(lines), area);
 }

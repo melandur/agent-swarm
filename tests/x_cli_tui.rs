@@ -3211,7 +3211,7 @@ mod tui_model {
         Ok(())
     }
 
-    /// An open dialog or the keybinding screen: its frame (the only rounded corners on
+    /// An open dialog or the keybinding screen: its frame (the only thick corners on
     /// screen) is intact on its sides and bottom, so nothing drew into its
     /// borders, from inside (text wider than the popup) or outside (a wide
     /// character next to it covering the border). Popups too small for a
@@ -3221,22 +3221,22 @@ mod tui_model {
         let at = |x: u16, y: u16| buf[(x, y)].symbol();
         for y0 in 0..a.height {
             for x0 in 0..a.width {
-                if at(x0, y0) != "╭" {
+                if at(x0, y0) != "┏" {
                     continue;
                 }
-                let Some(x1) = (x0 + 1..a.width).find(|x| at(*x, y0) == "╮") else {
+                let Some(x1) = (x0 + 1..a.width).find(|x| at(*x, y0) == "┓") else {
                     continue;
                 };
-                let Some(y1) = (y0 + 1..a.height).find(|y| at(x0, *y) == "╰") else {
+                let Some(y1) = (y0 + 1..a.height).find(|y| at(x0, *y) == "┗") else {
                     continue;
                 };
-                let mut want = vec![(x1, y1, "╯")];
+                let mut want = vec![(x1, y1, "┛")];
                 for y in y0 + 1..y1 {
-                    want.push((x0, y, "│"));
-                    want.push((x1, y, "│"));
+                    want.push((x0, y, "┃"));
+                    want.push((x1, y, "┃"));
                 }
                 for x in x0 + 1..x1 {
-                    want.push((x, y1, "─"));
+                    want.push((x, y1, "━"));
                 }
                 for (x, y, w) in want {
                     if at(x, y) != w {
@@ -4646,6 +4646,7 @@ fn tui_new_session_dialog_reports_errors_in_place_and_creates_unicode_sessions()
     // a file is not a directory: the dialog stays open with the error
     host.keys(&["n"]);
     host.wait_for("New session");
+    host.keys(&["Tab"]); // the path (the name comes first)
     host.keys(&["C-u"]);
     host.text(&file.to_string_lossy());
     host.keys(&["Enter"]);
@@ -4655,7 +4656,7 @@ fn tui_new_session_dialog_reports_errors_in_place_and_creates_unicode_sessions()
     // a taken title: same
     host.keys(&["C-u"]);
     host.text(&proj);
-    host.keys(&["Tab"]);
+    host.keys(&["BTab"]); // back to the name
     host.text("taken");
     host.keys(&["Enter"]);
     host.wait("title clash", |s| {
@@ -4664,7 +4665,7 @@ fn tui_new_session_dialog_reports_errors_in_place_and_creates_unicode_sessions()
     // a unicode title, not started (Tab to "Start", Space toggles it)
     host.keys(&["C-u"]);
     host.text("新しい 🚀");
-    host.keys(&["Tab", "Tab", "Tab", "Tab", "Space"]);
+    host.keys(&["Tab", "Tab", "Tab", "Tab", "Tab", "Space"]);
     host.wait_for("‹ no ›");
     host.keys(&["Enter"]);
     host.wait("created", |s| {
@@ -4811,10 +4812,11 @@ fn tui_children_nest_two_levels_and_c_needs_a_session() {
     let mk = |parent: &str, title: &str, dir: &str| {
         host.keys(&["c"]);
         host.wait_for(&format!("New child of '{parent}'"));
+        // the name first, then the path
+        host.text(title);
+        host.keys(&["Tab"]);
         host.keys(&["C-u"]);
         host.text(&env.dir(dir));
-        host.keys(&["Tab"]);
-        host.text(title);
         host.keys(&["Enter"]);
         host.wait(&format!("{title} created"), |s| {
             s.contains(&format!("created and started {title}")) && Host::selected(s).contains(title)

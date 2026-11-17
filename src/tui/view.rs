@@ -34,6 +34,9 @@ pub use bars::recover_banner;
 /// Deepest nesting level that gets its own guide column.
 const MAX_GUIDE_DEPTH: usize = 6;
 
+/// Widest tool name in a list row (a longer one is truncated).
+const TOOL_W: usize = 8;
+
 /// Draw the whole UI.
 pub fn render(app: &App, f: &mut Frame<'_>) {
     // NO_COLOR draws with the terminal theme (reverse video, nothing
@@ -54,8 +57,14 @@ pub fn render(app: &App, f: &mut Frame<'_>) {
     }
     bars::render_footer(app, f, &a);
     match &app.mode {
-        Mode::Keys(v) => keys::render(app, f, area, v),
-        Mode::Dialog(d) => render_dialog(app, f, area, d),
+        Mode::Keys(v) => {
+            dim_backdrop(f.buffer_mut());
+            keys::render(app, f, area, v);
+        }
+        Mode::Dialog(d) => {
+            dim_backdrop(f.buffer_mut());
+            render_dialog(app, f, area, d);
+        }
         Mode::Normal | Mode::Filter(_) => {}
     }
     send_overcounted_cells(f.buffer_mut());
@@ -530,7 +539,8 @@ fn row_line<'a>(app: &'a App, row: &'a Row, selected: bool, ctx: &RowCtx) -> Lin
             }
             head.push(glyph(s.status), status_style(s.status));
             head.push(" ", theme::text());
-            // Right column: pending action, archived, or tool and age.
+            // Right column, at the row's end: pending action, archived, or
+            // the tool (the title gives way to it down to a few cells).
             let mut right = Spans::default();
             match app.pending.get(&s.id) {
                 Some(p) => right.push(format!("{p}…"), theme::busy()),
@@ -538,13 +548,8 @@ fn row_line<'a>(app: &'a App, row: &'a Row, selected: bool, ctx: &RowCtx) -> Lin
                     right.push("archived", theme::text().add_modifier(Modifier::ITALIC));
                 }
                 None if w >= 24 => {
-                    if w >= 40 {
-                        let tool = s.tool.as_str();
-                        right.push(fit(tool, 6), theme::tool(tool));
-                        right.push(" ", theme::text());
-                    }
-                    let age = format_age(app.activity_ms(s), app.now.wall_ms);
-                    right.push(format!("{age:>3}"), theme::text());
+                    let tool = s.tool.as_str();
+                    right.push(truncate(tool, TOOL_W).into_owned(), theme::tool(tool));
                 }
                 None => {}
             }
@@ -611,6 +616,19 @@ fn row_detail(app: &App, s: &crate::core::model::Session) -> Option<String> {
 
 // ----- overlays --------------------------------------------------------------
 
+/// Behind an open popup the whole screen (pane previews included) is drawn
+/// in the backdrop style only: no colours of its own, no bold, so the
+/// popup is the one layer in full colour.
+fn dim_backdrop(buf: &mut ratatui::buffer::Buffer) {
+    let b = theme::backdrop();
+    for cell in buf.content.iter_mut() {
+        cell.fg = b.fg.unwrap_or(Color::Reset);
+        cell.bg = b.bg.unwrap_or(Color::Reset);
+        cell.underline_color = Color::Reset;
+        cell.modifier = b.add_modifier;
+    }
+}
+
 fn centered(area: Rect, w: u16, h: u16) -> Rect {
     let w = w.min(area.width);
     let h = h.min(area.height);
@@ -622,6 +640,46 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
     }
 }
 
+/// Columns of padding inside a popup's border on each side (none when the
+/// popup is narrow).
+fn hpad(w: u16) -> u16 {
+    u16::from(w >= 20)
+}
+
+/// The content width of a popup `w` wide (borders and padding off).
+fn popup_inner_width(w: u16) -> u16 {
+    w.saturating_sub(2 + 2 * hpad(w))
+}
+
+/// A popup at most `w` wide for `rows` rows of content, centred in
+/// `area`: framed in the kind's colour with one cell of padding inside the
+/// frame (vertical padding only when the area has the rows for it).
+/// Returns the content area.
+fn popup_for(
+    f: &mut Frame<'_>,
+    area: Rect,
+    (w, rows): (u16, u16),
+    title: &str,
+    kind: Popup,
+) -> Rect {
+    let w = w.min(area.width);
+    let vpad = u16::from(area.height >= rows.saturating_add(4));
+    let h = rows.saturating_add(2 + 2 * vpad).min(area.height);
+    let inner = popup(f, centered(area, w, h), title, kind);
+    let hp = hpad(w).min(inner.width / 2);
+    let vp = vpad.min(inner.height / 2);
+    Rect {
+        x: inner.x + hp,
+        y: inner.y + vp,
+        width: inner.width - 2 * hp,
+        height: inner.height - 2 * vp,
+    }
+}
+
+/// The frame of a popup at `r` (on the dimmed screen, see
+/// [`dim_backdrop`]): a thick border in the kind's colour with the title
+/// in it, filled with the popup surface. Returns the area inside the
+/// border.
 fn popup(f: &mut Frame<'_>, r: Rect, title: &str, kind: Popup) -> Rect {
     // A wide character just left of the popup reaches into it: blank it.
     // Its second half would cover the left border on screen (ratatui's
@@ -639,7 +697,7 @@ fn popup(f: &mut Frame<'_>, r: Rect, title: &str, kind: Popup) -> Rect {
     }
     f.render_widget(Clear, r);
     let block = Block::bordered()
-        .border_type(BorderType::Rounded)
+        .border_type(BorderType::Thick)
         .style(theme::popup())
         .border_style(theme::popup_border(kind))
         .title(Line::styled(format!(" {title} "), theme::popup_title(kind)));
@@ -670,13 +728,13 @@ fn render_dialog(app: &App, f: &mut Frame<'_>, area: Rect, d: &Dialog) {
 /// the buttons keep a fixed bottom row (below a blank one) however long
 /// the message is; a message too long for the screen is cut instead.
 fn render_confirm(f: &mut Frame<'_>, area: Rect, c: &Confirm) {
-    let w = 60u16.min(area.width);
+    let w = 62u16.min(area.width);
     let msg = wrap(
         &[Line::from(c.message.as_str())],
-        usize::from(w.saturating_sub(2)),
+        usize::from(popup_inner_width(w)),
     );
-    let h = u16::try_from(msg.len() + 4).unwrap_or(u16::MAX);
-    let r = centered(area, w, h);
+    // the message, a blank row, the buttons
+    let rows = u16::try_from(msg.len() + 2).unwrap_or(u16::MAX);
     let kind = if matches!(
         c.kind,
         crate::tui::app::ConfirmKind::Delete(_) | crate::tui::app::ConfirmKind::DeleteGroup(_)
@@ -685,7 +743,7 @@ fn render_confirm(f: &mut Frame<'_>, area: Rect, c: &Confirm) {
     } else {
         Popup::Confirm
     };
-    let inner = popup(f, r, &c.title, kind);
+    let inner = popup_for(f, area, (w, rows), &c.title, kind);
     if inner.height == 0 {
         return;
     }
@@ -714,77 +772,130 @@ fn render_confirm(f: &mut Frame<'_>, area: Rect, c: &Confirm) {
     );
 }
 
-/// Render `[value   ]` for an input; returns the cursor x if focused.
-fn input_spans(input: &TextInput, w: usize, focused: bool) -> (Vec<Span<'static>>, usize) {
-    let (shown, cursor) = input.view(w);
-    let pad = w.saturating_sub(width(&shown));
-    let style = if focused {
-        Style::new().add_modifier(Modifier::UNDERLINED)
+/// Cells of a dialog field's head: the focus marker and the label.
+const FIELD_HEAD_W: usize = 11;
+
+/// A field row's head, [`FIELD_HEAD_W`] wide: an accent bar marking the
+/// focused field, then the label (accent when focused, calm otherwise).
+fn field_head(label: &str, focused: bool) -> Spans<'static> {
+    let style = theme::field_label(focused);
+    let mut s = Spans::default();
+    s.push(if focused { "▌ " } else { "  " }, style);
+    s.push(fit(label, FIELD_HEAD_W - 3), style);
+    s.push(" ", theme::text());
+    s
+}
+
+/// An editable field `w` cells wide, filled across its width (one cell of
+/// padding before the text); an empty one shows `placeholder`, dimmer and
+/// slanted. Returns the spans and the cursor's cell in them.
+fn input_spans(
+    input: &TextInput,
+    w: usize,
+    focused: bool,
+    placeholder: &str,
+) -> (Spans<'static>, usize) {
+    let fill = theme::input(focused);
+    let lead = usize::from(w >= 4);
+    let mut s = Spans::default();
+    s.pad_styled(lead, fill);
+    let room = w - lead;
+    let cursor = if input.value().is_empty() && !placeholder.is_empty() {
+        s.push(
+            truncate(placeholder, room).into_owned(),
+            fill.patch(theme::placeholder()),
+        );
+        0
     } else {
-        theme::text()
+        let (shown, cursor) = input.view(room);
+        s.push(shown, fill);
+        cursor
     };
-    (
-        vec![Span::styled(format!("{shown}{}", " ".repeat(pad)), style)],
-        cursor,
-    )
+    s.pad_styled(w.saturating_sub(s.width), fill);
+    (s.clip(w), lead + cursor)
+}
+
+/// A choice field `w` cells wide, filled like an input: the focused one
+/// shows that it is a choice (`‹ claude ›`, arrows in the accent).
+fn choice_spans(value: &str, w: usize, focused: bool) -> Spans<'static> {
+    let fill = theme::input(focused);
+    let arrow = fill.patch(theme::key());
+    let mut s = Spans::default();
+    s.pad_styled(usize::from(w >= 4), fill);
+    if focused {
+        s.push("‹ ", arrow);
+        s.push(
+            truncate(value, w.saturating_sub(s.width + 2)).into_owned(),
+            fill.add_modifier(Modifier::BOLD),
+        );
+        s.push(" ›", arrow);
+    } else {
+        s.push("  ", fill);
+        s.push(
+            truncate(value, w.saturating_sub(s.width)).into_owned(),
+            fill,
+        );
+    }
+    s.pad_styled(w.saturating_sub(s.width), fill);
+    s.clip(w)
 }
 
 fn render_new(app: &App, f: &mut Frame<'_>, area: Rect, form: &NewForm) {
-    let w = 76u16.min(area.width);
-    let error = error_lines(form.error.as_ref(), w);
+    let w = 78u16.min(area.width);
+    let error = error_lines(form.error.as_ref(), popup_inner_width(w));
     let extra = u16::try_from(error.len().saturating_sub(1)).unwrap_or(u16::MAX);
-    let r = centered(area, w, 11u16.saturating_add(extra));
+    // the fields (a row apart where there is room, so each reads as a
+    // field of its own), a blank row, the status (or the error), the keys
+    let fields = u16::try_from(NewField::ALL.len()).unwrap_or(u16::MAX);
+    let rows = (fields + 3).saturating_add(extra);
+    let spaced = area.height >= rows + fields - 1 + 4;
+    let rows = if spaced { rows + fields - 1 } else { rows };
     let title = match &form.parent {
         Some((_, p)) => format!(
             "New child of '{}'",
-            truncate(p, usize::from(w.saturating_sub(24)))
+            truncate(p, usize::from(w.saturating_sub(26)))
         ),
         None => "New session".to_string(),
     };
-    let inner = popup(f, r, &title, Popup::Create);
+    let inner = popup_for(f, area, (w, rows), &title, Popup::Create);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let label_w = 9;
-    let field_w = usize::from(inner.width).saturating_sub(label_w + 1).max(1);
+    let field_w = usize::from(inner.width).saturating_sub(FIELD_HEAD_W).max(1);
     let mut lines: Vec<Line<'_>> = Vec::new();
     let mut cursor: Option<(u16, u16)> = None;
-    for (row, field) in NewField::ALL.iter().enumerate() {
+    for (i, field) in NewField::ALL.iter().enumerate() {
+        if spaced && i > 0 {
+            lines.push(Line::from(""));
+        }
+        let row = lines.len();
         let focused = form.focus == *field && form.busy.is_none();
-        let label_style = if focused { theme::key() } else { theme::text() };
         let label = match field {
+            NewField::Title => "Name",
             NewField::Path => "Path",
-            NewField::Title => "Title",
             NewField::Group => "Group",
             NewField::Tool => "Tool",
             NewField::Account => "Account",
             NewField::Start => "Start",
         };
-        let mut spans = vec![Span::styled(format!("{label:<label_w$} "), label_style)];
+        let mut spans = field_head(label, focused);
         match field {
-            NewField::Path | NewField::Title | NewField::Group => {
-                let input = match field {
-                    NewField::Path => &form.path,
-                    NewField::Title => &form.title,
-                    _ => &form.group,
+            NewField::Title | NewField::Path | NewField::Group => {
+                let (input, placeholder) = match field {
+                    NewField::Title => (&form.title, "optional: defaults to the directory name"),
+                    NewField::Path => (&form.path, ""),
+                    _ => (&form.group, "none"),
                 };
-                let (s, c) = input_spans(input, field_w, focused);
+                let (s, c) = input_spans(input, field_w, focused, placeholder);
                 spans.extend(s);
                 if focused {
-                    let x = inner.x + u16::try_from(label_w + 1 + c).unwrap_or(0);
-                    let y = inner.y + u16::try_from(row).unwrap_or(0);
+                    let x = inner
+                        .x
+                        .saturating_add(u16::try_from(FIELD_HEAD_W + c).unwrap_or(u16::MAX));
+                    let y = inner
+                        .y
+                        .saturating_add(u16::try_from(row).unwrap_or(u16::MAX));
                     cursor = Some((x, y));
-                }
-                if input.value().is_empty() && !focused {
-                    let hint = match field {
-                        NewField::Title => "directory name",
-                        NewField::Group => "none",
-                        _ => "",
-                    };
-                    spans = vec![
-                        spans[0].clone(),
-                        Span::styled(fit(hint, field_w), theme::secondary()),
-                    ];
                 }
             }
             NewField::Tool | NewField::Account | NewField::Start => {
@@ -804,23 +915,10 @@ fn render_new(app: &App, f: &mut Frame<'_>, area: Rect, form: &NewForm) {
                     },
                     _ => if form.start { "yes" } else { "no" }.to_string(),
                 };
-                let style = if focused {
-                    Style::new().add_modifier(Modifier::BOLD)
-                } else {
-                    theme::text()
-                };
-                spans.push(Span::styled(
-                    if focused { "‹ " } else { "  " },
-                    theme::key(),
-                ));
-                spans.push(Span::styled(value, style));
-                spans.push(Span::styled(
-                    if focused { " ›" } else { "  " },
-                    theme::key(),
-                ));
+                spans.extend(choice_spans(&value, field_w, focused));
             }
         }
-        lines.push(Line::from(spans));
+        lines.push(spans.line());
     }
     lines.push(Line::from(""));
     if !error.is_empty() {
@@ -842,38 +940,42 @@ fn render_new(app: &App, f: &mut Frame<'_>, area: Rect, form: &NewForm) {
     }
 }
 
-/// A dialog's error message, wrapped to the dialog's inner width `w` (the
-/// dialog grows by the extra lines: an error such as "a session titled
-/// '…' already exists in group '…'" must be readable in full).
+/// A dialog's error message, wrapped to the dialog's content width `w`
+/// (the dialog grows by the extra lines: an error such as "a session
+/// titled '…' already exists in group '…'" must be readable in full).
 fn error_lines(error: Option<&String>, w: u16) -> Vec<Line<'static>> {
     error.map_or_else(Vec::new, |e| {
         wrap(
             &[Line::styled(e.clone(), theme::error_text())],
-            usize::from(w.saturating_sub(2)).max(1),
+            usize::from(w).max(1),
         )
     })
 }
 
 fn render_prompt(f: &mut Frame<'_>, area: Rect, p: &Prompt, title: &str, label: &str, hint: &str) {
-    let w = 64u16.min(area.width);
-    let error = error_lines(p.error.as_ref(), w);
+    let w = 66u16.min(area.width);
+    let error = error_lines(p.error.as_ref(), popup_inner_width(w));
     let extra = u16::try_from(error.len().saturating_sub(1)).unwrap_or(u16::MAX);
-    let r = centered(area, w, 6u16.saturating_add(extra));
+    // the field, the status (or the error), the keys
+    let rows = 3u16.saturating_add(extra);
     let full_title = format!("{title} '{}'", p.session_title);
     let t = truncate(&full_title, usize::from(w.saturating_sub(6))).into_owned();
-    let inner = popup(f, r, &t, Popup::Plain);
+    let inner = popup_for(f, area, (w, rows), &t, Popup::Plain);
     if inner.width == 0 || inner.height == 0 {
         return;
     }
-    let label_txt = format!("{label}: ");
-    let field_w = usize::from(inner.width)
-        .saturating_sub(width(&label_txt))
-        .max(1);
     let focused = p.busy.is_none();
-    let (spans, c) = input_spans(&p.input, field_w, focused);
-    let mut first = vec![Span::styled(label_txt.clone(), theme::key())];
+    let mut first = Spans::default();
+    first.push(
+        if focused { "▌ " } else { "  " },
+        theme::field_label(focused),
+    );
+    first.push(format!("{label} "), theme::field_label(focused));
+    let head_w = first.width;
+    let field_w = usize::from(inner.width).saturating_sub(head_w).max(1);
+    let (spans, c) = input_spans(&p.input, field_w, focused, "");
     first.extend(spans);
-    let mut lines = vec![Line::from(first)];
+    let mut lines = vec![first.line()];
     if !error.is_empty() {
         lines.extend(error);
     } else if p.busy.is_some() {
@@ -884,7 +986,9 @@ fn render_prompt(f: &mut Frame<'_>, area: Rect, p: &Prompt, title: &str, label: 
     lines.push(Line::styled(hint.to_string(), theme::secondary()));
     f.render_widget(Paragraph::new(lines), inner);
     if focused {
-        let x = inner.x + u16::try_from(width(&label_txt) + c).unwrap_or(0);
+        let x = inner
+            .x
+            .saturating_add(u16::try_from(head_w + c).unwrap_or(u16::MAX));
         if x < inner.x + inner.width {
             f.set_cursor_position(Position::new(x, inner.y));
         }

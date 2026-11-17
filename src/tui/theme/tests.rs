@@ -220,6 +220,32 @@ fn the_terminal_theme_is_what_the_tui_always_drew() {
             Style::new().add_modifier(keep | Modifier::REVERSED)
         );
     }
+    // popups: added with the dimmed backdrop and the filled fields (ANSI
+    // has no fills: dim behind a popup, underlined fields, the focused one
+    // and the prompts in reverse video)
+    assert_eq!(backdrop(), Style::new().add_modifier(Modifier::DIM));
+    assert_eq!(
+        input(false),
+        Style::new().add_modifier(Modifier::UNDERLINED)
+    );
+    assert_eq!(input(true), Style::new().add_modifier(Modifier::REVERSED));
+    assert_eq!(
+        placeholder(),
+        Style::new().add_modifier(Modifier::DIM | Modifier::ITALIC)
+    );
+    assert_eq!(field_label(false), Style::new());
+    assert_eq!(field_label(true), blue_bold);
+    assert_eq!(
+        popup_heading(),
+        blue_bold.add_modifier(Modifier::UNDERLINED)
+    );
+    assert_eq!(prompt(false), blue_bold.add_modifier(Modifier::REVERSED));
+    assert_eq!(
+        prompt(true),
+        Style::new()
+            .fg(Color::Yellow)
+            .add_modifier(Modifier::BOLD | Modifier::REVERSED)
+    );
     // only the colours that read on dark and light backgrounds
     for c in colours(&TERMINAL) {
         assert!(ALLOWED_FG.contains(&c), "{c:?}");
@@ -307,6 +333,32 @@ fn agent_deck_text_has_enough_contrast() {
     check("filter chip", fg_of(text()), fill, 4.5);
     // the key chip on the bar is told apart from the bar
     assert_ne!(key_chip_in_bar().bg, bar.bg);
+    // popups: the fields' text and placeholders on their fills, labels on
+    // the surface, the headings and prompts filled
+    for focused in [false, true] {
+        let fill = input(focused).bg.unwrap();
+        assert_ne!(Some(fill), popup().bg, "a field stands out from the popup");
+        check("field text", fg_of(input(focused)), fill, 4.5);
+        check("placeholder", fg_of(placeholder()), fill, 4.5);
+        check("field label", fg_of(field_label(focused)), SURFACE, 4.5);
+        check("choice arrows", fg_of(key()), fill, 3.0);
+    }
+    assert_ne!(input(true).bg, input(false).bg);
+    assert_ne!(field_label(true), field_label(false));
+    for (what, s) in [
+        ("popup heading", popup_heading()),
+        ("prompt", prompt(false)),
+        ("prompt warn", prompt(true)),
+    ] {
+        check(what, s.fg.unwrap(), s.bg.unwrap(), 4.5);
+    }
+    // the backdrop is inactive (WCAG exempts it): dimmed, still legible,
+    // darker than the frame so the popup stands out
+    let b = backdrop();
+    check("backdrop", b.fg.unwrap(), b.bg.unwrap(), 3.0);
+    assert!(contrast(b.fg.unwrap(), b.bg.unwrap()) < contrast(TEXT, BG));
+    assert!(b.add_modifier.is_empty());
+    assert!(contrast(SURFACE, b.bg.unwrap()) > contrast(SURFACE, BG));
     // status glyphs are graphics: 3 on the frame, popups and filter chips
     for s in STATUSES {
         for bg in [BG, SURFACE, fill] {
@@ -318,6 +370,7 @@ fn agent_deck_text_has_enough_contrast() {
         BG,
         SURFACE,
         SURFACE_DARK,
+        SELECTION,
         BORDER,
         TEXT,
         TEXT_SECONDARY,

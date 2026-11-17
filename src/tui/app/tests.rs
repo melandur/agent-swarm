@@ -640,7 +640,16 @@ fn new_session_dialog_builds_the_request() {
     assert_eq!(f.group.value(), "work");
     assert_eq!(f.tool, 1);
     assert!(f.start);
+    // the name comes first and has the focus: typing names the session
+    assert_eq!(f.focus, NewField::Title);
+    assert_eq!(f.title.value(), "");
+    h.typ("my title");
+    let Mode::Dialog(Dialog::New(f)) = &h.app.mode else {
+        panic!()
+    };
+    assert_eq!(f.title.value(), "my title");
     // empty path is rejected inside the dialog
+    h.code(KeyCode::Tab); // path
     h.ctrl('u');
     assert!(runs(&h.code(KeyCode::Enter)).is_empty());
     let Mode::Dialog(Dialog::New(f)) = &h.app.mode else {
@@ -648,8 +657,6 @@ fn new_session_dialog_builds_the_request() {
     };
     assert!(f.error.as_deref().unwrap().contains("path"));
     h.typ("~/code/x");
-    h.code(KeyCode::Tab);
-    h.typ("my title");
     h.code(KeyCode::Tab); // group
     h.ctrl('u');
     h.code(KeyCode::Tab); // tool
@@ -705,6 +712,61 @@ fn new_session_dialog_builds_the_request() {
         vec![group("work")],
     );
     assert_eq!(h.selected(), "my title");
+}
+
+/// Tab and the arrows move through the fields in the order they are
+/// shown (the name first), around at the ends; an empty name is left to
+/// the directory name (no title in the request).
+#[test]
+fn new_session_dialog_tabs_in_display_order_and_an_empty_name_defaults() {
+    let mut h = H::new(
+        vec![sess("a", "alpha", Some("work"), Status::Idle)],
+        vec![group("work")],
+    );
+    h.key('n');
+    let focus = |h: &H| match &h.app.mode {
+        Mode::Dialog(Dialog::New(f)) => f.focus,
+        m => panic!("{m:?}"),
+    };
+    let mut seen = vec![focus(&h)];
+    for _ in 0..NewField::ALL.len() {
+        h.code(KeyCode::Tab);
+        seen.push(focus(&h));
+    }
+    let mut want = NewField::ALL.to_vec();
+    want.push(NewField::ALL[0]);
+    assert_eq!(seen, want);
+    h.code(KeyCode::BackTab);
+    assert_eq!(focus(&h), *NewField::ALL.last().unwrap());
+    h.code(KeyCode::Down);
+    assert_eq!(focus(&h), NewField::Title);
+    h.code(KeyCode::Up);
+    assert_eq!(focus(&h), NewField::Start);
+    // pasting goes to the focused field: the name
+    h.code(KeyCode::Down);
+    h.app.update(Msg::Paste("pasted".into()), h.now);
+    let Mode::Dialog(Dialog::New(f)) = &h.app.mode else {
+        panic!()
+    };
+    assert_eq!(f.title.value(), "pasted");
+    // a new child gets the same order and focus
+    h.code(KeyCode::Esc);
+    h.key('c');
+    let Mode::Dialog(Dialog::New(f)) = &h.app.mode else {
+        panic!()
+    };
+    assert!(f.parent.is_some());
+    assert_eq!(f.focus, NewField::Title);
+    // left empty, the name is the core's to choose (the directory name)
+    let fx = h.code(KeyCode::Enter);
+    match runs(&fx).as_slice() {
+        [Action::Add(r)] => {
+            assert_eq!(r.title, None);
+            assert_eq!(r.path, "/work/alpha");
+            assert_eq!(r.parent.as_deref(), Some("a"));
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 #[test]

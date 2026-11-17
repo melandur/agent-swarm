@@ -504,14 +504,15 @@ default to it, `recover` is limited to it).
  agent-swarm  ◐ 1 waiting · ● 2 running · ○ 3 idle        pass 2.3ms · tmux ✓ · v0.1.0
   All 6   ◐ 1   ● 2   ○ 3   ✕ 0   ■ 0   /api   Esc clears
  SESSIONS 6 ───────────────────────┬─ PREVIEW ─────────────────────────────────────────
-›▾ work (3)                  ◐1 ●1 │ api  ● running                      claude   work
- ├─ ● api              claude   2m │
- │  └─ ◐ api-tests     claude   5s │ Status        ● running · 2m ago
- └─ ○ docs             shell    1h │ Path          ~/code/api
+ ▾ work (3)                  ◐1 ●1 │ api  ● running                      claude   work
+›├─ ● api                   claude │
+ │  └─ ◐ api-tests          claude │ Status        ● running · 2m ago
+ └─ ○ docs                   shell │ Path          ~/code/api
  ▾ personal (3)                    │ …
                                    │ Output ─────────────────────────────────── live ─
                                    │ (the captured pane, with its colours)
-  ⏎  attach   n  new   s  start  │   /  filter   ⇥  status            ?  keys   q  quit
+───────────────────────────────────┴─────────────────────────────────────────────────
+  ⏎  attach   x  stop   n  new  │   /  filter   ⇥  status        │   ?  keys   q  quit
 ```
 
 * **Header.** The app name (and the `-g` group), the sessions per status,
@@ -530,7 +531,8 @@ default to it, `recover` is limited to it).
   expanded, `▸` collapsed, remembered in the database), sessions hanging off
   them as a tree (`├─`, `└─`, children under their parent). A row shows the
   status glyph, the title (bold when the session waits or failed), why it
-  waits or how it died, the tool and the age of its last activity. The
+  waits or how it died, and the tool at the row's end (narrow rows shorten
+  the title first; the times are in the preview). The
   selection is a bar (reverse video in the `terminal` theme) with a `›` in
   the gutter; archived sessions are italic. The title says how many
   sessions are listed (`3/9` while filtering) and how many rows are
@@ -540,21 +542,34 @@ default to it, `recover` is limited to it).
   Path, Group, Tool, Account, Session, Conversation, Activity, Family; fewer
   on short terminals), then the `Output` rule and the live pane with its
   colours. An ended session shows how its last launch ended and the last
-  lines recorded when it ended, or what can be done with it (the keys to
-  start, rename, ... it). A selected group lists its members.
-* **Footer:** key chips for the main actions in three groups (session
-  actions │ filters │ keys and quit, at the right edge). The least
-  important chips go first as the terminal gets narrower (`keys` and `quit`
-  always stay). Messages (`started api`, errors, recover progress) replace
-  the chips for a few seconds; the filter input replaces them while typing
-  a filter.
+  lines recorded when it ended, or why it is not running. A selected group
+  lists its members. The preview only informs: the keys are in the footer.
+* **Footer** (below a rule that the divider ends on): the one place for
+  key chips, in three groups. First what the selection offers, labelled
+  for it and only what it takes: on a group `fold` (or `expand`), `new
+  session here`, `delete group`; on a session `attach` (`start+attach` when
+  it is not running), `start` or `stop` and `restart` as its state allows,
+  `ack` only for a finished turn, `new`, `child`, `rename`, `move`,
+  `delete` (an action in flight hides what would be refused); with nothing
+  selected just `new`. Then the list's (`filter`, `status`, `waiting` while
+  a session waits, `archived`), then `keys` and `quit` at the right edge.
+  On a narrow terminal the least important chips go first, whole, each
+  group keeping its order; `keys` and `quit` go last. Messages (`started
+  api`, errors, recover progress) replace the chips for a few seconds; the
+  filter input replaces them while typing a filter.
+* **Popups** (the new-session dialog, rename, move, questions, the
+  keybinding screen) dim everything behind them and have a thick frame in
+  their colour. Fields are filled across their width, the focused one
+  marked (`▌`, its label in the accent, its own fill); an empty field shows
+  what it means (`optional: defaults to the directory name`).
 * Smaller terminals drop the preview (below 72 columns), the chips line
-  (below 16 rows), the footer (below 8 rows) and the header (below 4 rows).
+  (below 16 rows), the rule above the footer (below 10 rows), the footer
+  (below 8 rows) and the header (below 4 rows).
 
 ### Keys
 
 Every key does one *action*, and every key a hint shows (footer chips, the
-preview's action lists, the recover banner, "Press n to create one.")
+recover banner, "Press n to create one.")
 comes from the same table, so a rebound key shows up everywhere and an
 unbound action disappears everywhere. The defaults:
 
@@ -566,7 +581,7 @@ unbound action disappears everywhere. The defaults:
 | `half_page_down` / `half_page_up` | `ctrl+d` / `ctrl+u` | half a page |
 | `collapse` / `expand` / `toggle_group` | `h` `left` / `l` `right` / `space` | fold groups (remembered in the database) |
 | `attach` | `enter` | attach (detach with `[tmux] detach_key`, default `C-q`); on a stopped session it offers to start it first; on a group it folds |
-| `new` | `n` | new session (dialog: path, title, group, tool, account, start now) |
+| `new` | `n` | new session (dialog: name, path, group, tool, account, start now; the name is optional and defaults to the directory's) |
 | `new_child` | `c` | new session as a **child** of the selected one |
 | `start` / `stop` / `restart` | `s` / `x` / `r` | |
 | `delete` | `d` `delete` | delete the session or the (empty or not) group, asks first |
@@ -701,14 +716,18 @@ still applies until the TUI exits and the error is shown.
   with sessions on the surface colour, the active one filled in its status
   colour; tool names orange for Claude; purple tool and cyan group chips
   in the preview; purple frames for prompts and the keybinding screen,
-  yellow for questions, red for deleting; rules and separators in
-  `#414868`. Text is drawn with a WCAG contrast of at least 4.5 on what it
-  is on, so where agent-deck writes in its dim greys (versions, hints,
-  stopped) agent-swarm uses `#a9b1d6`.
+  green for new sessions, yellow for questions, red for deleting; rules
+  and separators in `#414868`. Behind a popup the screen is drawn in
+  `#787c99` on `#16161e`; its fields are filled with `#16161e`, the focused
+  one with `#2e3c64`. Text is drawn with a WCAG contrast of at least 4.5 on
+  what it is on, so where agent-deck writes in its dim greys (versions,
+  hints, stopped) agent-swarm uses `#a9b1d6` (only the inactive backdrop is
+  dimmer).
 * **`terminal`**: only the terminal's own palette (no RGB, no 256-colour
   indices) and its own background, so the UI follows the terminal theme;
   only colours that read on dark and light backgrounds; the selection and
-  chips in reverse video.
+  chips in reverse video. Behind a popup the screen is dim; fields are
+  underlined, the focused one in reverse video.
 
 The TUI falls back to `terminal` when **`NO_COLOR`** is set (and non-empty)
 or the terminal does not advertise 24-bit colour (`COLORTERM` is not

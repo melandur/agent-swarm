@@ -227,6 +227,24 @@ pub struct Palette {
     /// Popup frames and titles, per [`Popup`].
     pub popup_border: [Style; 4],
     pub popup_title: [Style; 4],
+    /// Everything behind an open popup: replaces each cell's colours and
+    /// modifiers, so the popup is the one layer in full colour.
+    pub backdrop: Style,
+    /// An editable field of a dialog (filled across its width), the
+    /// focused one, and the placeholder of an empty one (patched onto the
+    /// field: told apart from typed text).
+    pub input: Style,
+    pub input_focused: Style,
+    pub placeholder: Style,
+    /// A dialog field's label; the focused field's label and its marker.
+    pub field_label: Style,
+    pub field_label_focused: Style,
+    /// A section heading inside a popup (the keybinding screen's).
+    pub popup_heading: Style,
+    /// The keybinding screen's prompt line while it waits for a key, and
+    /// while it asks a question (filled across the line).
+    pub prompt: Style,
+    pub prompt_warn: Style,
 }
 
 /// Tokyo Night, as agent-deck's dark theme uses it.
@@ -236,6 +254,8 @@ pub mod tokyo_night {
     pub const BG: Color = Color::from_u32(0x1a1b26);
     pub const SURFACE: Color = Color::from_u32(0x24283b);
     pub const SURFACE_DARK: Color = Color::from_u32(0x16161e);
+    /// Tokyo Night's selection blue: the focused field of a dialog.
+    pub const SELECTION: Color = Color::from_u32(0x2e3c64);
     pub const BORDER: Color = Color::from_u32(0x414868);
     pub const TEXT: Color = Color::from_u32(0xc0caf5);
     pub const TEXT_SECONDARY: Color = Color::from_u32(0xa9b1d6);
@@ -309,6 +329,17 @@ pub static TERMINAL: Palette = {
             fg(Color::Red),
         ],
         popup_title: [plain.add_modifier(Modifier::BOLD); 4],
+        // ANSI has no fills: dim behind a popup, underlined fields, the
+        // focused one in reverse video
+        backdrop: plain.add_modifier(Modifier::DIM),
+        input: plain.add_modifier(Modifier::UNDERLINED),
+        input_focused: plain.add_modifier(Modifier::REVERSED),
+        placeholder: plain.add_modifier(Modifier::DIM.union(Modifier::ITALIC)),
+        field_label: plain,
+        field_label_focused: bold(Color::Blue),
+        popup_heading: bold(Color::Blue).add_modifier(Modifier::UNDERLINED),
+        prompt: bold(Color::Blue).add_modifier(Modifier::REVERSED),
+        prompt_warn: bold(Color::Yellow).add_modifier(Modifier::REVERSED),
     }
 };
 
@@ -370,6 +401,19 @@ pub static AGENT_DECK: Palette = {
         group_chip: CYAN,
         popup_border: [fg(PURPLE), fg(GREEN), fg(YELLOW), fg(RED)],
         popup_title: [bold(PURPLE), bold(GREEN), bold(YELLOW), bold(RED)],
+        // the screen behind a popup darker and in the dim colour, the
+        // popup on the lighter surface
+        backdrop: Style::new().fg(DIM).bg(SURFACE_DARK),
+        input: Style::new().fg(TEXT).bg(SURFACE_DARK),
+        input_focused: Style::new().fg(TEXT).bg(SELECTION),
+        placeholder: Style::new()
+            .fg(TEXT_SECONDARY)
+            .add_modifier(Modifier::ITALIC),
+        field_label: fg(TEXT_SECONDARY),
+        field_label_focused: bold(ACCENT),
+        popup_heading: bold(BG).bg(CYAN),
+        prompt: bold(BG).bg(ACCENT),
+        prompt_warn: bold(BG).bg(YELLOW),
     }
 };
 
@@ -482,6 +526,44 @@ pub fn popup_border(kind: Popup) -> Style {
 /// The title in a popup's frame.
 pub fn popup_title(kind: Popup) -> Style {
     palette().popup_title[kind as usize]
+}
+
+/// What is behind an open popup (replaces the cells' styles).
+pub fn backdrop() -> Style {
+    palette().backdrop
+}
+
+/// A dialog's editable field, across its width.
+pub fn input(focused: bool) -> Style {
+    let p = palette();
+    if focused { p.input_focused } else { p.input }
+}
+
+/// The placeholder of an empty field (patched onto the field).
+pub fn placeholder() -> Style {
+    palette().placeholder
+}
+
+/// A dialog field's label (the focused one also marks its row).
+pub fn field_label(focused: bool) -> Style {
+    let p = palette();
+    if focused {
+        p.field_label_focused
+    } else {
+        p.field_label
+    }
+}
+
+/// A section heading in a popup.
+pub fn popup_heading() -> Style {
+    palette().popup_heading
+}
+
+/// The keybinding screen's prompt line: waiting for a key, or (`warn`)
+/// asking a question.
+pub fn prompt(warn: bool) -> Style {
+    let p = palette();
+    if warn { p.prompt_warn } else { p.prompt }
 }
 
 /// Plain text.
@@ -694,6 +776,15 @@ pub(crate) fn colours(p: &Palette) -> Vec<Color> {
         group_chip,
         popup_border,
         popup_title,
+        backdrop,
+        input,
+        input_focused,
+        placeholder,
+        field_label,
+        field_label_focused,
+        popup_heading,
+        prompt,
+        prompt_warn,
     } = p;
     let mut styles = vec![
         *base,
@@ -718,6 +809,15 @@ pub(crate) fn colours(p: &Palette) -> Vec<Color> {
         *warn,
         *ok,
         *busy,
+        *backdrop,
+        *input,
+        *input_focused,
+        *placeholder,
+        *field_label,
+        *field_label_focused,
+        *popup_heading,
+        *prompt,
+        *prompt_warn,
     ];
     styles.extend(status_label);
     styles.extend(popup_border);
