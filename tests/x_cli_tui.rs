@@ -1199,6 +1199,7 @@ fn json_output_of_every_command_has_a_stable_shape() {
             "status",
             "log",
             "inbox",
+            "notify",
             "tui",
             "accounts",
             "tools"
@@ -3014,6 +3015,8 @@ mod tui_model {
             scope_group: scope,
             no_color,
             theme: Theme::Terminal,
+            notify: Default::default(),
+            sounds: vec!["bell".into(), "complete".into()],
         }
     }
 
@@ -3206,7 +3209,7 @@ mod tui_model {
                 return Err(format!("control character in cell {i}: {:?}", c.symbol()));
             }
         }
-        let overlay = matches!(app.mode, Mode::Keys(_) | Mode::Dialog(_));
+        let overlay = matches!(app.mode, Mode::Keys(_) | Mode::Notify(_) | Mode::Dialog(_));
         if overlay {
             return check_popup(buf);
         }
@@ -3489,7 +3492,28 @@ mod reducer_props {
                             prop_assert!(Cmd::from_id(id).is_some(), "saving unknown {}", id);
                         }
                     }
-                    Effect::Quit | Effect::RefreshStatus => {}
+                    // (random keys on the notification screen change it)
+                    Effect::SaveNotify(edits) => {
+                        for (key, _) in edits {
+                            prop_assert!(
+                                [
+                                    "sound",
+                                    "input_sound",
+                                    "desktop",
+                                    "timeout_ms",
+                                    "events",
+                                    "when_attached"
+                                ]
+                                .contains(&key.as_str()),
+                                "saving unknown [notify] {}",
+                                key
+                            );
+                        }
+                    }
+                    Effect::PlaySound(s) => {
+                        prop_assert!(!s.is_empty(), "playing no sound");
+                    }
+                    Effect::Quit | Effect::RefreshStatus | Effect::TestNotify(_) => {}
                 }
             }
             self.check()

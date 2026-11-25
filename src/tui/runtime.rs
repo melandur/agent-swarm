@@ -795,6 +795,9 @@ fn event_loop(
 ) -> Result<()> {
     let mut queue: VecDeque<Effect> = VecDeque::new();
     let mut unrendered_key: Option<Instant> = None;
+    // The sound preview playing (the notification screen): the next one
+    // stops it, so stepping through the sounds never plays them at once.
+    let mut preview_sound: Option<std::process::Child> = None;
     loop {
         if app.dirty {
             let t = Instant::now();
@@ -872,6 +875,58 @@ fn event_loop(
                     }
                     queue.extend(app.update(Msg::KeysSaved { edits, result }, Now::current()));
                 }
+                Effect::SaveNotify(edits) => {
+                    // Like the keys: small, saved before the next key is read.
+                    let path = ctx.paths.config_file();
+                    let t = Instant::now();
+                    let result = crate::core::config::save_table(&path, "notify", &edits)
+                        .map(|()| crate::core::util::tilde_home(&path.to_string_lossy()))
+                        .map_err(|e| e.to_string());
+                    perf::record("tui.save_notify", t.elapsed());
+                    if let Err(e) = &result {
+                        log::warn!("tui: saving [notify] failed: {e}");
+                    }
+                    queue.extend(app.update(Msg::NotifySaved { edits, result }, Now::current()));
+                }
+                Effect::PlaySound(spec) => {
+                    // Started, not waited for; the previous preview stops
+                    // (and is reaped) first.
+                    if let Some(mut old) = preview_sound.take() {
+                        let _ = old.kill();
+                        let _ = old.wait();
+                    }
+                    let problems = match crate::core::notify::start_sound(
+                        &app.notify,
+                        &ctx.paths.config_dir,
+                        &spec,
+                    ) {
+                        Ok(child) => {
+                            preview_sound = Some(child);
+                            Vec::new()
+                        }
+                        Err(e) => vec![e],
+                    };
+                    let what = format!("playing {spec}");
+                    queue.extend(app.update(Msg::NotifyTried { what, problems }, Now::current()));
+                }
+                Effect::TestNotify(event) => {
+                    let d = crate::core::notify::Delivery {
+                        event,
+                        session_id: "test".into(),
+                        name: "agent-swarm".into(),
+                        text: format!("a test {event} notification"),
+                    };
+                    let s = crate::core::notify::start(&app.notify, &ctx.paths.config_dir, &d);
+                    crate::core::notify::reap(s.children);
+                    let what = format!("test {event}");
+                    queue.extend(app.update(
+                        Msg::NotifyTried {
+                            what,
+                            problems: s.problems,
+                        },
+                        Now::current(),
+                    ));
+                }
                 Effect::Attach(id) => {
                     let result = attach(term, ctx, w, &id)?;
                     queue.extend(app.update(Msg::AttachDone { id, result }, Now::current()));
@@ -896,6 +951,10 @@ pub fn run(ctx: Context, opts: TuiOptions) -> Result<Option<i32>> {
     }
     let mut settings = Settings::from_config(&ctx.config);
     settings.scope_group = opts.group.clone();
+    settings.sounds = crate::core::notify::list_sounds(&ctx.paths.config_dir)
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
     let (tx, rx) = mpsc::channel::<Envelope>();
     let hook = PanicHook::install();
     // Before the terminal changes: a signal from here on restores it.

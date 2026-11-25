@@ -286,6 +286,15 @@ pub fn parse_duration(s: &str) -> Result<std::time::Duration, String> {
 }
 
 /// Compact human duration: `850ms`, `12s`, `3m 05s`, `2h 07m`, `3d 04h`.
+/// `5 s`, `1.5 s` (a setting in seconds, as the TUI and `doctor` show it).
+pub fn format_seconds(ms: u64) -> String {
+    if ms % 1000 == 0 {
+        format!("{} s", ms / 1000)
+    } else {
+        format!("{}.{} s", ms / 1000, (ms % 1000) / 100)
+    }
+}
+
 pub fn format_duration_ms(ms: i64) -> String {
     let ms = ms.max(0);
     if ms < 1_000 {

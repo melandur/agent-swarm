@@ -34,6 +34,7 @@ pub mod launch;
 pub mod log;
 pub mod manager;
 pub mod model;
+pub mod notify;
 pub mod paths;
 pub mod perf;
 pub mod procscan;

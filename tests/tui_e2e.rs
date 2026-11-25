@@ -533,7 +533,7 @@ fn footer(screen: &str) -> String {
 
 #[test]
 fn tui_keys_come_from_the_config_and_the_keybinding_screen_saves_them() {
-    let env = Env::with_config("[keys]\nnew = \"N\"\nack = \"\"\nrestart = \"ctrl+r\"\n");
+    let env = Env::with_config("[keys]\nnew = \"O\"\nack = \"\"\nrestart = \"ctrl+r\"\n");
     env.run(&["add", &dir(&env, "a"), "-t", "alpha"]);
     // running: the footer offers stop and restart for it
     env.run(&["session", "start", "alpha"]);
@@ -542,7 +542,7 @@ fn tui_keys_come_from_the_config_and_the_keybinding_screen_saves_them() {
     // wide: every hint of the footer fits
     let host = Host::start(&env, 220, 30);
     let s = host.wait("the configured footer", |s| {
-        s.contains("alpha") && footer(s).contains(" N  new") && footer(s).contains(" ^r  restart")
+        s.contains("alpha") && footer(s).contains(" O  new") && footer(s).contains(" ^r  restart")
     });
     let f = footer(&s);
     assert!(f.contains(" ?  keys") && f.contains(" q  quit"), "{f}");
@@ -554,7 +554,7 @@ fn tui_keys_come_from_the_config_and_the_keybinding_screen_saves_them() {
     host.keys(&["n"]);
     std::thread::sleep(Duration::from_millis(400));
     assert!(!host.capture().contains("New session"));
-    host.keys(&["N"]);
+    host.keys(&["O"]);
     host.wait_for("New session");
     host.keys(&["Escape"]);
     host.wait("dialog closed", |s| !s.contains("New session"));

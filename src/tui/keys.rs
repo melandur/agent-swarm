@@ -78,6 +78,7 @@ pub enum Cmd {
     PrevStatus,
     ClearFilters,
     Keys,
+    Notify,
     Quit,
     FilterDown,
     FilterUp,
@@ -119,7 +120,7 @@ const fn def(
 /// of conflict resolution): the command, its `[keys]` name, its label, its
 /// scope and its default keys.
 #[rustfmt::skip]
-pub static ACTIONS: [ActionDef; 36] = {
+pub static ACTIONS: [ActionDef; 37] = {
     use Scope::{Filter, List};
     [
         def(Cmd::Down,           "down",            "Move down",                   List,   &["j", "down", "ctrl+n"]),
@@ -153,6 +154,7 @@ pub static ACTIONS: [ActionDef; 36] = {
         def(Cmd::PrevStatus,     "prev_status",     "Previous status filter",      List,   &["shift+tab"]),
         def(Cmd::ClearFilters,   "clear_filters",   "Clear filters",               List,   &["esc"]),
         def(Cmd::Keys,           "keys",            "Key bindings (this screen)",  List,   &["?"]),
+        def(Cmd::Notify,         "notify",          "Notifications and sounds",    List,   &["N"]),
         def(Cmd::Quit,           "quit",            "Quit",                        List,   &["q"]),
         def(Cmd::FilterDown,     "filter_down",     "Move down",                   Filter, &["down", "tab", "ctrl+n"]),
         def(Cmd::FilterUp,       "filter_up",       "Move up",                     Filter, &["up", "shift+tab", "ctrl+p"]),
@@ -778,7 +780,8 @@ pub const CAPTURE_CANCEL: &str = "esc";
 pub const ANSWER_YES: [&str; 2] = ["enter", "y"];
 pub const ANSWER_NO: [&str; 2] = ["esc", "n"];
 
-fn matches_any(key: Key, names: &[&str]) -> bool {
+/// Whether `key` is one of the keys `names` (in the `[keys]` syntax).
+pub fn matches_any(key: Key, names: &[&str]) -> bool {
     names.iter().any(|n| Key::parse(n).is_ok_and(|k| k == key))
 }
 

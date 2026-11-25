@@ -12,7 +12,7 @@ status pass**.
 
 > Status: core library, CLI, terminal UI (`agent-swarm` with no arguments,
 > see [The TUI](#the-tui)), `import agent-deck`, archiving, parent
-> notifications, `send` between sessions, [forks](#forking), plus the robustness work that makes
+> notifications, [sounds and desktop notifications](#notifications-and-sounds), `send` between sessions, [forks](#forking), plus the robustness work that makes
 > it a daily driver: [death records](#death-records) (why every session
 > ended), [`recover`](#recovering-after-a-reboot-or-server-exit) after a
 > reboot or server exit, and a tmux server in
@@ -169,6 +169,15 @@ max_files = 1                  # rotated files kept (disk use <= (max_files+1) *
 [inbox]
 wake_parents = false           # type child events into idle parent Claude sessions
 
+[notify]                       # see "Notifications and sounds"
+desktop = false                # a desktop popup (notify-send)...
+timeout_ms = 5000              # ...that closes after this
+sound = ""                     # "" (none), a sound name or a sound file
+# input_sound = "bell"         # needs input / errors; unset: same as `sound`
+events = ["done", "input", "error"]
+when_attached = false          # also for a session a terminal is attached to
+player = []                    # e.g. ["mpv", "--really-quiet"]; []: first found
+
 [tui]
 theme = "agent-deck"           # agent-deck | terminal: the TUI's colours
 
@@ -226,6 +235,9 @@ Notes:
 * `[log] max_files`: any value works; rotation only renames the rotated
   files that exist.
 * `[inbox] wake_parents`: see [Parent notifications](#parent-notifications).
+* `[notify]`: see [Notifications and sounds](#notifications-and-sounds).
+  `timeout_ms` is 500 to 120000. A sound that is not found is not an
+  error: `doctor` warns about it.
 * `[tui] theme`: see [Colours](#colours). A name that is no theme is not
   an error: `doctor` warns about it and the default (`agent-deck`) applies.
 * `[keys]`: see [Keys](#keys). Unlike the rest of the file, problems there
@@ -290,6 +302,9 @@ Running `agent-swarm` without a subcommand opens the [TUI](#the-tui);
 | `doctor [--reset-perf]` | tmux and version, server, claude binary, config validity, problems in `[keys]` (warnings), DB integrity, orphans, how a new tmux server would be started (`launch_as`), which cgroup the running server is in and its `ManagedOOMPreference` (and the `user.oomd_*` xattr when `getfattr` is installed), panes sharing the server's cgroup, one timed **dry** status pass (reports pending changes, writes nothing), sessions waiting to be recovered, deaths in the last 24 h and 7 days grouped by cause, timing aggregates. Read-only: it opens the database read-only (an older schema is read as is, not migrated; an empty file reads as an empty store), never creates it, leaves no `-wal`/`-shm` files next to a cleanly closed store (its read-only connection cannot delete them; afterwards it opens the store once more, reads its header and closes it, which removes them the way SQLite's last connection does, unless another process has the store open) and never persists its own timings (only `--reset-perf` writes). A `[tmux] binary` that does not answer `-V` with `tmux <version>` (in time) fails the tmux check. Exit 1 if a check fails. |
 | `import agent-deck [--from dir\|state.db] [--profile default] [--deck-config f] [--dry-run] [--include-archived] [--accounts-only] [--busy-timeout-ms 3000]` | Import agent-deck sessions. See [Migrating from agent-deck](#migrating-from-agent-deck). |
 | `config path \| show \| init [--force]` | Config helpers. |
+| `notify sounds` | The sound names `[notify] sound` takes, with their files (`--json`). |
+| `notify play [sound]` | Play a sound (a name or a file; default: `[notify] sound`). |
+| `notify test [--event done\|input\|error]` | Show a notification as `[notify]` is set up (whatever `events` and `when_attached` say). Exit 1 if the sound or popup could not start. |
 | `version`, `completion <shell>` | |
 | `hook <event>` (hidden) | Claude Code hook entry point. See below. |
 
@@ -573,6 +588,94 @@ agent-swarm session (`$AGENT_SWARM_SESSION_ID` set), the text is prefixed with
 (`agent-swarm session send <sender id> ...`). Shell targets get the text
 unchanged.
 
+### Notifications and sounds
+
+agent-swarm can play a sound and/or show a desktop notification when a
+Claude session
+
+| Event | When | The popup says |
+|---|---|---|
+| `done` | finishes its turn (`Stop`). A turn that ends while background work it started is still in flight is not done yet: `done` comes with the `Stop` of the turn the finished work starts (work that never finishes, a dev server, never gives one) | `work/api finished` and the completion summary, or the first line of the final message |
+| `input` | needs you: a permission prompt or another input dialog, or a final message that asks (a `NEED:` line, a closing question; also with background work in flight) | `work/api needs input` and the question (`permission to use Bash`, ...) |
+| `error` | fails (`StopFailure`, an API error) | `work/api failed` and the error |
+
+Everything is off until you turn it on. The easiest way is the TUI's
+notification screen (`N`):
+
+```
+ SOUND ─────────────────────────────────────────────
+▶ Sound when done               ◂ complete ▸
+  Sound for input / errors        bell
+ POPUP ─────────────────────────────────────────────
+  Desktop popup                   on
+  Popup closes after              5 s
+ NOTIFY FOR ────────────────────────────────────────
+  A turn finished                 on
+  Input needed                    on
+  An error                        on
+  Attached session too            off
+```
+
+`↑`/`↓` (`k`/`j`) move, `←`/`→` (`h`/`l`) change the value (a new sound is
+played right away, stopping the one still playing), `Enter`/`Space` plays
+the selected sound, flips an on/off setting or steps the timeout, `t` shows
+a test notification for the selected row's event, `Esc` (or `q`, or `N`)
+closes. Every change is saved to `[notify]` in
+`config.toml` at once (only the changed entries; comments and everything
+else stay as they were) and applies to every session immediately: hooks
+read the file each time.
+
+* **Sounds** are named after their files: `complete`, `bell`, `message`,
+  `dialog-information`, ... `agent-swarm notify sounds` lists them. They
+  are looked up in `<config dir>/sounds/` first (drop your own `.oga`,
+  `.ogg`, `.wav`, `.flac`, `.opus` or `.mp3` files there; they show up in
+  the TUI too), then in the sound themes of the XDG data directories
+  (`~/.local/share/sounds/<theme>/stereo/`, `/usr/share/sounds/<theme>/stereo/`,
+  freedesktop's first); a name plays the file the listing shows. `sound`
+  may also be a file: a path (`~/sounds/ding.wav`, `/usr/share/...`) or a
+  file name with a sound extension (`ding.wav`); a relative one is taken
+  from the config dir (a hook runs in the session's directory, not yours).
+  `input_sound` (input and errors) follows `sound` unless set; `""` is
+  silence.
+* **The player** is the first of `pw-play`, `paplay`, `canberra-gtk-play`,
+  `ffplay`, `mpv`, `aplay` in `PATH`, or `[notify] player` (the file is
+  appended to its arguments).
+* **The popup** is `notify-send` (libnotify) with `--expire-time` from
+  `timeout_ms`, so any notification daemon (mako, dunst, swaync, GNOME,
+  KDE) shows it. A daemon may be configured to ignore the timeout. Popups
+  of the same session replace each other where the daemon supports it.
+* **Not for the session you are looking at.** A session a terminal is
+  attached to (`tmux` says `session_attached`) is skipped, unless
+  `when_attached = true`.
+* **Once per event.** Claude reports one permission prompt with two hooks
+  (`PermissionRequest`, then a `Notification` of type `permission_prompt`):
+  one notification, also when a tool call finishes in between (a parallel
+  call, a subagent's) and sets the session `running` again. Once a
+  session's Claude has reported a prompt with `PermissionRequest` (its
+  `status:waiting` event), that `Notification` never notifies on its own; a
+  Claude without the `PermissionRequest` hook notifies through it. A
+  second `Stop` for a turn that is already finished: none.
+* **It never slows Claude down.** The hook decides inside its transaction
+  whether the change is worth a notification; only then, after the commit,
+  does it read the config and, when `[notify]` wants that event, start
+  `agent-swarm notify deliver` detached (its own process group, stdio
+  closed) and exit. The deliverer checks whether the session is attached,
+  starts the sound and the popup and waits for them (at most 30 s);
+  problems go to the log. The deliverer is the binary the hook runs (not
+  `$AGENT_SWARM_BIN`). `doctor` reports what `[notify]` does and what
+  keeps it from working (no `notify-send`, no player, a sound that is not
+  found), looked up in *its* environment: hooks run in the environment of
+  the tmux server (its `PATH`, `DBUS_SESSION_BUS_ADDRESS`, ...), so a
+  server started from somewhere else (a systemd unit) may find less.
+  `agent-swarm notify test` run inside a session tries that environment.
+* Only Claude sessions notify, and only on changes their hooks report.
+  What the status pass decides is never notified: the workspace-trust
+  dialog of a new session (`starting` → `waiting` after 15 s), a turn whose
+  background work was stopped from Claude's task list, a turn that went
+  quiet (`running` → `idle`). Turns that were running when agent-swarm was
+  upgraded notify from their next hook on, since every hook runs the
+  installed binary.
+
 ## The TUI
 
 `agent-swarm` without a subcommand opens a full-screen terminal UI
@@ -687,6 +790,7 @@ unbound action disappears everywhere. The defaults:
 | `next_status` / `prev_status` | `tab` / `shift+tab` | cycle the status filter |
 | `clear_filters` | `esc` | clear the filters |
 | `keys` | `?` | the keybinding screen (below) |
+| `notify` | `N` | the notification screen: sounds and the desktop popup (see [Notifications and sounds](#notifications-and-sounds)) |
 | `quit` | `q` | quit |
 | `filter_down` / `filter_up` | `down` `tab` `ctrl+n` / `up` `shift+tab` `ctrl+p` | while typing a filter: move |
 | `filter_keep` / `filter_clear` | `enter` / `esc` | while typing a filter: keep it / clear it |

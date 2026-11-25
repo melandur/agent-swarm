@@ -1916,6 +1916,14 @@ fn default_config_json() -> Value {
         "status": {"interval_ms": 1000},
         "log": {"level": "info", "max_size_mb": 10, "max_files": 1},
         "inbox": {"wake_parents": false},
+        "notify": {
+            "desktop": false,
+            "timeout_ms": 5000,
+            "sound": "",
+            "events": ["done", "input", "error"],
+            "when_attached": false,
+            "player": []
+        },
         "tui": {"theme": "agent-deck"},
         "accounts": {},
         "tools": {}
@@ -1979,6 +1987,15 @@ max_files = 4
 [inbox]
 wake_parents = true
 
+[notify]
+desktop = true
+timeout_ms = 3000
+sound = "complete"
+input_sound = "~/sounds/bell.wav"
+events = ["input", "error"]
+when_attached = true
+player = ["mpv", "--really-quiet"]
+
 [tui]
 theme = "terminal"
 
@@ -2017,6 +2034,15 @@ command = ""
         "status": {"interval_ms": 250},
         "log": {"level": "debug", "max_size_mb": 3, "max_files": 4},
         "inbox": {"wake_parents": true},
+        "notify": {
+            "desktop": true,
+            "timeout_ms": 3000,
+            "sound": "complete",
+            "input_sound": "~/sounds/bell.wav",
+            "events": ["input", "error"],
+            "when_attached": true,
+            "player": ["mpv", "--really-quiet"]
+        },
         "tui": {"theme": "terminal"},
         "accounts": {
             "personal": {"env": {}},

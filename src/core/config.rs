@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::core::error::{Error, Result};
 use crate::core::model::Tool;
+pub use crate::core::notify::NotifyEvent;
 use crate::core::util;
 
 /// Env var that overrides `[tmux] socket_name` (set inside managed sessions
@@ -29,6 +30,7 @@ pub struct Config {
     pub status: StatusConfig,
     pub log: LogConfig,
     pub inbox: InboxConfig,
+    pub notify: NotifyConfig,
     pub tui: TuiConfig,
     pub accounts: BTreeMap<String, AccountConfig>,
     pub tools: BTreeMap<String, ToolConfig>,
@@ -117,6 +119,77 @@ pub struct InboxConfig {
     pub wake_parents: bool,
 }
 
+/// `[notify]`: a sound and/or a desktop popup when a session finishes its
+/// turn, needs input or fails (see [`crate::core::notify`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct NotifyConfig {
+    /// Show a desktop notification (`notify-send`) that closes after
+    /// `timeout_ms`.
+    pub desktop: bool,
+    /// How long the desktop notification stays up.
+    pub timeout_ms: u64,
+    /// Sound for a finished turn: "" (none), a name from `agent-swarm
+    /// notify sounds`, or a sound file.
+    pub sound: String,
+    /// Sound when a session needs input or fails; unset: `sound`, "" for
+    /// none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_sound: Option<String>,
+    /// Which events notify.
+    pub events: Vec<NotifyEvent>,
+    /// Notify for a session a terminal is attached to (you are looking at
+    /// it) too.
+    pub when_attached: bool,
+    /// Program (and arguments) that plays a sound file, which is appended;
+    /// empty: the first of pw-play, paplay, canberra-gtk-play, ffplay, mpv,
+    /// aplay found in PATH.
+    pub player: Vec<String>,
+}
+
+/// Shortest and longest `[notify] timeout_ms`.
+pub const NOTIFY_TIMEOUT_MIN_MS: u64 = 500;
+pub const NOTIFY_TIMEOUT_MAX_MS: u64 = 120_000;
+
+impl Default for NotifyConfig {
+    fn default() -> Self {
+        NotifyConfig {
+            desktop: false,
+            timeout_ms: 5_000,
+            sound: String::new(),
+            input_sound: None,
+            events: NotifyEvent::ALL.to_vec(),
+            when_attached: false,
+            player: Vec::new(),
+        }
+    }
+}
+
+impl NotifyConfig {
+    /// The sound spec for an event (`None`: silent).
+    pub fn sound_for(&self, event: NotifyEvent) -> Option<&str> {
+        let s = match event {
+            NotifyEvent::Done => self.sound.as_str(),
+            NotifyEvent::Input | NotifyEvent::Error => {
+                self.input_sound.as_deref().unwrap_or(&self.sound)
+            }
+        };
+        let s = s.trim();
+        (!s.is_empty()).then_some(s)
+    }
+
+    /// Whether `event` notifies at all (it is listed in `events` and makes
+    /// a sound or shows a popup).
+    pub fn wants(&self, event: NotifyEvent) -> bool {
+        self.events.contains(&event) && (self.desktop || self.sound_for(event).is_some())
+    }
+
+    /// Nothing is ever notified.
+    pub fn is_off(&self) -> bool {
+        NotifyEvent::ALL.iter().all(|e| !self.wants(*e))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct TuiConfig {
@@ -156,6 +229,7 @@ impl Default for Config {
             status: StatusConfig::default(),
             log: LogConfig::default(),
             inbox: InboxConfig::default(),
+            notify: NotifyConfig::default(),
             tui: TuiConfig::default(),
             accounts: BTreeMap::new(),
             tools: BTreeMap::new(),
@@ -237,6 +311,19 @@ max_files = 1
 # Type "[agent-swarm from:<child id>] done status=ok summary=..." into an idle
 # parent Claude session when a child reports (done, urgent, stopped, error).
 wake_parents = false
+
+[notify]
+# A sound and/or a desktop popup when a session finishes its turn ("done"),
+# needs input (a permission prompt, a question) or fails ("error").
+# `agent-swarm notify sounds` lists the sound names; `N` in the TUI picks
+# them with a preview; `agent-swarm notify test` tries the settings.
+desktop = false               # popup via notify-send...
+timeout_ms = 5000             # ...that closes after this
+sound = ""                    # "" (none), a sound name, or a sound file
+# input_sound = "bell"        # needs input / error; unset: same as `sound`
+events = ["done", "input", "error"]
+when_attached = false         # also for a session you are attached to
+# player = ["mpv", "--really-quiet"]   # default: pw-play, paplay, ... (first found)
 
 [tui]
 # Colours: "agent-deck" (agent-deck's Tokyo Night in 24-bit colour, on its own
@@ -336,6 +423,19 @@ impl Config {
         }
         if self.log.max_size_mb == 0 {
             return Err("[log] max_size_mb must be >= 1".into());
+        }
+        if !(NOTIFY_TIMEOUT_MIN_MS..=NOTIFY_TIMEOUT_MAX_MS).contains(&self.notify.timeout_ms) {
+            return Err(format!(
+                "[notify] timeout_ms must be between {NOTIFY_TIMEOUT_MIN_MS} and {NOTIFY_TIMEOUT_MAX_MS}"
+            ));
+        }
+        if self
+            .notify
+            .player
+            .first()
+            .is_some_and(|p| p.trim().is_empty())
+        {
+            return Err("[notify] player: the program must not be empty".into());
         }
         for (name, tool) in &self.tools {
             if name.is_empty()
@@ -446,6 +546,41 @@ impl Config {
 /// `""`, unbound).
 pub type KeyEdit = (String, Option<Vec<String>>);
 
+/// A value [`save_table`] writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableValue {
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    List(Vec<String>),
+}
+
+impl TableValue {
+    fn to_toml(&self) -> toml_edit::Value {
+        use toml_edit::Value;
+        match self {
+            TableValue::Bool(b) => Value::from(*b),
+            TableValue::Int(i) => Value::from(*i),
+            TableValue::Str(s) => Value::from(s.as_str()),
+            TableValue::List(l) => Value::Array(l.iter().map(String::as_str).collect()),
+        }
+    }
+}
+
+/// One change to a table: the entry's name and its new value (`None`
+/// removes the entry, so the default applies).
+pub type TableEdit = (String, Option<TableValue>);
+
+/// The `[keys]` value of a key list: `""` for none, a string for one, an
+/// array for more.
+fn key_list_value(list: &[String]) -> TableValue {
+    match list {
+        [] => TableValue::Str(String::new()),
+        [one] => TableValue::Str(one.clone()),
+        many => TableValue::List(many.to_vec()),
+    }
+}
+
 /// Apply `edits` to the `[keys]` table of the config file and write it back
 /// atomically (temp file + rename) with the file's mode kept. Everything
 /// else in the file stays exactly as it was, comments and order included
@@ -453,6 +588,19 @@ pub type KeyEdit = (String, Option<Vec<String>>);
 /// symlinked config file is written through to its target. A file that no
 /// longer parses is left alone (an error).
 pub fn save_keys(path: &Path, edits: &[KeyEdit]) -> Result<()> {
+    save_table(path, "keys", &key_edits(edits))
+}
+
+fn key_edits(edits: &[KeyEdit]) -> Vec<TableEdit> {
+    edits
+        .iter()
+        .map(|(k, v)| (k.clone(), v.as_deref().map(key_list_value)))
+        .collect()
+}
+
+/// [`save_keys`] for any top-level table (`[notify]`, ...): the same
+/// guarantees.
+pub fn save_table(path: &Path, table: &str, edits: &[TableEdit]) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let err = |message: String| Error::Config {
         path: path.to_path_buf(),
@@ -470,7 +618,7 @@ pub fn save_keys(path: &Path, edits: &[KeyEdit]) -> Result<()> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (String::new(), 0o600),
         Err(e) => return Err(err(e.to_string())),
     };
-    let new = edit_keys(&text, edits).map_err(err)?;
+    let new = edit_table(&text, table, edits).map_err(err)?;
     if new == text {
         return Ok(());
     }
@@ -480,11 +628,20 @@ pub fn save_keys(path: &Path, edits: &[KeyEdit]) -> Result<()> {
 
 /// [`save_keys`] on text: the file with the edits applied.
 pub fn edit_keys(text: &str, edits: &[KeyEdit]) -> std::result::Result<String, String> {
-    use toml_edit::{DocumentMut, Item, Table, Value};
+    edit_table(text, "keys", &key_edits(edits))
+}
+
+/// [`save_table`] on text: the file with the edits applied.
+pub fn edit_table(
+    text: &str,
+    table: &str,
+    edits: &[TableEdit],
+) -> std::result::Result<String, String> {
+    use toml_edit::{DocumentMut, Item, Table};
     let mut doc: DocumentMut = text
         .parse()
         .map_err(|e: toml_edit::TomlError| e.to_string().trim_end().to_string())?;
-    if !doc.contains_key("keys") {
+    if !doc.contains_key(table) {
         if edits.iter().all(|(_, v)| v.is_none()) {
             return Ok(text.to_string()); // nothing to remove
         }
@@ -501,19 +658,19 @@ pub fn edit_keys(text: &str, edits: &[KeyEdit]) -> std::result::Result<String, S
         }
         t.decor_mut().set_prefix(prefix);
         doc.set_trailing("");
-        doc.insert("keys", Item::Table(t));
+        doc.insert(table, Item::Table(t));
     }
     // Where an entry that goes takes its comments (see below).
     let keys_pos = doc
-        .get("keys")
+        .get(table)
         .and_then(Item::as_table)
         .and_then(Table::position);
     let mut orphans = String::new();
     {
         let keys = doc
-            .get_mut("keys")
+            .get_mut(table)
             .and_then(Item::as_table_like_mut)
-            .ok_or_else(|| "[keys] is not a table".to_string())?;
+            .ok_or_else(|| format!("[{table}] is not a table"))?;
         for (name, value) in edits {
             match value {
                 None => {
@@ -545,12 +702,8 @@ pub fn edit_keys(text: &str, edits: &[KeyEdit]) -> std::result::Result<String, S
                         }
                     }
                 }
-                Some(list) => {
-                    let mut new = match list.as_slice() {
-                        [] => Value::from(""),
-                        [one] => Value::from(one.as_str()),
-                        many => Value::Array(many.iter().map(String::as_str).collect()),
-                    };
+                Some(value) => {
+                    let mut new = value.to_toml();
                     match keys.get_mut(name) {
                         Some(item) => {
                             // Keep the spacing and a trailing comment.
@@ -731,6 +884,78 @@ args = ["--x"]
             c.tool_config(&Tool::Custom("aider".into())).args,
             vec!["--x"]
         );
+    }
+
+    #[test]
+    fn notify_section() {
+        let c = Config::parse(
+            "[notify]\ndesktop = true\ntimeout_ms = 3000\nsound = \"complete\"\n\
+             input_sound = \"\"\nevents = [\"input\"]\nwhen_attached = true\n\
+             player = [\"mpv\", \"--really-quiet\"]\n",
+        )
+        .unwrap();
+        let n = &c.notify;
+        assert!(n.desktop && n.when_attached);
+        assert_eq!(n.timeout_ms, 3000);
+        assert_eq!(n.sound, "complete");
+        assert_eq!(n.input_sound.as_deref(), Some(""));
+        assert_eq!(n.events, [NotifyEvent::Input]);
+        assert_eq!(n.player, ["mpv", "--really-quiet"]);
+        // defaults: off, every event, 5 s
+        let d = Config::parse("").unwrap().notify;
+        assert!(d.is_off());
+        assert_eq!(d.events, NotifyEvent::ALL);
+        assert_eq!(d.timeout_ms, 5000);
+        assert_eq!(d.input_sound, None);
+        for (bad, what) in [
+            ("[notify]\ntimeout_ms = 10\n", "timeout_ms"),
+            ("[notify]\ntimeout_ms = 999999\n", "timeout_ms"),
+            ("[notify]\nevents = [\"done\", \"bogus\"]\n", "bogus"),
+            ("[notify]\nplayer = [\"\"]\n", "player"),
+            ("[notify]\nsound = 3\n", "sound"),
+            ("[notify]\nvolume = 3\n", "volume"),
+        ] {
+            let e = Config::parse(bad).unwrap_err();
+            assert!(e.contains(what), "{bad}: {e}");
+        }
+        // an unknown sound is not a config error (doctor reports it)
+        assert!(Config::parse("[notify]\nsound = \"no-such\"\n").is_ok());
+    }
+
+    #[test]
+    fn notify_edits_keep_the_rest_of_the_file() {
+        let text =
+            "# mine\n[tmux]\nwidth = 120 # wide\n\n[notify]\n# the sound\nsound = \"bell\"\n";
+        let out = edit_table(
+            text,
+            "notify",
+            &[
+                ("sound".into(), Some(TableValue::Str("complete".into()))),
+                ("desktop".into(), Some(TableValue::Bool(true))),
+                (
+                    "events".into(),
+                    Some(TableValue::List(vec!["done".into(), "input".into()])),
+                ),
+                ("input_sound".into(), None),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "# mine\n[tmux]\nwidth = 120 # wide\n\n[notify]\n# the sound\nsound = \"complete\"\n\
+             desktop = true\nevents = [\"done\", \"input\"]\n"
+        );
+        let c = Config::parse(&out).unwrap();
+        assert!(c.notify.desktop);
+        // a file without [notify] gets it at its end
+        let out = edit_table(
+            "[tmux]\nwidth = 120\n",
+            "notify",
+            &[("timeout_ms".into(), Some(TableValue::Int(3000)))],
+        )
+        .unwrap();
+        assert_eq!(out, "[tmux]\nwidth = 120\n\n[notify]\ntimeout_ms = 3000\n");
+        assert_eq!(Config::parse(&out).unwrap().notify.timeout_ms, 3000);
     }
 
     #[test]

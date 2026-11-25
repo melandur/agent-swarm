@@ -809,6 +809,31 @@ impl Tmux {
         }
     }
 
+    /// Whether a client (a terminal) is attached to the session; false
+    /// when there is no such session or no server.
+    pub fn session_attached(&self, name: &str) -> Result<bool, TmuxError> {
+        // A pane target: with a bare session target (`=name`)
+        // display-message expands the format empty (exit 0).
+        let target = pane_target(name);
+        let out = self.query(
+            "display-message",
+            &[
+                "display-message",
+                "-p",
+                "-t",
+                &target,
+                "#{session_attached}",
+            ],
+        )?;
+        if out.success() {
+            return Ok(out.stdout.trim().parse::<u32>().unwrap_or(0) > 0);
+        }
+        match self.classify("display-message", &out, Some(name)) {
+            TmuxError::NoServer(_) | TmuxError::SessionNotFound(_) => Ok(false),
+            e => Err(e),
+        }
+    }
+
     pub fn has_session(&self, name: &str) -> Result<bool, TmuxError> {
         let target = session_target(name);
         let out = self.query("has-session", &["has-session", "-t", &target])?;

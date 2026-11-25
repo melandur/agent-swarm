@@ -138,6 +138,10 @@ pub struct HookOutcome {
     /// a `running` row's detail nor a finished turn of the main agent (see
     /// [`apply`]).
     pub subagent: bool,
+    /// What happened in one line, for a notification (the first line of
+    /// the final message, the question of a dialog, the tool a permission
+    /// is asked for).
+    pub note: Option<String>,
 }
 
 /// Detail used for "turn finished, not looked at yet"; cleared by
@@ -263,6 +267,10 @@ pub fn map_event(ev: HookEvent, p: &HookPayload) -> HookOutcome {
                 Some(t) => format!("permission_prompt: {t}"),
                 None => "permission_prompt".into(),
             });
+            o.note = Some(match &p.tool_name {
+                Some(t) => format!("permission to use {t}"),
+                None => "permission prompt".into(),
+            });
         }
         HookEvent::Notification => {
             // idle_prompt fires after ~60 s at the prompt; keep whatever Stop
@@ -276,6 +284,12 @@ pub fn map_event(ev: HookEvent, p: &HookPayload) -> HookOutcome {
             {
                 o.status = Some(Status::Waiting);
                 o.detail = Some(t.to_string());
+                o.note = p
+                    .message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(str::to_string);
             }
         }
         HookEvent::Stop => {
@@ -294,6 +308,7 @@ pub fn map_event(ev: HookEvent, p: &HookPayload) -> HookOutcome {
             }
             o.resumable = Some(true);
             if let Some(msg) = p.last_assistant_message.as_deref() {
+                o.note = crate::core::notify::first_line(msg);
                 o.done = identity::parse_done(msg);
                 o.notify_parent = detect_urgent(msg, o.done.is_some()).map(|u| (KIND_URGENT, u));
             }
@@ -339,8 +354,11 @@ pub fn apply(
     o: &HookOutcome,
     now: i64,
 ) -> Result<Applied> {
-    db.write(|tx| apply_tx(tx, session_id, hook_gen, ev, o, now))
+    db.write(|tx| apply_tx(tx, session_id, hook_gen, ev, o, now).map(|(a, _)| a))
 }
+
+/// A notification-worthy change a hook made, and its session.
+pub type HookNotice = (crate::core::notify::Subject, crate::core::notify::Notice);
 
 fn apply_tx(
     tx: &Transaction<'_>,
@@ -349,7 +367,7 @@ fn apply_tx(
     ev: HookEvent,
     o: &HookOutcome,
     now: i64,
-) -> Result<Applied> {
+) -> Result<(Applied, Option<HookNotice>)> {
     type Row = (
         String,
         String,
@@ -360,11 +378,12 @@ fn apply_tx(
         String,
         (i64, i64),
         Option<String>,
+        (Option<String>, String),
     );
     let row: Option<Row> = tx
         .query_row(
             "SELECT status, status_source, status_detail, parent_id, tool_session_id, tool_resumable, title, \
-             launch_gen, ended_gen, fork_from FROM sessions WHERE id = ?1",
+             launch_gen, ended_gen, fork_from, group_name, tmux_session FROM sessions WHERE id = ?1",
             [session_id],
             |r| {
                 Ok((
@@ -377,6 +396,7 @@ fn apply_tx(
                     r.get(6)?,
                     (r.get(7)?, r.get(8)?),
                     r.get(9)?,
+                    (r.get(10)?, r.get(11)?),
                 ))
             },
         )
@@ -391,15 +411,16 @@ fn apply_tx(
         title,
         (launch_gen, ended_gen),
         fork_from,
+        (group, tmux_name),
     )) = row
     else {
-        return Ok(Applied::UnknownSession);
+        return Ok((Applied::UnknownSession, None));
     };
     // A hook of another launch, or of this launch after its end was
     // recorded (a late SessionStart of a process that already died would
     // otherwise make the session look alive and get its end recorded twice).
     if hook_gen.is_some_and(|g| g != launch_gen || ended_gen >= launch_gen) {
-        return Ok(Applied::Stale);
+        return Ok((Applied::Stale, None));
     }
     let status: Status = status.parse().unwrap_or(Status::Error);
     let source: StatusSource = source.parse().unwrap_or(StatusSource::System);
@@ -411,10 +432,11 @@ fn apply_tx(
         && matches!(source, StatusSource::Tmux | StatusSource::User)
         && ev != HookEvent::SessionStart
     {
-        return Ok(Applied::IgnoredStopped);
+        return Ok((Applied::IgnoredStopped, None));
     }
 
     let mut changed = false;
+    let mut notice = None;
     if let Some(origin) = fork_from.as_deref() {
         // A fork learns its own conversation id from the first hook that
         // carries an id other than the one it forks (SessionStart, source
@@ -478,6 +500,17 @@ fn apply_tx(
                     now,
                 )?;
             }
+            notice = crate::core::notify::classify(ev, o, (status, detail.as_deref()))
+                .filter(|_| !announced_prompt(tx, session_id, ev, o).unwrap_or(false))
+                .map(|n| {
+                    let subject = crate::core::notify::Subject {
+                        session_id: session_id.to_string(),
+                        title: title.clone(),
+                        group,
+                        tmux_name,
+                    };
+                    (subject, n)
+                });
             changed = true;
         }
     }
@@ -526,11 +559,37 @@ fn apply_tx(
             }
         }
     }
-    Ok(if changed {
+    let applied = if changed {
         Applied::Updated
     } else {
         Applied::Unchanged
-    })
+    };
+    Ok((applied, notice))
+}
+
+/// Whether this is a `Notification` for a permission prompt that a
+/// `PermissionRequest` hook announced already. Claude reports one prompt
+/// with both; a tool call finishing in between (a parallel call, a
+/// subagent) sets the row `running` again, so the row alone cannot tell.
+/// Once this session's Claude has reported a prompt with `PermissionRequest`
+/// (a `status:waiting` event of that hook), the `Notification` is never a
+/// notification of its own; a Claude without that hook still notifies
+/// through the `Notification`.
+fn announced_prompt(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    ev: HookEvent,
+    o: &HookOutcome,
+) -> Result<bool> {
+    if ev != HookEvent::Notification || o.detail.as_deref() != Some("permission_prompt") {
+        return Ok(false);
+    }
+    Ok(tx
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM events WHERE session_id = ?1 \
+             AND kind = 'status:waiting' AND detail = 'hook:PermissionRequest')",
+        )?
+        .query_row([session_id], |r| r.get(0))?)
 }
 
 /// Maximum hook payload we read from stdin.
@@ -623,13 +682,32 @@ fn apply_from_path(
     };
     let outcome = map_event(ev, payload);
     let now = now_ms();
-    let applied = db.write(|tx| {
+    let (applied, notice) = db.write(|tx| {
         let a = apply_tx(tx, session_id, hook_gen, ev, &outcome, now)?;
         // Merge this process's perf counters in the same transaction.
         perf::record("hook.total", t.elapsed());
         db::merge_metrics_tx(tx, &perf::take(), now)?;
         Ok(a)
     })?;
+    drop(db);
+    if let Some((subject, n)) = &notice {
+        // Only now, after the commit: a sound for a change that was rolled
+        // back would be a lie.
+        match crate::core::paths::Paths::from_env() {
+            Ok(paths) => crate::core::notify::after_hook(
+                &paths.config_file(),
+                // this very binary (it decided, it delivers): not
+                // $AGENT_SWARM_BIN, which may name another build
+                &std::env::current_exe()
+                    .ok()
+                    .filter(|p| p.is_file())
+                    .unwrap_or_else(crate::core::current_exe),
+                subject,
+                n,
+            ),
+            Err(e) => log::debug!("notify: {e}"),
+        }
+    }
     log::debug!(
         "hook {} for {} -> {:?} ({:?}) in {:?}",
         ev.as_str(),

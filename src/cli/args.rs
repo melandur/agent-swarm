@@ -69,6 +69,10 @@ pub enum Cmd {
     /// Show or create the config file.
     #[command(subcommand)]
     Config(ConfigCmd),
+    /// Sounds and desktop notifications when a session finishes, needs
+    /// input or fails ([notify] in the config; `N` in the TUI).
+    #[command(subcommand)]
+    Notify(NotifyCmd),
     /// Claude Code hook entry point (reads the hook JSON on stdin; always exits 0).
     #[command(hide = true)]
     Hook {
@@ -346,4 +350,46 @@ pub enum ConfigCmd {
         #[arg(long)]
         force: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum NotifyCmd {
+    /// List the sounds [notify] sound and input_sound can name.
+    Sounds,
+    /// Play a sound: a name from `notify sounds`, or a sound file.
+    Play {
+        /// Sound name or file (default: [notify] sound).
+        #[arg(allow_hyphen_values = true)]
+        sound: Option<String>,
+    },
+    /// Show a notification the way [notify] is set up (whatever `events`
+    /// and `when_attached` say).
+    Test {
+        /// done, input or error.
+        #[arg(long, default_value = "done", value_parser = parse_event)]
+        event: crate::core::notify::NotifyEvent,
+    },
+    /// Deliver one notification (started by the hooks).
+    #[command(hide = true)]
+    Deliver {
+        #[arg(long, value_parser = parse_event)]
+        event: crate::core::notify::NotifyEvent,
+        /// agent-swarm session id.
+        #[arg(long)]
+        session: String,
+        /// `group/title`.
+        #[arg(long, allow_hyphen_values = true)]
+        name: String,
+        /// tmux session name (to tell whether a terminal is attached).
+        #[arg(long)]
+        tmux: Option<String>,
+        /// What finished or what is asked.
+        #[arg(long, default_value = "", allow_hyphen_values = true)]
+        text: String,
+    },
+}
+
+fn parse_event(s: &str) -> Result<crate::core::notify::NotifyEvent, String> {
+    crate::core::notify::NotifyEvent::parse(s)
+        .ok_or_else(|| format!("unknown event '{s}' (expected done, input or error)"))
 }

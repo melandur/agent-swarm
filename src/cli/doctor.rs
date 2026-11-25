@@ -101,6 +101,7 @@ pub fn run(json: bool, reset_perf: bool) -> Result<ExitCode> {
         Level::Ok
     };
     add("theme", level, theme.summary());
+    notify_checks(&config, &paths, &mut add);
     crate::core::log::init(
         paths.log_file(),
         config.effective_log_level(),
@@ -482,6 +483,90 @@ fn death_checks(ctx: &Context, add: &mut impl FnMut(&'static str, Level, String)
             Err(e) => add(name, Level::Warn, e.to_string()),
         }
     }
+}
+
+/// `[notify]`: what it does, and what keeps it from working (a sound that
+/// is not found, no player, no notify-send) as warnings: hooks only log
+/// those.
+fn notify_checks(
+    config: &Config,
+    paths: &Paths,
+    add: &mut impl FnMut(&'static str, Level, String),
+) {
+    use crate::core::notify::{self, NotifyEvent};
+    let n = &config.notify;
+    if n.is_off() {
+        add(
+            "notify",
+            Level::Info,
+            "off: no sound, no popup ([notify]; `N` in the TUI)".into(),
+        );
+        return;
+    }
+    let mut what = Vec::new();
+    if n.desktop {
+        if util::which(notify::NOTIFY_SEND).is_some() {
+            what.push(format!("popup for {}", util::format_seconds(n.timeout_ms)));
+        } else {
+            add(
+                "notify",
+                Level::Warn,
+                "[notify] desktop = true, but notify-send is not in PATH (install libnotify)"
+                    .into(),
+            );
+        }
+    }
+    let mut sounds = false;
+    for (label, ev) in [
+        ("done", NotifyEvent::Done),
+        ("input/error", NotifyEvent::Input),
+    ] {
+        let Some(spec) = n.sound_for(ev) else {
+            continue;
+        };
+        sounds = true;
+        match notify::resolve_sound(spec, &paths.config_dir) {
+            Ok(_) => what.push(format!("{label} sound '{spec}'")),
+            Err(e) => add(
+                "notify",
+                Level::Warn,
+                format!("[notify] {label} sound: {e}"),
+            ),
+        }
+    }
+    if sounds {
+        match notify::player(n) {
+            Some(p) if n.player.is_empty() || util::which(&p[0]).is_some() => {
+                what.push(format!("played with {}", p[0]));
+            }
+            Some(p) => add(
+                "notify",
+                Level::Warn,
+                format!("[notify] player: {} not found", p[0]),
+            ),
+            None => add(
+                "notify",
+                Level::Warn,
+                "no sound player found (pw-play, paplay, canberra-gtk-play, ffplay, mpv, aplay); \
+                 set [notify] player"
+                    .into(),
+            ),
+        }
+    }
+    if what.is_empty() {
+        return; // (the warnings above say why)
+    }
+    let events: Vec<&str> = n.events.iter().map(|e| e.as_str()).collect();
+    let attached = if n.when_attached {
+        ""
+    } else {
+        ", not for attached sessions"
+    };
+    add(
+        "notify",
+        Level::Ok,
+        format!("{} (for {}{attached})", what.join(", "), events.join(", ")),
+    );
 }
 
 fn finish(json: bool, checks: &[Check], metrics: &[Metric]) -> Result<ExitCode> {

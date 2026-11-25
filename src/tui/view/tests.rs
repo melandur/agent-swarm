@@ -40,6 +40,8 @@ fn settings() -> Settings {
         // the tests below assume the terminal theme; the agent-deck one
         // has its own tests
         theme: Theme::Terminal,
+        notify: Default::default(),
+        sounds: vec!["bell".into(), "complete".into(), "message".into()],
     }
 }
 
@@ -4098,5 +4100,54 @@ fn the_starting_glyph_and_the_marker_keep_the_columns_aligned() {
         let lines = text(&buf);
         assert!(lines[0].contains("⟳ 1 starting"), "{at}");
         assert!(lines[1].contains(" ⟳ 1 "), "{at}");
+    }
+}
+
+#[test]
+fn the_notification_screen_shows_every_setting_and_fits_any_size() {
+    let mut app = sample_app((80, 24));
+    key(&mut app, KeyCode::Char('N'));
+    assert!(matches!(app.mode, Mode::Notify(_)));
+    let s = screen(&draw(&app, 80, 24));
+    for want in [
+        "Notifications",
+        "SOUND",
+        "POPUP",
+        "NOTIFY FOR",
+        "Sound when done",
+        "◂ none ▸",
+        "Sound for input / errors",
+        "same as done",
+        "Desktop popup",
+        "Popup closes after",
+        "5 s",
+        "Attached session too",
+        "Played when a session finishes its turn.",
+        "change",
+        "test",
+    ] {
+        assert!(s.contains(want), "{want:?} missing:\n{s}");
+    }
+    // a sound picked: shown on its row and in the status line
+    key(&mut app, KeyCode::Right);
+    let s = screen(&draw(&app, 80, 24));
+    assert!(s.contains("◂ bell ▸"), "{s}");
+    assert!(s.contains("Sound when done: bell"), "{s}");
+    // the selection moves with the arrow
+    key(&mut app, KeyCode::Down);
+    let s = screen(&draw(&app, 80, 24));
+    assert!(s.contains("◂ same as done ▸"), "{s}");
+    // any size: never panics, rows never wider than the popup
+    for w in [1u16, 2, 5, 12, 20, 33, 40, 59, 60, 61, 79, 80, 81, 120] {
+        for h in [1u16, 2, 3, 4, 5, 6, 8, 11, 12, 13, 16, 20, 35] {
+            app.update(Msg::Resize(w, h), now());
+            let buf = draw(&app, w, h);
+            if w >= 4 && h >= 4 {
+                let inner = usize::from(w.min(80) - 2);
+                for r in popup_rows(&buf) {
+                    assert!(width(&r) <= inner, "{w}x{h}: {r:?}");
+                }
+            }
+        }
     }
 }

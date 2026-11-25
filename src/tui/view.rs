@@ -9,6 +9,7 @@
 
 mod bars;
 mod keys;
+mod notify;
 mod preview;
 
 use std::borrow::Cow;
@@ -30,6 +31,7 @@ use crate::tui::text::{cells, fit, truncate, width};
 use crate::tui::theme::{self, Popup, Theme, glyph, status_style};
 
 pub use bars::recover_banner;
+pub use notify::value_text as notify_value_text;
 
 /// Deepest nesting level that gets its own guide column.
 const MAX_GUIDE_DEPTH: usize = 6;
@@ -60,6 +62,10 @@ pub fn render(app: &App, f: &mut Frame<'_>) {
         Mode::Keys(v) => {
             dim_backdrop(f.buffer_mut());
             keys::render(app, f, area, v);
+        }
+        Mode::Notify(v) => {
+            dim_backdrop(f.buffer_mut());
+            notify::render(app, f, area, v);
         }
         Mode::Dialog(d) => {
             dim_backdrop(f.buffer_mut());

@@ -14,9 +14,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 
-use crate::core::config::{Config, KeyEdit};
+use crate::core::config::{Config, KeyEdit, NotifyConfig, TableEdit, TableValue};
 use crate::core::death::DeathRecord;
 use crate::core::model::{Group, Session, Status};
+use crate::core::notify::NotifyEvent;
 use crate::core::recover::RecoverSummary;
 use crate::core::tmux::{PaneInfo, TmuxSnapshot};
 use crate::tui::input::TextInput;
@@ -39,6 +40,12 @@ const FLASH_INFO: Duration = Duration::from_secs(4);
 const FLASH_ERROR: Duration = Duration::from_secs(10);
 /// Rows PgUp/PgDn move on the keybinding screen.
 const KEYS_PAGE: usize = 10;
+
+pub use crate::core::util::format_seconds as seconds;
+
+fn on_off(label: &str, on: bool) -> String {
+    format!("{label}: {}", if on { "on" } else { "off" })
+}
 
 /// Status filter cycle (Tab / Shift-Tab).
 pub const STATUS_CYCLE: [Option<Status>; 7] = [
@@ -85,6 +92,11 @@ pub struct Settings {
     /// The colours, from `[tui] theme` and the terminal (see
     /// [`theme::choose`]).
     pub theme: Theme,
+    /// `[notify]` as the config file had it when the TUI started.
+    pub notify: NotifyConfig,
+    /// The sound names `[notify] sound` can take (see
+    /// [`crate::core::notify::list_sounds`]).
+    pub sounds: Vec<String>,
 }
 
 impl Settings {
@@ -114,6 +126,8 @@ impl Settings {
             scope_group: None,
             no_color: crate::core::util::no_color(),
             theme: theme.theme,
+            notify: config.notify.clone(),
+            sounds: Vec::new(),
         }
     }
 
@@ -284,6 +298,17 @@ pub enum Msg {
         edits: Vec<KeyEdit>,
         result: Result<String, String>,
     },
+    /// The result of an [`Effect::SaveNotify`].
+    NotifySaved {
+        edits: Vec<TableEdit>,
+        result: Result<String, String>,
+    },
+    /// What an [`Effect::PlaySound`] or [`Effect::TestNotify`] could not
+    /// do (empty: everything started).
+    NotifyTried {
+        what: String,
+        problems: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -298,6 +323,15 @@ pub enum Effect {
     /// Write these entries of the `[keys]` table to the config file (the
     /// runtime answers with [`Msg::KeysSaved`]).
     SaveKeys(Vec<KeyEdit>),
+    /// Write these entries of the `[notify]` table to the config file (the
+    /// runtime answers with [`Msg::NotifySaved`]).
+    SaveNotify(Vec<TableEdit>),
+    /// Play this sound (a name or a file) with the current `[notify]`
+    /// player; answered with [`Msg::NotifyTried`].
+    PlaySound(String),
+    /// Show a test notification for this event the way the current
+    /// `[notify]` says; answered with [`Msg::NotifyTried`].
+    TestNotify(NotifyEvent),
 }
 
 // ----- modes and dialogs ---------------------------------------------------
@@ -507,6 +541,130 @@ pub enum KeysState {
     ResetAll,
 }
 
+/// One setting on the notification screen (the `notify` action, `N`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotifyRow {
+    Sound,
+    InputSound,
+    Desktop,
+    Timeout,
+    OnDone,
+    OnInput,
+    OnError,
+    WhenAttached,
+}
+
+impl NotifyRow {
+    /// Every row, in screen order.
+    pub const ALL: [NotifyRow; 8] = [
+        NotifyRow::Sound,
+        NotifyRow::InputSound,
+        NotifyRow::Desktop,
+        NotifyRow::Timeout,
+        NotifyRow::OnDone,
+        NotifyRow::OnInput,
+        NotifyRow::OnError,
+        NotifyRow::WhenAttached,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            NotifyRow::Sound => "Sound when done",
+            NotifyRow::InputSound => "Sound for input / errors",
+            NotifyRow::Desktop => "Desktop popup",
+            NotifyRow::Timeout => "Popup closes after",
+            NotifyRow::OnDone => "A turn finished",
+            NotifyRow::OnInput => "Input needed",
+            NotifyRow::OnError => "An error",
+            NotifyRow::WhenAttached => "Attached session too",
+        }
+    }
+
+    /// What the row means (the screen's status line).
+    pub fn help(self) -> &'static str {
+        match self {
+            NotifyRow::Sound => {
+                "Played when a session finishes its turn. ←/→ picks one and plays it."
+            }
+            NotifyRow::InputSound => {
+                "Played when a session needs input (a permission prompt, a question) or fails."
+            }
+            NotifyRow::Desktop => {
+                "A notification (notify-send) naming the session and what it did or asks."
+            }
+            NotifyRow::Timeout => "How long the popup stays before it closes by itself.",
+            NotifyRow::OnDone => "Notify when a session finishes its turn.",
+            NotifyRow::OnInput => "Notify on a permission prompt, a question or a NEED: line.",
+            NotifyRow::OnError => "Notify when a session fails (an API error).",
+            NotifyRow::WhenAttached => {
+                "Notify for a session a terminal is attached to as well (you are looking at it)."
+            }
+        }
+    }
+
+    /// The screen's section of the row.
+    pub fn section(self) -> &'static str {
+        match self {
+            NotifyRow::Sound | NotifyRow::InputSound => "SOUND",
+            NotifyRow::Desktop | NotifyRow::Timeout => "POPUP",
+            _ => "NOTIFY FOR",
+        }
+    }
+
+    /// The `[notify]` entry the row edits.
+    fn key(self) -> &'static str {
+        match self {
+            NotifyRow::Sound => "sound",
+            NotifyRow::InputSound => "input_sound",
+            NotifyRow::Desktop => "desktop",
+            NotifyRow::Timeout => "timeout_ms",
+            NotifyRow::OnDone | NotifyRow::OnInput | NotifyRow::OnError => "events",
+            NotifyRow::WhenAttached => "when_attached",
+        }
+    }
+
+    /// The event a test from this row shows.
+    pub fn event(self) -> NotifyEvent {
+        match self {
+            NotifyRow::InputSound | NotifyRow::OnInput => NotifyEvent::Input,
+            NotifyRow::OnError => NotifyEvent::Error,
+            _ => NotifyEvent::Done,
+        }
+    }
+
+    fn toggled_event(self) -> Option<NotifyEvent> {
+        match self {
+            NotifyRow::OnDone => Some(NotifyEvent::Done),
+            NotifyRow::OnInput => Some(NotifyEvent::Input),
+            NotifyRow::OnError => Some(NotifyEvent::Error),
+            _ => None,
+        }
+    }
+}
+
+/// Popup durations the notification screen offers (ms).
+pub const NOTIFY_TIMEOUTS: [u64; 12] = [
+    1_000, 2_000, 3_000, 4_000, 5_000, 6_000, 8_000, 10_000, 15_000, 20_000, 30_000, 60_000,
+];
+
+/// The notification screen.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotifyView {
+    /// Index into [`NotifyRow::ALL`].
+    pub selected: usize,
+    /// What the last key did.
+    pub notice: Option<(String, Level)>,
+}
+
+impl NotifyView {
+    pub fn row(&self) -> NotifyRow {
+        NotifyRow::ALL
+            .get(self.selected)
+            .copied()
+            .unwrap_or(NotifyRow::Sound)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mode {
     Normal,
@@ -514,6 +672,8 @@ pub enum Mode {
     Filter(TextInput),
     /// The keybinding screen.
     Keys(KeysView),
+    /// The notification screen.
+    Notify(NotifyView),
     Dialog(Dialog),
 }
 
@@ -628,10 +788,16 @@ pub struct App {
     pub keymap: Keymap,
     /// Actions changed on the keybinding screen and not saved yet.
     keys_dirty: Vec<Cmd>,
+    /// `[notify]` as the notification screen left it.
+    pub notify: NotifyConfig,
+    /// `[notify]` entries changed on the notification screen and not saved
+    /// yet.
+    notify_dirty: Vec<&'static str>,
 }
 
 impl App {
     pub fn new(settings: Settings, size: (u16, u16), now: Now) -> App {
+        let settings_notify = settings.notify.clone();
         App {
             settings,
             sessions: Vec::new(),
@@ -667,6 +833,8 @@ impl App {
             age_due: None,
             keymap: Keymap::default(),
             keys_dirty: Vec::new(),
+            notify: settings_notify,
+            notify_dirty: Vec::new(),
         }
     }
 
@@ -953,6 +1121,7 @@ impl App {
             | Cmd::NextStatus
             | Cmd::PrevStatus
             | Cmd::Keys
+            | Cmd::Notify
             | Cmd::Quit
             | Cmd::FilterDown
             | Cmd::FilterUp
@@ -1035,6 +1204,8 @@ impl App {
             }
             Msg::Progress(text) => self.flash(text, Level::Info),
             Msg::KeysSaved { edits, result } => self.on_keys_saved(&edits, result),
+            Msg::NotifySaved { edits, result } => self.on_notify_saved(&edits, result),
+            Msg::NotifyTried { what, problems } => self.on_notify_tried(&what, problems),
         }
         if self.flash.as_ref().is_some_and(|f| f.until <= now.mono) {
             self.flash = None;
@@ -1499,6 +1670,7 @@ impl App {
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => self.key_normal(k, fx),
             Mode::Keys(v) => self.key_keys(k, v, fx),
+            Mode::Notify(v) => self.key_notify(k, v, fx),
             Mode::Filter(input) => self.key_filter(k, input),
             Mode::Dialog(d) => self.key_dialog(k, d, fx),
         }
@@ -1587,6 +1759,7 @@ impl App {
             Cmd::NextStatus => self.cycle_status(1),
             Cmd::PrevStatus => self.cycle_status(STATUS_CYCLE.len() - 1),
             Cmd::Keys => self.mode = Mode::Keys(KeysView::default()),
+            Cmd::Notify => self.mode = Mode::Notify(NotifyView::default()),
             Cmd::NextWaiting => self.jump_waiting(fx),
             Cmd::ClearFilters => {
                 if self.filtering() {
@@ -1947,6 +2120,248 @@ impl App {
                 });
             }
             _ => self.flash(text, level),
+        }
+        self.dirty = true;
+    }
+
+    // ----- the notification screen ----------------------------------------------
+
+    fn key_notify(&mut self, k: KeyEvent, mut v: NotifyView, fx: &mut Vec<Effect>) {
+        let key = Key::from_event(&k);
+        let last = NotifyRow::ALL.len() - 1;
+        let row = v.row();
+        let is = |names: &[&str]| keys::matches_any(key, names);
+        if is(&["esc", "q"]) || self.keymap.lookup(Scope::List, key) == Some(Cmd::Notify) {
+            return;
+        }
+        if is(&["up", "k", "ctrl+p"]) {
+            v.selected = v.selected.saturating_sub(1);
+            v.notice = None;
+        } else if is(&["down", "j", "ctrl+n"]) {
+            v.selected = (v.selected + 1).min(last);
+            v.notice = None;
+        } else if is(&["home", "g"]) {
+            v.selected = 0;
+            v.notice = None;
+        } else if is(&["end", "G"]) {
+            v.selected = last;
+            v.notice = None;
+        } else if is(&["left", "h"]) {
+            self.notify_step(&mut v, row, -1, fx);
+        } else if is(&["right", "l"]) {
+            self.notify_step(&mut v, row, 1, fx);
+        } else if is(&["enter", "space"]) {
+            match row {
+                NotifyRow::Sound | NotifyRow::InputSound => self.notify_play(&mut v, row, fx),
+                _ => self.notify_step(&mut v, row, 1, fx),
+            }
+        } else if is(&["t"]) {
+            let event = row.event();
+            if self.notify.desktop || self.notify.sound_for(event).is_some() {
+                fx.push(Effect::TestNotify(event));
+                v.notice = Some((format!("test notification: {event}"), Level::Info));
+            } else {
+                v.notice = Some((
+                    format!("nothing to show for {event}: pick a sound or turn the popup on"),
+                    Level::Info,
+                ));
+            }
+        }
+        self.mode = Mode::Notify(v);
+    }
+
+    /// The values a sound row cycles through: `None` (the input sound
+    /// follows the done sound), `Some("")` (none), the value the config
+    /// file had if it names no listed sound (a file), then the sounds.
+    pub fn notify_sound_choices(&self, row: NotifyRow) -> Vec<Option<String>> {
+        let mut out: Vec<Option<String>> = Vec::new();
+        let original = match row {
+            NotifyRow::InputSound => {
+                out.push(None);
+                self.settings.notify.input_sound.clone()
+            }
+            _ => Some(self.settings.notify.sound.clone()),
+        };
+        out.push(Some(String::new()));
+        if let Some(o) = original.filter(|o| !o.is_empty() && !self.settings.sounds.contains(o)) {
+            out.push(Some(o));
+        }
+        out.extend(self.settings.sounds.iter().cloned().map(Some));
+        out
+    }
+
+    /// The value a sound row shows.
+    pub fn notify_sound_label(value: Option<&str>) -> String {
+        match value {
+            None => "same as done".into(),
+            Some("") => "none".into(),
+            Some(s) => s.to_string(),
+        }
+    }
+
+    fn notify_sound(&self, row: NotifyRow) -> Option<String> {
+        match row {
+            NotifyRow::InputSound => self.notify.input_sound.clone(),
+            _ => Some(self.notify.sound.clone()),
+        }
+    }
+
+    /// The timeouts the screen offers (the configured one too).
+    pub fn notify_timeouts(&self) -> Vec<u64> {
+        let mut t = NOTIFY_TIMEOUTS.to_vec();
+        if !t.contains(&self.notify.timeout_ms) {
+            t.push(self.notify.timeout_ms);
+            t.sort_unstable();
+        }
+        t
+    }
+
+    /// ←/→ (`by` -1/1) on a row: the previous/next value (a bool flips);
+    /// saved at once, a new sound is played.
+    fn notify_step(&mut self, v: &mut NotifyView, row: NotifyRow, by: isize, fx: &mut Vec<Effect>) {
+        let step = |len: usize, i: Option<usize>| -> usize {
+            let len = isize::try_from(len).unwrap_or(1).max(1);
+            let i = i.map_or(if by > 0 { -1 } else { 0 }, |i| {
+                isize::try_from(i).unwrap_or(0)
+            });
+            usize::try_from((i + by).rem_euclid(len)).unwrap_or(0)
+        };
+        match row {
+            NotifyRow::Sound | NotifyRow::InputSound => {
+                let choices = self.notify_sound_choices(row);
+                let cur = self.notify_sound(row);
+                let next =
+                    choices[step(choices.len(), choices.iter().position(|c| *c == cur))].clone();
+                match row {
+                    NotifyRow::InputSound => self.notify.input_sound = next.clone(),
+                    _ => self.notify.sound = next.clone().unwrap_or_default(),
+                }
+                let label = Self::notify_sound_label(next.as_deref());
+                v.notice = Some((format!("{}: {label}", row.label()), Level::Ok));
+                // what it sounds like now
+                if let Some(spec) = self.notify.sound_for(row.event()) {
+                    fx.push(Effect::PlaySound(spec.to_string()));
+                }
+            }
+            NotifyRow::Timeout => {
+                let t = self.notify_timeouts();
+                let i = t.iter().position(|x| *x == self.notify.timeout_ms);
+                self.notify.timeout_ms = t[step(t.len(), i)];
+                v.notice = Some((
+                    format!("{}: {}", row.label(), seconds(self.notify.timeout_ms)),
+                    Level::Ok,
+                ));
+            }
+            NotifyRow::Desktop => {
+                self.notify.desktop = !self.notify.desktop;
+                v.notice = Some((on_off(row.label(), self.notify.desktop), Level::Ok));
+            }
+            NotifyRow::WhenAttached => {
+                self.notify.when_attached = !self.notify.when_attached;
+                v.notice = Some((on_off(row.label(), self.notify.when_attached), Level::Ok));
+            }
+            NotifyRow::OnDone | NotifyRow::OnInput | NotifyRow::OnError => {
+                let Some(e) = row.toggled_event() else {
+                    return;
+                };
+                let on = !self.notify.events.contains(&e);
+                self.notify.events.retain(|x| *x != e);
+                if on {
+                    self.notify.events.push(e);
+                    self.notify.events.sort();
+                }
+                v.notice = Some((on_off(row.label(), on), Level::Ok));
+            }
+        }
+        self.save_notify(row.key(), fx);
+    }
+
+    /// Enter on a sound row: play what it is set to.
+    fn notify_play(&mut self, v: &mut NotifyView, row: NotifyRow, fx: &mut Vec<Effect>) {
+        match self.notify.sound_for(row.event()) {
+            Some(spec) => {
+                fx.push(Effect::PlaySound(spec.to_string()));
+                v.notice = Some((format!("playing {spec}"), Level::Info));
+            }
+            None => {
+                v.notice = Some(("no sound set: ←/→ picks one".into(), Level::Info));
+            }
+        }
+    }
+
+    /// The `[notify]` value of an entry as the screen has it (`None`:
+    /// remove the entry).
+    fn notify_value(&self, key: &str) -> Option<TableValue> {
+        let n = &self.notify;
+        match key {
+            "sound" => Some(TableValue::Str(n.sound.clone())),
+            "input_sound" => n.input_sound.clone().map(TableValue::Str),
+            "desktop" => Some(TableValue::Bool(n.desktop)),
+            "timeout_ms" => Some(TableValue::Int(
+                i64::try_from(n.timeout_ms).unwrap_or(i64::MAX),
+            )),
+            "events" => Some(TableValue::List(
+                n.events.iter().map(|e| e.as_str().to_string()).collect(),
+            )),
+            "when_attached" => Some(TableValue::Bool(n.when_attached)),
+            _ => None,
+        }
+    }
+
+    /// Save `key` and every entry not saved yet.
+    fn save_notify(&mut self, key: &'static str, fx: &mut Vec<Effect>) {
+        if !self.notify_dirty.contains(&key) {
+            self.notify_dirty.push(key);
+        }
+        let edits = self
+            .notify_dirty
+            .iter()
+            .map(|k| ((*k).to_string(), self.notify_value(k)))
+            .collect();
+        fx.push(Effect::SaveNotify(edits));
+        self.dirty = true;
+    }
+
+    fn on_notify_saved(&mut self, edits: &[TableEdit], result: Result<String, String>) {
+        let (text, level) = match result {
+            Ok(path) => {
+                let saved: Vec<&'static str> = self
+                    .notify_dirty
+                    .iter()
+                    .copied()
+                    .filter(|k| {
+                        edits
+                            .iter()
+                            .any(|(id, v)| id == k && *v == self.notify_value(k))
+                    })
+                    .collect();
+                self.notify_dirty.retain(|k| !saved.contains(k));
+                (format!("saved to {path}"), Level::Ok)
+            }
+            Err(e) => (format!("[notify] not saved: {e}"), Level::Error),
+        };
+        match &mut self.mode {
+            Mode::Notify(v) => {
+                v.notice = Some(match v.notice.take() {
+                    Some((old, Level::Ok)) if level == Level::Ok => {
+                        (format!("{old} · {text}"), level)
+                    }
+                    _ => (text, level),
+                });
+            }
+            _ => self.flash(text, level),
+        }
+        self.dirty = true;
+    }
+
+    fn on_notify_tried(&mut self, what: &str, problems: Vec<String>) {
+        if problems.is_empty() {
+            return;
+        }
+        let text = format!("{what}: {}", problems.join("; "));
+        match &mut self.mode {
+            Mode::Notify(v) => v.notice = Some((text, Level::Error)),
+            _ => self.flash(text, Level::Error),
         }
         self.dirty = true;
     }

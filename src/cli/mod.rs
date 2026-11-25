@@ -20,7 +20,7 @@ use crate::core::paths::Paths;
 use crate::core::util::{now_ms, short_id, write_atomic};
 use crate::core::{Context, ForkOptions, ListFilter, NewSession, gc};
 
-use args::{AddArgs, Cli, Cmd, ConfigCmd, GroupCmd, ImportCmd, InboxCmd, SessionCmd};
+use args::{AddArgs, Cli, Cmd, ConfigCmd, GroupCmd, ImportCmd, InboxCmd, NotifyCmd, SessionCmd};
 
 /// Rust ignores SIGPIPE, so writing to a closed pipe (`agent-swarm list |
 /// head`) makes `print!` panic. End like any other command-line tool
@@ -166,6 +166,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Config(c) => cmd_config(c, json),
+        Cmd::Notify(c) => cmd_notify(c, json),
         Cmd::Doctor { reset_perf } => doctor::run(json, reset_perf),
         Cmd::Import(ic) => cmd_import(ic, json),
         Cmd::Hook { .. } => Ok(ExitCode::SUCCESS),
@@ -400,6 +401,7 @@ fn dispatch(ctx: &Context, cmd: Cmd, json: bool) -> Result<ExitCode> {
         Cmd::Version
         | Cmd::Completion { .. }
         | Cmd::Config(_)
+        | Cmd::Notify(_)
         | Cmd::Doctor { .. }
         | Cmd::Import(_)
         | Cmd::Hook { .. } => {
@@ -907,6 +909,117 @@ fn cmd_config(c: ConfigCmd, json: bool) -> Result<ExitCode> {
                 print_json(&json!({ "path": file }))?;
             } else {
                 println!("wrote {}", file.display());
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn cmd_notify(c: NotifyCmd, json: bool) -> Result<ExitCode> {
+    use crate::core::notify::{self, Delivery};
+    let paths = Paths::from_env()?;
+    let config = Config::load(&paths.config_file())?;
+    init_logging(&paths, &config);
+    let cfg = &config.notify;
+    let config_dir = &paths.config_dir;
+    match c {
+        NotifyCmd::Sounds => {
+            let sounds = notify::list_sounds(config_dir);
+            if json {
+                print_json(&sounds)?;
+            } else if sounds.is_empty() {
+                println!(
+                    "no sounds found (looked in {})",
+                    notify::sound_dirs(config_dir)
+                        .iter()
+                        .map(|d| d.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            } else {
+                let w = sounds.iter().map(|s| s.name.len()).max().unwrap_or(0);
+                for s in &sounds {
+                    let mut used = Vec::new();
+                    if cfg.sound_for(notify::NotifyEvent::Done) == Some(s.name.as_str()) {
+                        used.push("done");
+                    }
+                    if cfg.sound_for(notify::NotifyEvent::Input) == Some(s.name.as_str()) {
+                        used.push("input");
+                    }
+                    let used = if used.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  ({})", used.join(", "))
+                    };
+                    println!("{:<w$}  {}{used}", s.name, s.path.display());
+                }
+            }
+        }
+        NotifyCmd::Play { sound } => {
+            let spec = match sound
+                .or_else(|| cfg.sound_for(notify::NotifyEvent::Done).map(str::to_string))
+            {
+                Some(s) => s,
+                None => bail!("no sound given and [notify] sound is not set"),
+            };
+            let child = notify::start_sound(cfg, config_dir, &spec).map_err(|e| anyhow!("{e}"))?;
+            let problems = notify::wait(
+                vec![("sound player".into(), child)],
+                notify::DELIVER_TIMEOUT,
+            );
+            if let Some(p) = problems.first() {
+                bail!("{p}");
+            }
+        }
+        NotifyCmd::Test { event } => {
+            if !cfg.desktop && cfg.sound_for(event).is_none() {
+                bail!(
+                    "[notify] makes no sound and shows no popup for {event}: set `desktop = true` \
+                     or a sound (`agent-swarm notify sounds` lists them; `N` in the TUI)"
+                );
+            }
+            let d = Delivery {
+                event,
+                session_id: "test".into(),
+                name: "agent-swarm".into(),
+                text: format!("a test {event} notification"),
+            };
+            let s = notify::start(cfg, config_dir, &d);
+            let mut problems = s.problems;
+            problems.extend(notify::wait(s.children, notify::DELIVER_TIMEOUT));
+            if json {
+                print_json(&json!({ "event": event, "problems": problems }))?;
+            }
+            if !problems.is_empty() {
+                if !json {
+                    for p in &problems {
+                        eprintln!("agent-swarm: {p}");
+                    }
+                }
+                return Ok(ExitCode::FAILURE);
+            }
+        }
+        NotifyCmd::Deliver {
+            event,
+            session,
+            name,
+            tmux,
+            text,
+        } => {
+            let d = Delivery {
+                event,
+                session_id: session,
+                name,
+                text,
+            };
+            let t = crate::core::tmux::Tmux::new(
+                &config.tmux.binary,
+                &config.effective_socket_name(),
+                Duration::from_millis(config.tmux.command_timeout_ms),
+            );
+            let attached = || tmux.as_deref().is_some_and(|n| notify::attached(&t, n));
+            for p in notify::deliver(cfg, config_dir, attached, &d) {
+                log::warn!("notify {} for {}: {p}", d.event, d.name);
             }
         }
     }

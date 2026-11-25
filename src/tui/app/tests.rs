@@ -27,6 +27,8 @@ fn settings() -> Settings {
         scope_group: None,
         no_color: false,
         theme: Theme::Terminal,
+        notify: Default::default(),
+        sounds: vec!["bell".into(), "complete".into(), "message".into()],
     }
 }
 
@@ -2513,4 +2515,280 @@ fork_options = ""
     assert_eq!(h.app.mode, Mode::Normal);
     h.key('o');
     assert!(matches!(h.app.mode, Mode::Dialog(Dialog::Fork(_))));
+}
+
+// ----- the notification screen -------------------------------------------------
+
+fn notify_saves(fx: &[Effect]) -> Vec<Vec<TableEdit>> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::SaveNotify(v) => Some(v.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn played(fx: &[Effect]) -> Vec<String> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::PlaySound(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+impl H {
+    fn notify_view(&self) -> NotifyView {
+        match &self.app.mode {
+            Mode::Notify(v) => v.clone(),
+            m => panic!("not on the notification screen: {m:?}"),
+        }
+    }
+
+    /// Open the notification screen with `row` selected.
+    fn notify_at(&mut self, row: NotifyRow) {
+        if !matches!(self.app.mode, Mode::Notify(_)) {
+            self.key('N');
+        }
+        self.code(KeyCode::Home);
+        let i = NotifyRow::ALL.iter().position(|r| *r == row).unwrap();
+        for _ in 0..i {
+            self.key('j');
+        }
+        assert_eq!(self.notify_view().row(), row);
+    }
+
+    fn notify_notice(&self) -> String {
+        self.notify_view().notice.map(|n| n.0).unwrap_or_default()
+    }
+}
+
+fn str_edit(k: &str, v: &str) -> TableEdit {
+    (k.into(), Some(TableValue::Str(v.into())))
+}
+
+#[test]
+fn the_notification_screen_opens_moves_and_closes() {
+    let mut h = H::new(three(), vec![]);
+    assert!(h.key('N').is_empty());
+    assert_eq!(h.notify_view(), NotifyView::default());
+    // its own navigation: the list's selection stays
+    h.key('j');
+    h.code(KeyCode::Down);
+    assert_eq!(h.notify_view().selected, 2);
+    assert_eq!(h.selected(), "alpha");
+    h.key('G');
+    assert_eq!(h.notify_view().row(), NotifyRow::WhenAttached);
+    h.key('j');
+    assert_eq!(h.notify_view().row(), NotifyRow::WhenAttached);
+    h.key('k');
+    h.key('g');
+    assert_eq!(h.notify_view().selected, 0);
+    for close in ["esc", "q", "N"] {
+        if !matches!(h.app.mode, Mode::Notify(_)) {
+            h.key('N');
+        }
+        assert!(h.press(close).is_empty(), "{close}");
+        assert_eq!(h.app.mode, Mode::Normal, "{close}");
+    }
+    assert!(h.app.pending.is_empty());
+}
+
+#[test]
+fn picking_a_sound_plays_it_and_saves_it() {
+    let mut h = H::new(three(), vec![]);
+    h.notify_at(NotifyRow::Sound);
+    // none → bell → complete → message → none
+    let fx = h.code(KeyCode::Right);
+    assert_eq!(played(&fx), ["bell"]);
+    assert_eq!(notify_saves(&fx), vec![vec![str_edit("sound", "bell")]]);
+    assert_eq!(h.app.notify.sound, "bell");
+    h.key('l');
+    let fx = h.key('l');
+    assert_eq!(played(&fx), ["message"]);
+    let fx = h.key('l');
+    assert_eq!(h.app.notify.sound, "");
+    assert!(played(&fx).is_empty(), "none plays nothing");
+    let fx = h.key('h');
+    assert_eq!(played(&fx), ["message"]);
+    // Enter plays what is set
+    let fx = h.code(KeyCode::Enter);
+    assert_eq!(played(&fx), ["message"]);
+    assert!(notify_saves(&fx).is_empty());
+    assert_eq!(h.notify_notice(), "playing message");
+}
+
+#[test]
+fn the_input_sound_can_follow_the_done_sound() {
+    let mut h = H::new(three(), vec![]);
+    h.app.notify.sound = "complete".into();
+    h.notify_at(NotifyRow::InputSound);
+    assert_eq!(
+        crate::tui::view::notify_value_text(&h.app, NotifyRow::InputSound),
+        "same as done"
+    );
+    // Enter: the done sound, which it follows
+    assert_eq!(played(&h.code(KeyCode::Enter)), ["complete"]);
+    // → none: silent, and saved as ""
+    let fx = h.key('l');
+    assert_eq!(h.app.notify.input_sound, Some(String::new()));
+    assert!(played(&fx).is_empty());
+    assert_eq!(notify_saves(&fx), vec![vec![str_edit("input_sound", "")]]);
+    let fx = h.key('l');
+    assert_eq!(played(&fx), ["bell"]);
+    // ← ← back to following: the entry is removed
+    h.key('h');
+    let fx = h.key('h');
+    assert_eq!(h.app.notify.input_sound, None);
+    assert_eq!(notify_saves(&fx), vec![vec![("input_sound".into(), None)]]);
+    assert_eq!(played(&fx), ["complete"]);
+}
+
+#[test]
+fn a_sound_file_from_the_config_stays_a_choice() {
+    let mut s = settings();
+    s.notify.sound = "~/ding.wav".into();
+    let mut h = H::new(three(), vec![]);
+    h.app.settings = s.clone();
+    h.app.notify = s.notify;
+    assert_eq!(
+        h.app.notify_sound_choices(NotifyRow::Sound),
+        [
+            Some(String::new()),
+            Some("~/ding.wav".into()),
+            Some("bell".into()),
+            Some("complete".into()),
+            Some("message".into()),
+        ]
+    );
+    h.notify_at(NotifyRow::Sound);
+    h.key('l');
+    assert_eq!(h.app.notify.sound, "bell");
+    h.key('h');
+    assert_eq!(h.app.notify.sound, "~/ding.wav");
+}
+
+#[test]
+fn toggles_and_the_timeout_are_saved_with_what_is_not_saved_yet() {
+    let mut h = H::new(three(), vec![]);
+    h.notify_at(NotifyRow::Desktop);
+    let fx = h.code(KeyCode::Enter);
+    assert!(h.app.notify.desktop);
+    assert_eq!(
+        notify_saves(&fx),
+        vec![vec![("desktop".into(), Some(TableValue::Bool(true)))]]
+    );
+    // not answered yet: the next save carries both
+    h.key('j');
+    let fx = h.key('l');
+    assert_eq!(h.app.notify.timeout_ms, 6_000);
+    let edits = notify_saves(&fx).pop().unwrap();
+    assert_eq!(
+        edits,
+        vec![
+            ("desktop".into(), Some(TableValue::Bool(true))),
+            ("timeout_ms".into(), Some(TableValue::Int(6_000))),
+        ]
+    );
+    h.app.update(
+        Msg::NotifySaved {
+            edits,
+            result: Ok("~/.config/agent-swarm/config.toml".into()),
+        },
+        h.now,
+    );
+    assert!(
+        h.notify_notice()
+            .ends_with("saved to ~/.config/agent-swarm/config.toml")
+    );
+    // saved: the next change carries only itself
+    h.notify_at(NotifyRow::OnDone);
+    let fx = h.code(KeyCode::Char(' '));
+    assert_eq!(
+        h.app.notify.events,
+        [NotifyEvent::Input, NotifyEvent::Error]
+    );
+    assert_eq!(
+        notify_saves(&fx),
+        vec![vec![(
+            "events".into(),
+            Some(TableValue::List(vec!["input".into(), "error".into()]))
+        )]]
+    );
+    // back on: in the canonical order
+    h.key('l');
+    assert_eq!(h.app.notify.events, NotifyEvent::ALL);
+    // a failed save is shown and retried with the next change
+    let fx = h.key('l');
+    let edits = notify_saves(&fx).pop().unwrap();
+    h.app.update(
+        Msg::NotifySaved {
+            edits,
+            result: Err("read-only file system".into()),
+        },
+        h.now,
+    );
+    assert_eq!(
+        h.notify_notice(),
+        "[notify] not saved: read-only file system"
+    );
+    h.notify_at(NotifyRow::WhenAttached);
+    let fx = h.key('l');
+    let keys: Vec<String> = notify_saves(&fx)
+        .pop()
+        .unwrap()
+        .into_iter()
+        .map(|(k, _)| k)
+        .collect();
+    assert_eq!(keys, ["events", "when_attached"]);
+}
+
+#[test]
+fn the_timeout_wraps_and_keeps_a_configured_odd_value() {
+    let mut h = H::new(three(), vec![]);
+    h.app.notify.timeout_ms = 7_500;
+    assert!(h.app.notify_timeouts().contains(&7_500));
+    h.notify_at(NotifyRow::Timeout);
+    h.key('l');
+    assert_eq!(h.app.notify.timeout_ms, 8_000);
+    // once left, the odd value is no stop any more
+    h.key('h');
+    assert_eq!(h.app.notify.timeout_ms, 6_000);
+    h.app.notify.timeout_ms = 1_000;
+    h.key('h');
+    assert_eq!(h.app.notify.timeout_ms, 60_000);
+}
+
+#[test]
+fn a_test_notification_needs_something_to_show() {
+    let mut h = H::new(three(), vec![]);
+    h.notify_at(NotifyRow::OnError);
+    assert!(h.key('t').is_empty());
+    assert!(h.notify_notice().starts_with("nothing to show for error"));
+    h.app.notify.desktop = true;
+    assert_eq!(h.key('t'), vec![Effect::TestNotify(NotifyEvent::Error)]);
+    // the runtime reports what could not start
+    h.app.update(
+        Msg::NotifyTried {
+            what: "test error".into(),
+            problems: vec!["notify-send not found".into()],
+        },
+        h.now,
+    );
+    assert_eq!(h.notify_notice(), "test error: notify-send not found");
+    let n = h.notify_view().notice.unwrap();
+    assert_eq!(n.1, Level::Error);
+    // outside the screen: a flash
+    h.press("esc");
+    h.app.update(
+        Msg::NotifyTried {
+            what: "playing bell".into(),
+            problems: vec!["no sound player found".into()],
+        },
+        h.now,
+    );
+    assert_eq!(
+        h.app.flash.as_ref().map(|f| f.text.as_str()),
+        Some("playing bell: no sound player found")
+    );
 }
