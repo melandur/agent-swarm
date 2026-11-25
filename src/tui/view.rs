@@ -462,7 +462,7 @@ fn render_list_empty(app: &App, f: &mut Frame<'_>, inner: Rect) {
             msg.push(l);
         }
     }
-    // One column of padding, like the rows' selection gutter.
+    // One column of padding, like the rows' gutter.
     let r = if inner.width > 2 {
         Rect {
             x: inner.x + 1,
@@ -505,21 +505,14 @@ fn guide_text(depth: usize, g: Guides, ctx: &RowCtx) -> String {
     s
 }
 
-/// One list row: a gutter with the selection marker, the structure
-/// (expander or tree guides and status glyph, never highlighted so the
-/// glyph keeps its colour) and the content, which the selection turns
-/// into a reverse-video bar up to the right edge.
+/// One list row: a blank gutter, the structure (expander or tree guides
+/// and status glyph, never highlighted so the glyph keeps its colour) and
+/// the content, which the selection turns into a bar up to the right edge
+/// (no marker in the gutter: the bar alone shows the selection).
 fn row_line<'a>(app: &'a App, row: &'a Row, selected: bool, ctx: &RowCtx) -> Line<'a> {
     let w = ctx.w;
     let mut head = Spans::default();
-    head.push(
-        if selected { theme::MARKER } else { " " },
-        if selected {
-            theme::marker()
-        } else {
-            theme::text()
-        },
-    );
+    head.push(" ", theme::text());
     let mut body = Spans::default();
     match row {
         Row::Group {

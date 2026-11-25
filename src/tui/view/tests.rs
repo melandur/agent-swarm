@@ -188,8 +188,8 @@ fn main_screen_shows_groups_sessions_preview_and_summary() {
     assert!(s.contains("(ungrouped)"), "{s}");
     assert!(s.contains("▾ work (3)"), "{s}");
     assert!(s.contains("▾ personal (1)"), "{s}");
-    // the first session is selected and marked
-    let sel = lines.iter().find(|l| l.contains('▶')).unwrap();
+    // the first session is selected
+    let sel = &lines[usize::from(selected_y(&app))];
     assert!(sel.contains("日本語"), "{sel}");
     // sessions hang off their group as a tree, the child one level deeper
     let api = lines.iter().position(|l| l.contains("├─ ● api ")).unwrap();
@@ -487,8 +487,15 @@ fn renders_at_every_size_without_panicking() {
 #[test]
 fn tiny_terminal_still_shows_the_selection() {
     let app = sample_app((12, 3));
-    let s = screen(&draw(&app, 12, 3));
-    assert!(s.contains('▶'), "{s}");
+    let buf = draw(&app, 12, 3);
+    let a = app.areas();
+    // the bar reaches the list's right edge
+    let edge = &buf[(a.list.x + a.list.width - 1, selected_y(&app))];
+    assert!(
+        edge.modifier.contains(Modifier::REVERSED),
+        "{}",
+        screen(&buf)
+    );
 }
 
 #[test]
@@ -746,6 +753,13 @@ fn cells_of<'b>(buf: &'b Buffer, y: u16, needle: &str) -> Vec<&'b ratatui::buffe
     (0..width(needle))
         .map(|i| &buf[(u16::try_from(x0 + i).unwrap(), y)])
         .collect()
+}
+
+/// The screen row of the selected list row.
+fn selected_y(app: &App) -> u16 {
+    let inner = app.areas().list_inner;
+    let scroll = list_scroll(app, usize::from(inner.height));
+    inner.y + u16::try_from(app.selected - scroll).unwrap()
 }
 
 fn row_of(buf: &Buffer, needle: &str) -> u16 {
@@ -1060,7 +1074,10 @@ fn the_selection_is_a_bar_that_keeps_the_glyph_colour() {
     let buf = draw(&app, 100, 30);
     let a = app.areas();
     let y = row_of(&buf, "├─ ● api ");
-    assert_eq!(buf[(0, y)].symbol(), "▶");
+    assert_eq!(y, selected_y(&app));
+    // no marker: the gutter stays blank, outside the bar
+    assert_eq!(buf[(0, y)].symbol(), " ");
+    assert!(!buf[(0, y)].modifier.contains(Modifier::REVERSED));
     let glyph_cell = cells_of(&buf, y, "●")[0];
     assert_eq!(glyph_cell.fg, Color::Green, "glyph keeps its colour");
     assert!(!glyph_cell.modifier.contains(Modifier::REVERSED));
@@ -1110,7 +1127,7 @@ fn the_selection_is_a_bar_that_keeps_the_glyph_colour() {
     key(&mut app, KeyCode::Down); // api-tests
     key(&mut app, KeyCode::Down); // a really long … (idle)
     let buf = draw(&app, 100, 30);
-    let sel = row_of(&buf, "▶");
+    let sel = selected_y(&app);
     assert!(
         cells_of(&buf, sel, "a really")
             .iter()
@@ -1789,7 +1806,7 @@ fn no_color_keeps_states_distinguishable() {
             .modifier
             .contains(Modifier::BOLD)
     );
-    let y = row_of(&buf, "▶");
+    let y = selected_y(&app);
     assert!(
         cells_of(&buf, y, "日本語")[0]
             .modifier
@@ -2807,11 +2824,10 @@ fn agent_deck_selection_chips_and_names() {
     let buf = draw(&app, 120, 35);
     let a = app.areas();
     let y = row_of(&buf, "├─ ● api ");
-    // the marker, the guide and the glyph stay on the background
-    let (marker, guide) = (&buf[(0, y)], &buf[(1, y)]);
-    assert_eq!(marker.symbol(), "▶");
-    assert_eq!((marker.fg, marker.bg), (ACCENT, BG));
-    assert!(marker.modifier.contains(Modifier::BOLD));
+    // the gutter (blank: no marker), the guide and the glyph stay on the
+    // background
+    let (gutter, guide) = (&buf[(0, y)], &buf[(1, y)]);
+    assert_eq!((gutter.symbol(), gutter.bg), (" ", BG));
     assert_eq!((guide.fg, guide.bg), (TEXT, BG));
     let glyph_cell = cells_of(&buf, y, "●")[0];
     assert_eq!((glyph_cell.fg, glyph_cell.bg), (GREEN, BG));
@@ -3737,11 +3753,12 @@ fn marked_rows(buf: &Buffer, r: Rect) -> Vec<u16> {
         .collect()
 }
 
-/// `▶`, in the marker's style, sits in the gutter of the selected row and
-/// nowhere else: on group and session rows of the list, and on the
-/// keybinding screen.
+/// The session list has no marker: whichever group or session row is
+/// selected, no `▶` anywhere and every row's gutter blank. On the
+/// keybinding screen `▶`, in the marker's style, sits in the gutter of the
+/// selected action and nowhere else.
 #[test]
-fn the_marker_is_on_the_selected_row_only() {
+fn the_marker_is_only_on_the_keybinding_screen() {
     for t in Theme::ALL {
         let mut app = sample_app((120, 30));
         app.settings.theme = t;
@@ -3749,21 +3766,9 @@ fn the_marker_is_on_the_selected_row_only() {
             let buf = draw(&app, 120, 30);
             let a = app.areas();
             let at = format!("{} row {}:\n{}", t.name(), app.selected, screen(&buf));
-            let h = usize::from(a.list_inner.height);
-            let y = a.list_inner.y + u16::try_from(app.selected - list_scroll(&app, h)).unwrap();
-            assert_eq!(marked_rows(&buf, buf.area), vec![y], "{at}");
-            let marker = &buf[(a.list_inner.x, y)];
-            assert_eq!(marker.symbol(), "▶", "{at}");
-            let _palette = theme::apply(t);
-            let style = theme::marker();
-            assert_eq!(marker.fg, style.fg.unwrap_or(Color::Reset), "{at}");
-            assert!(marker.modifier.contains(style.add_modifier), "{at}");
-            drop(_palette);
-            // the gutter of every other row is blank
+            assert_eq!(marked_rows(&buf, buf.area), Vec::<u16>::new(), "{at}");
             for row in a.list_inner.y..a.list_inner.y + a.list_inner.height {
-                if row != y {
-                    assert_eq!(buf[(a.list_inner.x, row)].symbol(), " ", "{row}: {at}");
-                }
+                assert_eq!(buf[(a.list_inner.x, row)].symbol(), " ", "{row}: {at}");
             }
             key(&mut app, KeyCode::Down);
         }
@@ -3776,7 +3781,13 @@ fn the_marker_is_on_the_selected_row_only() {
             let c = popup_content(r, false);
             let rows = marked_rows(&buf, c);
             assert_eq!(rows.len(), 1, "{at}");
-            assert_eq!(buf[(c.x, rows[0])].symbol(), "▶", "{at}");
+            let marker = &buf[(c.x, rows[0])];
+            assert_eq!(marker.symbol(), "▶", "{at}");
+            let _palette = theme::apply(t);
+            let style = theme::marker();
+            assert_eq!(marker.fg, style.fg.unwrap_or(Color::Reset), "{at}");
+            assert!(marker.modifier.contains(style.add_modifier), "{at}");
+            drop(_palette);
             let Mode::Keys(v) = &app.mode else {
                 panic!("the keybinding screen closed")
             };
@@ -4037,11 +4048,11 @@ fn a_cut_takes_a_status_glyph_with_it() {
     assert_eq!(clip(&["◉", " 1"], 1), is("◉", 1));
 }
 
-/// `⟳` and `▶` take one cell like every other glyph: with a starting
-/// session selected, the list's columns (glyph, title, tool, divider) and
-/// the preview's (field values, the chips at the right edge) line up.
+/// `⟳` takes one cell like every other glyph: with a starting session
+/// selected, the list's columns (glyph, title, tool, divider) and the
+/// preview's (field values, the chips at the right edge) line up.
 #[test]
-fn the_starting_glyph_and_the_marker_keep_the_columns_aligned() {
+fn the_starting_glyph_keeps_the_columns_aligned() {
     let s = vec![
         sess("b1", "booting", Some("g"), Status::Starting),
         sess("r1", "running", Some("g"), Status::Running),
@@ -4061,7 +4072,7 @@ fn the_starting_glyph_and_the_marker_keep_the_columns_aligned() {
             (row_of(&buf, "● running"), "●"),
             (row_of(&buf, "○ resting"), "○"),
         ];
-        assert_eq!(buf[(0, rows[0].0)].symbol(), "▶", "{at}");
+        assert_eq!(buf[(0, rows[0].0)].symbol(), " ", "{at}");
         assert_eq!(buf[(0, rows[1].0)].symbol(), " ", "{at}");
         let glyph_x = col_of(&buf, rows[0].0, "⟳");
         let tool_x = col_of(&buf, rows[0].0, "claude");

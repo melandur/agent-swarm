@@ -13,6 +13,9 @@
 //! until it is fixed.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+#[path = "common/screen.rs"]
+mod screen;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -561,17 +564,14 @@ impl Host {
         self.wait(needle, |s| s.contains(needle))
     }
 
-    fn selected(screen: &str) -> String {
-        screen
-            .lines()
-            .find(|l| l.contains('▶'))
-            .unwrap_or("")
-            .to_string()
+    /// The selected list row, as plain text ("" if none).
+    fn selected(&self) -> String {
+        screen::selected_row(&self.capture_escapes())
     }
 
     fn wait_selected(&self, title: &str) -> String {
-        self.wait(&format!("{title} selected"), |s| {
-            Host::selected(s).contains(title)
+        self.wait(&format!("{title} selected"), |_| {
+            self.selected().contains(title)
         })
     }
 
@@ -596,10 +596,10 @@ impl Host {
     fn select(&self, title: &str) {
         let deadline = Instant::now() + WAIT;
         loop {
-            let s = self.capture();
-            if Host::selected(&s).contains(title) {
+            if self.selected().contains(title) {
                 return;
             }
+            let s = self.capture();
             assert!(Instant::now() < deadline, "could not select {title}:\n{s}");
             self.keys(&["j"]);
             std::thread::sleep(Duration::from_millis(150));
@@ -4163,7 +4163,8 @@ mod render_props {
         }
     }
 
-    /// The selected row is always on screen and marked, whatever the size.
+    /// The selected row is always on screen and in the bar, whatever the
+    /// size.
     #[test]
     fn the_selection_is_visible_at_every_size() {
         let titles: Vec<String> = (0..40).map(|i| format!("s{i:02}")).collect();
@@ -4173,14 +4174,22 @@ mod render_props {
                     let app = app_with(&titles, (w, h), down, "", None);
                     let buf = draw(&app);
                     let s = screen(&buf);
-                    assert!(
-                        s.contains('▶'),
-                        "{w}x{h} down={down}: no selection marker\n{s}"
-                    );
+                    // one list row has the bar, up to the list's right edge
+                    let a = app.areas();
+                    let edge = a.list.x + a.list.width - 1;
+                    let bars: Vec<u16> = (a.list_inner.y..a.list_inner.y + a.list_inner.height)
+                        .filter(|y| {
+                            buf[(edge, *y)]
+                                .modifier
+                                .contains(ratatui::style::Modifier::REVERSED)
+                        })
+                        .collect();
+                    assert_eq!(bars.len(), 1, "{w}x{h} down={down}: no selection bar\n{s}");
                     if let Some(sel) = app.selected_session() {
                         if w >= 40 && h >= 5 {
+                            let row = s.lines().nth(usize::from(bars[0])).unwrap_or("");
                             assert!(
-                                s.contains(&sel.title),
+                                row.contains(&sel.title),
                                 "{w}x{h}: {} not shown\n{s}",
                                 sel.title
                             );
@@ -4869,7 +4878,7 @@ fn tui_children_nest_two_levels_and_c_needs_a_session() {
         host.text(&env.dir(dir));
         host.keys(&["Enter"]);
         host.wait(&format!("{title} created"), |s| {
-            s.contains(&format!("created and started {title}")) && Host::selected(s).contains(title)
+            s.contains(&format!("created and started {title}")) && host.selected().contains(title)
         });
     };
     mk("parent", "kid", "k");
@@ -4921,7 +4930,7 @@ fn tui_attach_and_detach_acknowledges_a_finished_turn() {
     host.wait_selected("agent ✓");
     // (the waiting glyph is ◉, not agent-deck's U+25D0, which common
     // terminal fonts lack)
-    host.wait("waiting glyph", |s| Host::selected(s).contains('◉'));
+    host.wait("waiting glyph", |_| host.selected().contains('◉'));
     host.keys(&["Enter"]);
     host.wait("attached", |s| {
         s.contains("got: hello") && !s.contains("agent-swarm")
@@ -4944,7 +4953,7 @@ fn tui_attach_and_detach_acknowledges_a_finished_turn() {
         let s = env.show("agent ✓");
         (s["status"] == "idle" && s["status_detail"] == "acknowledged").then_some(())
     });
-    host.wait("idle glyph", |s| Host::selected(s).contains('○'));
+    host.wait("idle glyph", |_| host.selected().contains('○'));
     // the preview shows what happened while attached
     host.wait_for("got: second message");
     host.quit_and_check_restored();
@@ -5058,11 +5067,10 @@ fn tui_rows_line_up_in_a_real_terminal() {
     // the selection bar, on each kind of title
     for i in 0..titles.len() {
         host.select(&format!("#{i} "));
-        let line = host
-            .capture_escapes()
-            .lines()
-            .find(|l| l.contains('▶'))
-            .unwrap()
+        let escaped = host.capture_escapes();
+        let line = screen::selected_index(&escaped)
+            .and_then(|y| escaped.lines().nth(y))
+            .unwrap_or_else(|| panic!("no selection bar for #{i}: {escaped:?}"))
             .to_string();
         // one run: no hole before the divider
         let (bar, next) = reverse_run(&line).unwrap();

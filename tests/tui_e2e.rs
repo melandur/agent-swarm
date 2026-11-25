@@ -5,6 +5,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "common/screen.rs"]
+mod screen;
 
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -108,6 +110,11 @@ impl Host {
             .into_owned()
     }
 
+    fn capture_escapes(&self) -> String {
+        String::from_utf8_lossy(&self.tmux(&["capture-pane", "-p", "-e", "-t", "tui"]).stdout)
+            .into_owned()
+    }
+
     fn keys(&self, keys: &[&str]) {
         let mut args = vec!["send-keys", "-t", "tui"];
         args.extend_from_slice(keys);
@@ -138,13 +145,9 @@ impl Host {
         self.wait(needle, |s| s.contains(needle))
     }
 
-    /// The selected list row (marked with `▶`).
-    fn selected(screen: &str) -> String {
-        screen
-            .lines()
-            .find(|l| l.contains('▶'))
-            .unwrap_or("")
-            .to_string()
+    /// The selected list row, as plain text ("" if none).
+    fn selected(&self) -> String {
+        screen::selected_row(&self.capture_escapes())
     }
 
     /// The list column of a screen (left of the preview divider; the
@@ -162,8 +165,8 @@ impl Host {
     }
 
     fn wait_selected(&self, title: &str) -> String {
-        self.wait(&format!("{title} selected"), |s| {
-            Host::selected(s).contains(title)
+        self.wait(&format!("{title} selected"), |_| {
+            self.selected().contains(title)
         })
     }
 
@@ -265,7 +268,7 @@ fn tui_lists_previews_filters_navigates_and_quits_cleanly() {
     // groups: ungrouped first, then g1
     assert!(s.contains("(ungrouped)"), "{s}");
     assert!(s.contains("▾ g1 (2)"), "{s}");
-    assert!(Host::selected(&s).contains("gamma"), "{s}");
+    assert!(host.selected().contains("gamma"), "{s}");
     // gamma is stopped: the preview says so, the footer offers to start it
     assert!(s.contains("Not running"), "{s}");
     assert!(footer(&s).contains("⏎  start+attach"), "{s}");
@@ -327,7 +330,7 @@ fn tui_actions_start_stop_attach_and_delete() {
     host.keys(&["s"]);
     host.wait_for("started alpha");
     env.wait_status("alpha", "idle", secs(20));
-    host.wait("alpha idle", |s| Host::selected(s).contains("○ alpha"));
+    host.wait("alpha idle", |_| host.selected().contains("○ alpha"));
 
     // Enter attaches (nested tmux client in the host pane); C-q detaches
     host.keys(&["Enter"]);
@@ -342,7 +345,7 @@ fn tui_actions_start_stop_attach_and_delete() {
     let s = host.wait("back in the TUI", |s| {
         s.contains("agent-swarm") && s.contains("beta")
     });
-    assert!(Host::selected(&s).contains("alpha"), "{s}");
+    assert!(host.selected().contains("alpha"), "{s}");
     // the preview shows what was typed while attached
     host.wait_for("attached-42");
 
@@ -371,7 +374,7 @@ fn tui_actions_start_stop_attach_and_delete() {
     host.wait_for("Delete 'beta'?");
     host.keys(&["Enter"]);
     host.wait("beta gone", |s| {
-        s.contains("deleted beta") && !Host::selected(s).contains("beta")
+        s.contains("deleted beta") && !host.selected().contains("beta")
     });
     let list = env.json(&["list"]);
     let titles: Vec<&str> = list
@@ -403,7 +406,7 @@ fn tui_empty_state_new_session_dialog_and_rename() {
     host.text(&dir(&env, "proj"));
     host.keys(&["Enter"]);
     let s = host.wait("created", |s| {
-        s.contains("created and started from-dialog") && Host::selected(s).contains("from-dialog")
+        s.contains("created and started from-dialog") && host.selected().contains("from-dialog")
     });
     assert!(!s.contains("New session"), "{s}");
     env.wait_status("from-dialog", "idle", secs(20));
@@ -514,7 +517,7 @@ fn tui_group_scope_and_creating_a_child() {
     let s = host.wait("child created", |s| {
         s.contains("created and started kid") && s.contains("└")
     });
-    assert!(Host::selected(&s).contains("kid"), "{s}");
+    assert!(host.selected().contains("kid"), "{s}");
     let alpha = env.show("alpha")["id"].as_str().unwrap().to_string();
     let kid = env.show("kid");
     assert_eq!(kid["parent_id"], alpha.as_str());
@@ -630,7 +633,7 @@ fn tui_f_forks_the_selected_session() {
         .to_string();
     let host = Host::start(&env, 220, 30);
     let s = host.wait("the fork chips", |s| {
-        Host::selected(s).contains("alpha") && footer(s).contains(" f  fork ")
+        host.selected().contains("alpha") && footer(s).contains(" f  fork ")
     });
     assert!(
         footer(&s).contains(" c  child   f  fork   F  fork…   R  rename"),
@@ -684,7 +687,7 @@ fn tui_enter_attaches_an_error_session_whose_pane_is_live() {
 
     let host = Host::start(&env, 200, 30);
     let s = host.wait("alpha in error, attach offered", |s| {
-        Host::selected(s).contains("alpha") && footer(s).contains("⏎  attach")
+        host.selected().contains("alpha") && footer(s).contains("⏎  attach")
     });
     let f = footer(&s);
     assert!(
@@ -717,7 +720,7 @@ fn tui_enter_attaches_an_error_session_whose_pane_is_live() {
     // now Enter offers to start it, and the core starts it
     env.run(&["session", "send", "alpha", "crash"]);
     host.wait("start offered", |s| {
-        Host::selected(s).contains("alpha") && footer(s).contains("⏎  start+attach")
+        host.selected().contains("alpha") && footer(s).contains("⏎  start+attach")
     });
     assert_eq!(env.show("alpha")["status"], "error");
     host.keys(&["Enter"]);

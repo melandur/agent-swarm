@@ -5,7 +5,7 @@
 //!  ● ● ○ agent-swarm  ◉ 1 waiting · ● 2 running …  pass 1.2ms · tmux ✓ · v0.1.0 header
 //!   All 9   ◉ 1   ● 2   ○ 3   ✕ 1   ■ 2   /api                                  chips
 //!  SESSIONS 9 ─────────────────────┬─ PREVIEW ──────────────────────────────────  titles
-//! ▶▾ work (3)              ◉ 1 ● 1 │ api  ● running              claude  work    list_inner │ preview.header
+//!  ▾ work (3)              ◉ 1 ● 1 │ api  ● running              claude  work    list_inner │ preview.header
 //!  ├─ ● api            claude   2m │ Status   ● running · 2m ago
 //!  │  └─ ◉ api-tests   claude   2m │ …
 //!                                  │ Output ──────────────────────────────────     preview.separator

@@ -26,7 +26,8 @@
 //!
 //! `NO_COLOR` and terminals that do not advertise 24-bit colour get the
 //! `terminal` theme. Nothing essential relies on colour alone: statuses
-//! differ by glyph, emphasis uses bold, the selection has a `▶` marker.
+//! differ by glyph, emphasis uses bold, the selection is a bar (reverse
+//! video in the `terminal` theme).
 //! Pane previews keep the colours of the captured pane.
 
 use std::cell::Cell;
@@ -506,8 +507,9 @@ pub fn status_color(s: Status) -> Color {
     palette().status[status_index(s)]
 }
 
-/// The selection marker in the left gutter of a list (the sessions, the
-/// keybinding screen), as agent-deck draws it.
+/// The selection marker in the left gutter of the keybinding and
+/// notification screens, as agent-deck draws it (the session list has no
+/// marker: its selection bar alone shows the selection).
 pub const MARKER: &str = "▶";
 
 /// The palette role a dot of the header logo is drawn in.
@@ -802,7 +804,7 @@ pub fn busy() -> Style {
     palette().busy
 }
 
-/// The selection marker in the list's left gutter.
+/// The selection marker in a screen's left gutter ([`MARKER`]).
 pub fn marker() -> Style {
     palette().marker
 }
