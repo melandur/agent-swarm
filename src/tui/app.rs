@@ -549,6 +549,7 @@ pub enum KeysState {
 pub enum NotifyRow {
     Sound,
     InputSound,
+    Volume,
     Desktop,
     Timeout,
     OnDone,
@@ -559,9 +560,10 @@ pub enum NotifyRow {
 
 impl NotifyRow {
     /// Every row, in screen order.
-    pub const ALL: [NotifyRow; 8] = [
+    pub const ALL: [NotifyRow; 9] = [
         NotifyRow::Sound,
         NotifyRow::InputSound,
+        NotifyRow::Volume,
         NotifyRow::Desktop,
         NotifyRow::Timeout,
         NotifyRow::OnDone,
@@ -574,6 +576,7 @@ impl NotifyRow {
         match self {
             NotifyRow::Sound => "Sound when done",
             NotifyRow::InputSound => "Sound for input / errors",
+            NotifyRow::Volume => "Volume",
             NotifyRow::Desktop => "Desktop popup",
             NotifyRow::Timeout => "Popup closes after",
             NotifyRow::OnDone => "A turn finished",
@@ -592,6 +595,7 @@ impl NotifyRow {
             NotifyRow::InputSound => {
                 "Played when a session needs input (a permission prompt, a question) or fails."
             }
+            NotifyRow::Volume => "How loud the sounds play, as on a volume slider. ←/→ plays it.",
             NotifyRow::Desktop => {
                 "A notification (notify-send) naming the session and what it did or asks."
             }
@@ -608,7 +612,7 @@ impl NotifyRow {
     /// The screen's section of the row.
     pub fn section(self) -> &'static str {
         match self {
-            NotifyRow::Sound | NotifyRow::InputSound => "SOUND",
+            NotifyRow::Sound | NotifyRow::InputSound | NotifyRow::Volume => "SOUND",
             NotifyRow::Desktop | NotifyRow::Timeout => "POPUP",
             _ => "NOTIFY FOR",
         }
@@ -619,6 +623,7 @@ impl NotifyRow {
         match self {
             NotifyRow::Sound => "sound",
             NotifyRow::InputSound => "input_sound",
+            NotifyRow::Volume => "volume",
             NotifyRow::Desktop => "desktop",
             NotifyRow::Timeout => "timeout_ms",
             NotifyRow::OnDone | NotifyRow::OnInput | NotifyRow::OnError => "events",
@@ -644,6 +649,9 @@ impl NotifyRow {
         }
     }
 }
+
+/// Volumes the notification screen offers (percent).
+pub const NOTIFY_VOLUMES: [u32; 10] = [10, 20, 30, 40, 50, 60, 70, 80, 90, 100];
 
 /// Popup durations the notification screen offers (ms).
 pub const NOTIFY_TIMEOUTS: [u64; 12] = [
@@ -2157,7 +2165,9 @@ impl App {
             self.notify_step(&mut v, row, 1, fx);
         } else if is(&["enter", "space"]) {
             match row {
-                NotifyRow::Sound | NotifyRow::InputSound => self.notify_play(&mut v, row, fx),
+                NotifyRow::Sound | NotifyRow::InputSound | NotifyRow::Volume => {
+                    self.notify_play(&mut v, row, fx);
+                }
                 _ => self.notify_step(&mut v, row, 1, fx),
             }
         } else if is(&["t"]) {
@@ -2211,6 +2221,29 @@ impl App {
         }
     }
 
+    /// The volumes the screen offers (the configured one too).
+    pub fn notify_volumes(&self) -> Vec<u32> {
+        let mut v = NOTIFY_VOLUMES.to_vec();
+        if !v.contains(&self.notify.volume) {
+            v.push(self.notify.volume);
+            v.sort_unstable();
+        }
+        v
+    }
+
+    /// The sound a row plays: its own; the volume row's is the done sound,
+    /// else the input sound.
+    fn notify_row_sound(&self, row: NotifyRow) -> Option<String> {
+        let n = &self.notify;
+        match row {
+            NotifyRow::Volume => n
+                .sound_for(NotifyEvent::Done)
+                .or_else(|| n.sound_for(NotifyEvent::Input)),
+            _ => n.sound_for(row.event()),
+        }
+        .map(str::to_string)
+    }
+
     /// The timeouts the screen offers (the configured one too).
     pub fn notify_timeouts(&self) -> Vec<u64> {
         let mut t = NOTIFY_TIMEOUTS.to_vec();
@@ -2244,9 +2277,28 @@ impl App {
                 let label = Self::notify_sound_label(next.as_deref());
                 v.notice = Some((format!("{}: {label}", row.label()), Level::Ok));
                 // what it sounds like now: the new sound, or silence
-                fx.push(match self.notify.sound_for(row.event()) {
-                    Some(spec) => Effect::PlaySound(spec.to_string()),
+                fx.push(match self.notify_row_sound(row) {
+                    Some(spec) => Effect::PlaySound(spec),
                     None => Effect::StopSound,
+                });
+            }
+            NotifyRow::Volume => {
+                // louder/quieter up to the ends, never round: 100 % right
+                // after 10 % would startle
+                let vs = self.notify_volumes();
+                let i = vs
+                    .iter()
+                    .position(|x| *x == self.notify.volume)
+                    .unwrap_or(vs.len() - 1);
+                self.notify.volume = vs[i.saturating_add_signed(by).min(vs.len() - 1)];
+                let text = format!("{}: {}%", row.label(), self.notify.volume);
+                // what it sounds like now
+                v.notice = Some(match self.notify_row_sound(row) {
+                    Some(spec) => {
+                        fx.push(Effect::PlaySound(spec));
+                        (text, Level::Ok)
+                    }
+                    None => (format!("{text} (no sound set)"), Level::Ok),
                 });
             }
             NotifyRow::Timeout => {
@@ -2282,12 +2334,12 @@ impl App {
         self.save_notify(row.key(), fx);
     }
 
-    /// Enter on a sound row: play what it is set to.
+    /// Enter on a sound row or the volume row: play what it is set to.
     fn notify_play(&mut self, v: &mut NotifyView, row: NotifyRow, fx: &mut Vec<Effect>) {
-        match self.notify.sound_for(row.event()) {
+        match self.notify_row_sound(row) {
             Some(spec) => {
-                fx.push(Effect::PlaySound(spec.to_string()));
                 v.notice = Some((format!("playing {spec}"), Level::Info));
+                fx.push(Effect::PlaySound(spec));
             }
             None => {
                 fx.push(Effect::StopSound);
@@ -2303,6 +2355,7 @@ impl App {
         match key {
             "sound" => Some(TableValue::Str(n.sound.clone())),
             "input_sound" => n.input_sound.clone().map(TableValue::Str),
+            "volume" => Some(TableValue::Int(i64::from(n.volume))),
             "desktop" => Some(TableValue::Bool(n.desktop)),
             "timeout_ms" => Some(TableValue::Int(
                 i64::try_from(n.timeout_ms).unwrap_or(i64::MAX),

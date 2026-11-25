@@ -2756,6 +2756,47 @@ fn toggles_and_the_timeout_are_saved_with_what_is_not_saved_yet() {
 }
 
 #[test]
+fn the_volume_steps_to_the_ends_plays_and_saves() {
+    let mut h = H::new(three(), vec![]);
+    h.notify_at(NotifyRow::Volume);
+    assert_eq!(h.app.notify.volume, 100);
+    // no sound set: nothing to hear, the level is saved all the same
+    let fx = h.key('h');
+    assert_eq!(h.app.notify.volume, 90);
+    assert!(played(&fx).is_empty());
+    assert_eq!(h.notify_notice(), "Volume: 90% (no sound set)");
+    assert_eq!(
+        notify_saves(&fx),
+        vec![vec![("volume".into(), Some(TableValue::Int(90)))]]
+    );
+    // the done sound plays at the new level, else the input sound
+    h.app.notify.input_sound = Some("bell".into());
+    assert_eq!(played(&h.key('h')), ["bell"]);
+    h.app.notify.sound = "complete".into();
+    let fx = h.key('h');
+    assert_eq!(h.app.notify.volume, 70);
+    assert_eq!(played(&fx), ["complete"]);
+    assert_eq!(h.notify_notice(), "Volume: 70%");
+    assert_eq!(played(&h.code(KeyCode::Enter)), ["complete"]);
+    // never round: 10 % stays 10 %, 100 % stays 100 %
+    for _ in 0..12 {
+        h.key('h');
+    }
+    assert_eq!(h.app.notify.volume, 10);
+    for _ in 0..12 {
+        h.key('l');
+    }
+    assert_eq!(h.app.notify.volume, 100);
+    // a configured odd value is a stop until left
+    h.app.notify.volume = 35;
+    assert!(h.app.notify_volumes().contains(&35));
+    h.key('l');
+    assert_eq!(h.app.notify.volume, 40);
+    h.key('h');
+    assert_eq!(h.app.notify.volume, 30);
+}
+
+#[test]
 fn the_timeout_wraps_and_keeps_a_configured_odd_value() {
     let mut h = H::new(three(), vec![]);
     h.app.notify.timeout_ms = 7_500;

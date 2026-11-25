@@ -326,6 +326,67 @@ fn the_cli_lists_plays_and_tests() {
     assert!(!o.status.success());
 }
 
+#[test]
+fn the_volume_reaches_the_player_and_doctor_tells_when_it_cannot() {
+    let env = Env::new();
+    let f = fakes(&env);
+    // a fake mpv (one of the players with a volume option)
+    let mpv = f.dir.join("mpv");
+    std::fs::copy(f.dir.join("player"), &mpv).unwrap();
+    configure(
+        &env,
+        &format!(
+            "player = [\"{}\", \"--really-quiet\"]\nvolume = 50\nsound = \"chime\"",
+            mpv.display()
+        ),
+    );
+    let o = env.cmd().args(["notify", "play"]).output().unwrap();
+    assert!(o.status.success(), "{o:?}");
+    // (the fake logs under the name it was written with)
+    assert_eq!(
+        f.lines(),
+        [format!(
+            "player [--volume=50] [--really-quiet] [{}]",
+            env.data_dir().join("sounds/chime.oga").display()
+        )]
+    );
+    let notify_checks = |env: &Env| -> Vec<(String, String)> {
+        let doc = env.json(&["doctor"]);
+        doc["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["name"] == "notify")
+            .map(|c| {
+                (
+                    c["level"].as_str().unwrap().to_string(),
+                    c["message"].as_str().unwrap().to_string(),
+                )
+            })
+            .collect()
+    };
+    let checks = notify_checks(&env);
+    assert!(
+        checks
+            .iter()
+            .any(|(_, m)| m.contains("played with") && m.contains("mpv at 50 %")),
+        "{checks:#?}"
+    );
+    assert!(checks.iter().all(|(l, _)| l != "warn"), "{checks:#?}");
+
+    // a player without a volume option: doctor says it plays at full volume
+    let env = Env::new();
+    let f = fakes(&env);
+    configure(&env, &f.config("volume = 50\n"));
+    let checks = notify_checks(&env);
+    assert!(
+        checks.iter().any(|(l, m)| l == "warn"
+            && m.contains("no volume option")
+            && m.contains("volume = 50")),
+        "{checks:#?}"
+    );
+}
+
 /// Kills a helper tmux server on drop.
 struct Server(String);
 

@@ -136,6 +136,10 @@ pub struct NotifyConfig {
     /// none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_sound: Option<String>,
+    /// How loud the sounds play, in percent ([`NOTIFY_VOLUME_MIN`] to
+    /// 100) on the scale of a desktop volume slider; 100 plays the files as
+    /// they are. See [`crate::core::notify::volume_args`].
+    pub volume: u32,
     /// Which events notify.
     pub events: Vec<NotifyEvent>,
     /// Notify for a session a terminal is attached to (you are looking at
@@ -146,6 +150,9 @@ pub struct NotifyConfig {
     /// aplay found in PATH.
     pub player: Vec<String>,
 }
+
+/// Quietest `[notify] volume` (no sound is `sound = ""`).
+pub const NOTIFY_VOLUME_MIN: u32 = 1;
 
 /// Shortest and longest `[notify] timeout_ms`.
 pub const NOTIFY_TIMEOUT_MIN_MS: u64 = 500;
@@ -158,6 +165,7 @@ impl Default for NotifyConfig {
             timeout_ms: 5_000,
             sound: String::new(),
             input_sound: None,
+            volume: 100,
             events: NotifyEvent::ALL.to_vec(),
             when_attached: false,
             player: Vec::new(),
@@ -321,6 +329,7 @@ desktop = false               # popup via notify-send...
 timeout_ms = 5000             # ...that closes after this
 sound = ""                    # "" (none), a sound name, or a sound file
 # input_sound = "doorbell"    # needs input / error; unset: same as `sound`
+volume = 100                  # percent, as on a volume slider (1-100)
 events = ["done", "input", "error"]
 when_attached = false         # also for a session you are attached to
 # player = ["mpv", "--really-quiet"]   # default: pw-play, paplay, ... (first found)
@@ -427,6 +436,12 @@ impl Config {
         if !(NOTIFY_TIMEOUT_MIN_MS..=NOTIFY_TIMEOUT_MAX_MS).contains(&self.notify.timeout_ms) {
             return Err(format!(
                 "[notify] timeout_ms must be between {NOTIFY_TIMEOUT_MIN_MS} and {NOTIFY_TIMEOUT_MAX_MS}"
+            ));
+        }
+        if !(NOTIFY_VOLUME_MIN..=100).contains(&self.notify.volume) {
+            return Err(format!(
+                "[notify] volume must be between {NOTIFY_VOLUME_MIN} and 100 (percent; \
+                 no sound is sound = \"\")"
             ));
         }
         if self
@@ -891,11 +906,12 @@ args = ["--x"]
         let c = Config::parse(
             "[notify]\ndesktop = true\ntimeout_ms = 3000\nsound = \"complete\"\n\
              input_sound = \"\"\nevents = [\"input\"]\nwhen_attached = true\n\
-             player = [\"mpv\", \"--really-quiet\"]\n",
+             player = [\"mpv\", \"--really-quiet\"]\nvolume = 40\n",
         )
         .unwrap();
         let n = &c.notify;
         assert!(n.desktop && n.when_attached);
+        assert_eq!(n.volume, 40);
         assert_eq!(n.timeout_ms, 3000);
         assert_eq!(n.sound, "complete");
         assert_eq!(n.input_sound.as_deref(), Some(""));
@@ -907,13 +923,16 @@ args = ["--x"]
         assert_eq!(d.events, NotifyEvent::ALL);
         assert_eq!(d.timeout_ms, 5000);
         assert_eq!(d.input_sound, None);
+        assert_eq!(d.volume, 100);
         for (bad, what) in [
             ("[notify]\ntimeout_ms = 10\n", "timeout_ms"),
             ("[notify]\ntimeout_ms = 999999\n", "timeout_ms"),
             ("[notify]\nevents = [\"done\", \"bogus\"]\n", "bogus"),
             ("[notify]\nplayer = [\"\"]\n", "player"),
             ("[notify]\nsound = 3\n", "sound"),
-            ("[notify]\nvolume = 3\n", "volume"),
+            ("[notify]\nvolume = 0\n", "volume"),
+            ("[notify]\nvolume = 101\n", "volume"),
+            ("[notify]\nloudness = 3\n", "loudness"),
         ] {
             let e = Config::parse(bad).unwrap_err();
             assert!(e.contains(what), "{bad}: {e}");

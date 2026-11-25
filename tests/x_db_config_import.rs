@@ -1920,6 +1920,7 @@ fn default_config_json() -> Value {
             "desktop": false,
             "timeout_ms": 5000,
             "sound": "",
+            "volume": 100,
             "events": ["done", "input", "error"],
             "when_attached": false,
             "player": []
@@ -1992,6 +1993,7 @@ desktop = true
 timeout_ms = 3000
 sound = "complete"
 input_sound = "~/sounds/bell.wav"
+volume = 35
 events = ["input", "error"]
 when_attached = true
 player = ["mpv", "--really-quiet"]
@@ -2039,6 +2041,7 @@ command = ""
             "timeout_ms": 3000,
             "sound": "complete",
             "input_sound": "~/sounds/bell.wav",
+            "volume": 35,
             "events": ["input", "error"],
             "when_attached": true,
             "player": ["mpv", "--really-quiet"]

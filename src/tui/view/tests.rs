@@ -4118,6 +4118,8 @@ fn the_notification_screen_shows_every_setting_and_fits_any_size() {
         "◂ none ▸",
         "Sound for input / errors",
         "same as done",
+        "Volume",
+        "100%",
         "Desktop popup",
         "Popup closes after",
         "5 s",

@@ -537,7 +537,23 @@ fn notify_checks(
     if sounds {
         match notify::player(n) {
             Some(p) if n.player.is_empty() || util::which(&p[0]).is_some() => {
-                what.push(format!("played with {}", p[0]));
+                if n.volume >= 100 {
+                    what.push(format!("played with {}", p[0]));
+                } else if notify::volume_args(&p[0], n.volume).is_some() {
+                    what.push(format!("played with {} at {} %", p[0], n.volume));
+                } else {
+                    what.push(format!("played with {}", p[0]));
+                    add(
+                        "notify",
+                        Level::Warn,
+                        format!(
+                            "[notify] volume = {}: {} has no volume option agent-swarm knows \
+                             (pw-play, paplay, canberra-gtk-play, ffplay, mpv do), so sounds \
+                             play at full volume",
+                            n.volume, p[0]
+                        ),
+                    );
+                }
             }
             Some(p) => add(
                 "notify",

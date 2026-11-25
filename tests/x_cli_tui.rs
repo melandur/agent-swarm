@@ -3499,6 +3499,7 @@ mod reducer_props {
                                 [
                                     "sound",
                                     "input_sound",
+                                    "volume",
                                     "desktop",
                                     "timeout_ms",
                                     "events",

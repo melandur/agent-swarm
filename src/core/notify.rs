@@ -411,14 +411,55 @@ fn spawn_error(prog: &str, e: &std::io::Error) -> String {
     }
 }
 
-/// Start playing a sound spec (does not wait).
-pub fn start_sound(cfg: &NotifyConfig, paths: &Paths, spec: &str) -> Result<Child, String> {
-    let path = resolve_sound(spec, paths)?;
+/// The options that play a sound at `percent` (`[notify] volume`) with a
+/// player known by its program's file name, to go right after the program
+/// (before `canberra-gtk-play`'s `-f`, before your own arguments); `None`:
+/// a player without a volume option agent-swarm knows (`aplay`, your
+/// own). The percent is a desktop volume slider's, cubic like
+/// PulseAudio's, PipeWire's and mpv's (50 % is an eighth of the amplitude,
+/// -18 dB), whatever scale the player's own option has.
+pub fn volume_args(program: &str, percent: u32) -> Option<Vec<String>> {
+    let percent = percent.clamp(1, 100);
+    let v = f64::from(percent) / 100.0;
+    let gain = v.powi(3); // the amplitude's factor
+    let name = Path::new(program).file_name()?.to_str()?;
+    Some(match name {
+        // a linear factor
+        "pw-play" | "pw-cat" => vec![format!("--volume={gain:.4}")],
+        // PulseAudio's cubic volume, 65536 = 100 %
+        "paplay" => vec![format!("--volume={:.0}", (v * 65536.0).round())],
+        // dB
+        "canberra-gtk-play" => vec![format!("--volume={:.1}", 20.0 * gain.log10())],
+        // cubic, 100 = as is
+        "mpv" => vec![format!("--volume={percent}")],
+        // linear, in whole percent
+        "ffplay" => vec![
+            "-volume".into(),
+            format!("{:.0}", (gain * 100.0).round().max(1.0)),
+        ],
+        _ => return None,
+    })
+}
+
+/// The command line that plays `file`: the player, at `[notify] volume`
+/// when it is below 100 and the player has a volume option.
+pub fn sound_argv(cfg: &NotifyConfig, file: &Path) -> Result<Vec<String>, String> {
     let mut argv = player(cfg).ok_or_else(|| {
         "no sound player found (install pipewire's pw-play or paplay, or set [notify] player)"
             .to_string()
     })?;
-    argv.push(path.to_string_lossy().into_owned());
+    if cfg.volume < 100 {
+        if let Some(v) = volume_args(&argv[0], cfg.volume) {
+            argv.splice(1..1, v);
+        }
+    }
+    argv.push(file.to_string_lossy().into_owned());
+    Ok(argv)
+}
+
+/// Start playing a sound spec (does not wait).
+pub fn start_sound(cfg: &NotifyConfig, paths: &Paths, spec: &str) -> Result<Child, String> {
+    let argv = sound_argv(cfg, &resolve_sound(spec, paths)?)?;
     spawn_quiet(&argv).map_err(|e| spawn_error(&argv[0], &e))
 }
 
@@ -1077,6 +1118,52 @@ mod tests {
         c.events = vec![NotifyEvent::Input];
         assert!(!c.wants(NotifyEvent::Done));
         assert!(c.wants(NotifyEvent::Input));
+    }
+
+    #[test]
+    fn the_volume_goes_to_the_player_on_its_scale() {
+        let argv = |player: &[&str], volume| {
+            let cfg = NotifyConfig {
+                player: player.iter().map(|s| s.to_string()).collect(),
+                volume,
+                ..NotifyConfig::default()
+            };
+            sound_argv(&cfg, Path::new("/s/chime.oga")).unwrap()
+        };
+        // 100: the player as it is
+        assert_eq!(argv(&["pw-play"], 100), ["pw-play", "/s/chime.oga"]);
+        // 50 %: an eighth of the amplitude, on each player's own scale,
+        // right after the program
+        assert_eq!(
+            argv(&["/usr/bin/pw-play"], 50),
+            ["/usr/bin/pw-play", "--volume=0.1250", "/s/chime.oga"]
+        );
+        assert_eq!(
+            argv(&["paplay"], 50),
+            ["paplay", "--volume=32768", "/s/chime.oga"]
+        );
+        assert_eq!(
+            argv(&["canberra-gtk-play", "-f"], 50),
+            ["canberra-gtk-play", "--volume=-18.1", "-f", "/s/chime.oga"]
+        );
+        assert_eq!(
+            argv(&["mpv", "--really-quiet"], 50),
+            ["mpv", "--volume=50", "--really-quiet", "/s/chime.oga"]
+        );
+        assert_eq!(
+            argv(&["ffplay", "-nodisp"], 50),
+            ["ffplay", "-volume", "13", "-nodisp", "/s/chime.oga"]
+        );
+        // the quietest still plays something
+        assert_eq!(volume_args("ffplay", 1).unwrap()[1], "1");
+        assert_eq!(volume_args("pw-play", 0).unwrap(), ["--volume=0.0000"]);
+        // no volume option known: as it is
+        assert_eq!(argv(&["aplay", "-q"], 50), ["aplay", "-q", "/s/chime.oga"]);
+        assert_eq!(
+            argv(&["/bin/sh", "x.sh"], 50),
+            ["/bin/sh", "x.sh", "/s/chime.oga"]
+        );
+        assert_eq!(volume_args("", 50), None);
     }
 
     #[test]

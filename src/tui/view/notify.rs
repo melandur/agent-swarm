@@ -9,6 +9,7 @@ use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 
 use super::{Spans, popup_for, popup_inner_width};
+use crate::core::notify::NotifyEvent;
 use crate::tui::app::{App, Level, NotifyRow, NotifyView, seconds};
 use crate::tui::keys::Cmd;
 use crate::tui::text::fit;
@@ -64,6 +65,7 @@ pub fn value_text(app: &App, row: NotifyRow) -> String {
     match row {
         NotifyRow::Sound => App::notify_sound_label(Some(&n.sound)),
         NotifyRow::InputSound => App::notify_sound_label(n.input_sound.as_deref()),
+        NotifyRow::Volume => format!("{}%", n.volume),
         NotifyRow::Desktop => on(n.desktop),
         NotifyRow::Timeout => seconds(n.timeout_ms),
         NotifyRow::OnDone => on(n.events.contains(&row.event())),
@@ -77,6 +79,9 @@ pub fn value_text(app: &App, row: NotifyRow) -> String {
 fn inert(app: &App, row: NotifyRow) -> bool {
     match row {
         NotifyRow::Timeout => !app.notify.desktop,
+        NotifyRow::Volume => NotifyEvent::ALL
+            .iter()
+            .all(|e| app.notify.sound_for(*e).is_none()),
         _ => false,
     }
 }

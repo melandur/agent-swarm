@@ -174,6 +174,7 @@ desktop = false                # a desktop popup (notify-send)...
 timeout_ms = 5000              # ...that closes after this
 sound = ""                     # "" (none), a sound name or a sound file
 # input_sound = "doorbell"     # needs input / errors; unset: same as `sound`
+volume = 100                   # percent, as on a volume slider (1-100)
 events = ["done", "input", "error"]
 when_attached = false          # also for a session a terminal is attached to
 player = []                    # e.g. ["mpv", "--really-quiet"]; []: first found
@@ -606,6 +607,7 @@ notification screen (`N`):
  SOUND ─────────────────────────────────────────────
 ▶ Sound when done               ◂ chime ▸
   Sound for input / errors        doorbell
+  Volume                          60%
  POPUP ─────────────────────────────────────────────
   Desktop popup                   on
   Popup closes after              5 s
@@ -644,6 +646,16 @@ read the file each time.
 * **The player** is the first of `pw-play`, `paplay`, `canberra-gtk-play`,
   `ffplay`, `mpv`, `aplay` in `PATH`, or `[notify] player` (the file is
   appended to its arguments).
+* **Volume** (`volume`, 1-100, default 100) is a percent on the scale of
+  your desktop's volume slider (cubic: 50 is an eighth of the amplitude,
+  about -18 dB), handed to the player in its own terms: `pw-play
+  --volume`, `paplay --volume`, `canberra-gtk-play --volume` (dB), `mpv
+  --volume`, `ffplay -volume`, right after the program (also for those
+  named in `[notify] player`). `aplay` and other players have no volume
+  option agent-swarm knows: they play at full volume, and `doctor` says
+  so. In the TUI, `←`/`→` on the Volume row steps it by 10 (never round
+  from 10 to 100) and plays the done sound at the new level (the input
+  sound when there is no done sound); `Enter` plays it again.
 * **The popup** is `notify-send` (libnotify) with `--expire-time` from
   `timeout_ms`, so any notification daemon (mako, dunst, swaync, GNOME,
   KDE) shows it. Its icon is agent-swarm's logo (the header's `● ● ○`,
