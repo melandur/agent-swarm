@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256">
+  <!-- agent-swarm's logo: the TUI header's "● ● ○" (running green, the
+       logo's orange, idle grey) on a Tokyo Night tile. Rendered to
+       icon.png (rsvg-convert -w 256 -h 256 icon.svg -o icon.png). -->
+  <rect x="8" y="8" width="240" height="240" rx="56" fill="#1a1b26" stroke="#414868" stroke-width="6"/>
+  <circle cx="56" cy="128" r="32" fill="#9ece6a"/>
+  <circle cx="128" cy="128" r="32" fill="#ff9e64"/>
+  <circle cx="200" cy="128" r="27" fill="none" stroke="#787c99" stroke-width="10"/>
+</svg>

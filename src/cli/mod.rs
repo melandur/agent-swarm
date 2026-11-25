@@ -921,21 +921,11 @@ fn cmd_notify(c: NotifyCmd, json: bool) -> Result<ExitCode> {
     let config = Config::load(&paths.config_file())?;
     init_logging(&paths, &config);
     let cfg = &config.notify;
-    let config_dir = &paths.config_dir;
     match c {
         NotifyCmd::Sounds => {
-            let sounds = notify::list_sounds(config_dir);
+            let sounds = notify::list_sounds(&paths);
             if json {
                 print_json(&sounds)?;
-            } else if sounds.is_empty() {
-                println!(
-                    "no sounds found (looked in {})",
-                    notify::sound_dirs(config_dir)
-                        .iter()
-                        .map(|d| d.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
             } else {
                 let w = sounds.iter().map(|s| s.name.len()).max().unwrap_or(0);
                 for s in &sounds {
@@ -951,8 +941,18 @@ fn cmd_notify(c: NotifyCmd, json: bool) -> Result<ExitCode> {
                     } else {
                         format!("  ({})", used.join(", "))
                     };
-                    println!("{:<w$}  {}{used}", s.name, s.path.display());
+                    let from = if s.builtin {
+                        "built in".to_string()
+                    } else {
+                        s.path.display().to_string()
+                    };
+                    println!("{:<w$}  {from}{used}", s.name);
                 }
+                // (on stderr: stdout is one sound per line)
+                eprintln!(
+                    "(your own: .oga, .ogg, .wav, .flac, .opus or .mp3 files in {})",
+                    notify::own_sounds_dir(&paths.config_dir).display()
+                );
             }
         }
         NotifyCmd::Play { sound } => {
@@ -962,9 +962,9 @@ fn cmd_notify(c: NotifyCmd, json: bool) -> Result<ExitCode> {
                 Some(s) => s,
                 None => bail!("no sound given and [notify] sound is not set"),
             };
-            let child = notify::start_sound(cfg, config_dir, &spec).map_err(|e| anyhow!("{e}"))?;
+            let child = notify::start_sound(cfg, &paths, &spec).map_err(|e| anyhow!("{e}"))?;
             let problems = notify::wait(
-                vec![("sound player".into(), child)],
+                vec![(notify::SOUND_PLAYER.into(), child)],
                 notify::DELIVER_TIMEOUT,
             );
             if let Some(p) = problems.first() {
@@ -984,7 +984,7 @@ fn cmd_notify(c: NotifyCmd, json: bool) -> Result<ExitCode> {
                 name: "agent-swarm".into(),
                 text: format!("a test {event} notification"),
             };
-            let s = notify::start(cfg, config_dir, &d);
+            let s = notify::start(cfg, &paths, &d);
             let mut problems = s.problems;
             problems.extend(notify::wait(s.children, notify::DELIVER_TIMEOUT));
             if json {
@@ -1018,7 +1018,7 @@ fn cmd_notify(c: NotifyCmd, json: bool) -> Result<ExitCode> {
                 Duration::from_millis(config.tmux.command_timeout_ms),
             );
             let attached = || tmux.as_deref().is_some_and(|n| notify::attached(&t, n));
-            for p in notify::deliver(cfg, config_dir, attached, &d) {
+            for p in notify::deliver(cfg, &paths, attached, &d) {
                 log::warn!("notify {} for {}: {p}", d.event, d.name);
             }
         }

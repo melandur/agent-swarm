@@ -136,15 +136,19 @@ fn finished_turns_and_prompts_play_and_pop_up_once() {
     let mut lines = f.wait_for(2);
     lines.sort();
     assert_eq!(lines[1], format!("player [{}]", f.sound.display()));
+    // the icon is agent-swarm's logo, written to the data dir
+    let icon = env.data_dir().join("icon.png");
     assert_eq!(
         lines[0],
         format!(
             "notify-send [--app-name=agent-swarm] [--urgency=normal] [--expire-time=2500] \
-             [--icon=dialog-information] \
+             [--icon={}] \
              [--hint=string:x-canonical-private-synchronous:agent-swarm-{id}] [--] \
-             [work/api finished] [Fixed the &lt;parser&gt; &amp; tests.]"
+             [work/api finished] [Fixed the &lt;parser&gt; &amp; tests.]",
+            icon.display()
         )
     );
+    assert!(std::fs::read(&icon).unwrap().starts_with(b"\x89PNG"));
     // the same turn reported twice: once
     hook(&env, &f, "Stop", &id, "{}");
     f.still(2);
@@ -277,7 +281,19 @@ fn the_cli_lists_plays_and_tests() {
         .iter()
         .map(|s| s["name"].as_str().unwrap())
         .collect();
-    assert!(names.contains(&"chime"), "{names:?}");
+    // the bundled ones too, the own chime replacing the bundled one
+    for n in ["chime", "doorbell", "success"] {
+        assert!(names.contains(&n), "{names:?}");
+    }
+    let chime = v.as_array().unwrap().iter().find(|s| s["name"] == "chime");
+    assert_eq!(chime.unwrap()["builtin"], false);
+    let o = run(&["notify", "sounds"]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.lines()
+            .any(|l| l.starts_with("doorbell") && l.ends_with("built in")),
+        "{out}"
+    );
 
     configure(&env, &f.config("desktop = true\n"));
     let o = run(&["notify", "play", "chime"]);
@@ -286,6 +302,12 @@ fn the_cli_lists_plays_and_tests() {
         f.lines(),
         [format!("player [{}]", own.join("chime.oga").display())]
     );
+    // a bundled sound plays from the data dir, written there first
+    let o = run(&["notify", "play", "doorbell"]);
+    assert!(o.status.success(), "{o:?}");
+    let doorbell = env.data_dir().join("sounds/doorbell.oga");
+    assert_eq!(f.lines()[1], format!("player [{}]", doorbell.display()));
+    assert!(std::fs::read(&doorbell).unwrap().starts_with(b"OggS"));
     let o = run(&["notify", "play", "no-such-sound"]);
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("unknown sound 'no-such-sound'"));
@@ -293,7 +315,7 @@ fn the_cli_lists_plays_and_tests() {
     let o = run(&["notify", "test", "--event", "input"]);
     assert!(o.status.success(), "{o:?}");
     let lines = f.lines();
-    assert_eq!(lines.len(), 3, "{lines:#?}");
+    assert_eq!(lines.len(), 4, "{lines:#?}");
     assert!(
         lines
             .iter()

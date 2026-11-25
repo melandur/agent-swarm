@@ -2537,6 +2537,10 @@ fn played(fx: &[Effect]) -> Vec<String> {
         .collect()
 }
 
+fn stopped(fx: &[Effect]) -> bool {
+    fx.contains(&Effect::StopSound)
+}
+
 impl H {
     fn notify_view(&self) -> NotifyView {
         match &self.app.mode {
@@ -2588,7 +2592,8 @@ fn the_notification_screen_opens_moves_and_closes() {
         if !matches!(h.app.mode, Mode::Notify(_)) {
             h.key('N');
         }
-        assert!(h.press(close).is_empty(), "{close}");
+        // closing stops a sound still playing
+        assert_eq!(h.press(close), [Effect::StopSound], "{close}");
         assert_eq!(h.app.mode, Mode::Normal, "{close}");
     }
     assert!(h.app.pending.is_empty());
@@ -2606,9 +2611,11 @@ fn picking_a_sound_plays_it_and_saves_it() {
     h.key('l');
     let fx = h.key('l');
     assert_eq!(played(&fx), ["message"]);
+    assert!(!stopped(&fx), "a new sound stops the old one itself");
     let fx = h.key('l');
     assert_eq!(h.app.notify.sound, "");
     assert!(played(&fx).is_empty(), "none plays nothing");
+    assert!(stopped(&fx), "none stops the sound still playing");
     let fx = h.key('h');
     assert_eq!(played(&fx), ["message"]);
     // Enter plays what is set
@@ -2616,6 +2623,10 @@ fn picking_a_sound_plays_it_and_saves_it() {
     assert_eq!(played(&fx), ["message"]);
     assert!(notify_saves(&fx).is_empty());
     assert_eq!(h.notify_notice(), "playing message");
+    // and on none, Enter is silence too
+    h.key('l');
+    let fx = h.code(KeyCode::Enter);
+    assert!(played(&fx).is_empty() && stopped(&fx));
 }
 
 #[test]
@@ -2633,6 +2644,7 @@ fn the_input_sound_can_follow_the_done_sound() {
     let fx = h.key('l');
     assert_eq!(h.app.notify.input_sound, Some(String::new()));
     assert!(played(&fx).is_empty());
+    assert!(stopped(&fx));
     assert_eq!(notify_saves(&fx), vec![vec![str_edit("input_sound", "")]]);
     let fx = h.key('l');
     assert_eq!(played(&fx), ["bell"]);

@@ -173,7 +173,7 @@ wake_parents = false           # type child events into idle parent Claude sessi
 desktop = false                # a desktop popup (notify-send)...
 timeout_ms = 5000              # ...that closes after this
 sound = ""                     # "" (none), a sound name or a sound file
-# input_sound = "bell"         # needs input / errors; unset: same as `sound`
+# input_sound = "doorbell"     # needs input / errors; unset: same as `sound`
 events = ["done", "input", "error"]
 when_attached = false          # also for a session a terminal is attached to
 player = []                    # e.g. ["mpv", "--really-quiet"]; []: first found
@@ -302,7 +302,7 @@ Running `agent-swarm` without a subcommand opens the [TUI](#the-tui);
 | `doctor [--reset-perf]` | tmux and version, server, claude binary, config validity, problems in `[keys]` (warnings), DB integrity, orphans, how a new tmux server would be started (`launch_as`), which cgroup the running server is in and its `ManagedOOMPreference` (and the `user.oomd_*` xattr when `getfattr` is installed), panes sharing the server's cgroup, one timed **dry** status pass (reports pending changes, writes nothing), sessions waiting to be recovered, deaths in the last 24 h and 7 days grouped by cause, timing aggregates. Read-only: it opens the database read-only (an older schema is read as is, not migrated; an empty file reads as an empty store), never creates it, leaves no `-wal`/`-shm` files next to a cleanly closed store (its read-only connection cannot delete them; afterwards it opens the store once more, reads its header and closes it, which removes them the way SQLite's last connection does, unless another process has the store open) and never persists its own timings (only `--reset-perf` writes). A `[tmux] binary` that does not answer `-V` with `tmux <version>` (in time) fails the tmux check. Exit 1 if a check fails. |
 | `import agent-deck [--from dir\|state.db] [--profile default] [--deck-config f] [--dry-run] [--include-archived] [--accounts-only] [--busy-timeout-ms 3000]` | Import agent-deck sessions. See [Migrating from agent-deck](#migrating-from-agent-deck). |
 | `config path \| show \| init [--force]` | Config helpers. |
-| `notify sounds` | The sound names `[notify] sound` takes, with their files (`--json`). |
+| `notify sounds` | The sound names `[notify] sound` takes: the bundled ones and your own files (`--json`). |
 | `notify play [sound]` | Play a sound (a name or a file; default: `[notify] sound`). |
 | `notify test [--event done\|input\|error]` | Show a notification as `[notify]` is set up (whatever `events` and `when_attached` say). Exit 1 if the sound or popup could not start. |
 | `version`, `completion <shell>` | |
@@ -604,8 +604,8 @@ notification screen (`N`):
 
 ```
  SOUND ─────────────────────────────────────────────
-▶ Sound when done               ◂ complete ▸
-  Sound for input / errors        bell
+▶ Sound when done               ◂ chime ▸
+  Sound for input / errors        doorbell
  POPUP ─────────────────────────────────────────────
   Desktop popup                   on
   Popup closes after              5 s
@@ -617,7 +617,8 @@ notification screen (`N`):
 ```
 
 `↑`/`↓` (`k`/`j`) move, `←`/`→` (`h`/`l`) change the value (a new sound is
-played right away, stopping the one still playing), `Enter`/`Space` plays
+played right away, cutting off the one still playing; stepping to `none`
+stops it), `Enter`/`Space` plays
 the selected sound, flips an on/off setting or steps the timeout, `t` shows
 a test notification for the selected row's event, `Esc` (or `q`, or `N`)
 closes. Every change is saved to `[notify]` in
@@ -625,25 +626,30 @@ closes. Every change is saved to `[notify]` in
 else stay as they were) and applies to every session immediately: hooks
 read the file each time.
 
-* **Sounds** are named after their files: `complete`, `bell`, `message`,
-  `dialog-information`, ... `agent-swarm notify sounds` lists them. They
-  are looked up in `<config dir>/sounds/` first (drop your own `.oga`,
-  `.ogg`, `.wav`, `.flac`, `.opus` or `.mp3` files there; they show up in
-  the TUI too), then in the sound themes of the XDG data directories
-  (`~/.local/share/sounds/<theme>/stereo/`, `/usr/share/sounds/<theme>/stereo/`,
-  freedesktop's first); a name plays the file the listing shows. `sound`
-  may also be a file: a path (`~/sounds/ding.wav`, `/usr/share/...`) or a
-  file name with a sound extension (`ding.wav`); a relative one is taken
-  from the config dir (a hook runs in the session's directory, not yours).
-  `input_sound` (input and errors) follows `sound` unless set; `""` is
-  silence.
+* **Sounds**: agent-swarm comes with its own, original ones (synthesized
+  for it, no third-party audio): `chime`, `ding`, `glass`, `marimba`,
+  `harp`, `success`, `sparkle`, `bubble`, `pop`, `knock`, `doorbell`,
+  `error`. They are built into the binary and written to
+  `<data dir>/sounds/<name>.oga` when played. Your own `.oga`, `.ogg`,
+  `.wav`, `.flac`, `.opus` or `.mp3` files go into `<config dir>/sounds/`
+  and are named after their files (one named like a bundled sound replaces
+  it); they show up in the TUI too. `agent-swarm notify sounds` lists them
+  all. `sound` may also be a file: a path (`~/sounds/ding.wav`,
+  `/usr/share/sounds/...`) or a file name with a sound extension
+  (`ding.wav`); a relative one is taken from the config dir (a hook runs in
+  the session's directory, not yours). `input_sound` (input and errors)
+  follows `sound` unless set; `""` is silence. The bundled sounds are made
+  by `assets/sounds/generate.py` (`assets/sounds/build.sh` regenerates the
+  `.oga` files).
 * **The player** is the first of `pw-play`, `paplay`, `canberra-gtk-play`,
   `ffplay`, `mpv`, `aplay` in `PATH`, or `[notify] player` (the file is
   appended to its arguments).
 * **The popup** is `notify-send` (libnotify) with `--expire-time` from
   `timeout_ms`, so any notification daemon (mako, dunst, swaync, GNOME,
-  KDE) shows it. A daemon may be configured to ignore the timeout. Popups
-  of the same session replace each other where the daemon supports it.
+  KDE) shows it. Its icon is agent-swarm's logo (the header's `● ● ○`,
+  `assets/icon.svg`), written to `<data dir>/icon.png`. A daemon may be
+  configured to ignore the timeout. Popups of the same session replace
+  each other where the daemon supports it.
 * **Not for the session you are looking at.** A session a terminal is
   attached to (`tmux` says `session_attached`) is skipped, unless
   `when_attached = true`.

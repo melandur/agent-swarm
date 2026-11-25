@@ -3513,7 +3513,10 @@ mod reducer_props {
                     Effect::PlaySound(s) => {
                         prop_assert!(!s.is_empty(), "playing no sound");
                     }
-                    Effect::Quit | Effect::RefreshStatus | Effect::TestNotify(_) => {}
+                    Effect::Quit
+                    | Effect::RefreshStatus
+                    | Effect::StopSound
+                    | Effect::TestNotify(_) => {}
                 }
             }
             self.check()

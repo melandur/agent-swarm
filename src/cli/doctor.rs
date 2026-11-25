@@ -525,7 +525,7 @@ fn notify_checks(
             continue;
         };
         sounds = true;
-        match notify::resolve_sound(spec, &paths.config_dir) {
+        match notify::find_sound(spec, paths) {
             Ok(_) => what.push(format!("{label} sound '{spec}'")),
             Err(e) => add(
                 "notify",

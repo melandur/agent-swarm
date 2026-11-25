@@ -10,10 +10,11 @@
 //! `when_attached`), then starts the sound and the popup and waits for both
 //! (bounded).
 //!
-//! Sounds are named like the files of the freedesktop sound theme
-//! (`complete`, `bell`, `message`, ...): [`list_sounds`] finds them in
-//! `<config dir>/sounds/` (your own files, first) and in
-//! `<XDG data dir>/sounds/<theme>/stereo/`. A sound can also be a path.
+//! Sounds are named after their files: [`list_sounds`] finds your own in
+//! `<config dir>/sounds/` and adds the ones agent-swarm comes with
+//! ([`BUNDLED_SOUNDS`], written to `<data dir>/sounds/` when played). A
+//! sound can also be a path. The popup shows agent-swarm's logo
+//! ([`ICON_PNG`], written to `<data dir>/icon.png`).
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -24,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use crate::core::config::{Config, NotifyConfig};
 use crate::core::hook::{DETAIL_TURN_COMPLETE, HookEvent, HookOutcome, KIND_URGENT};
 use crate::core::model::Status;
+use crate::core::paths::Paths;
 use crate::core::tmux::Tmux;
 use crate::core::util;
 
@@ -207,65 +209,48 @@ fn strip_marks(mut l: &str) -> &str {
 /// File types looked at as sounds.
 pub const SOUND_EXTS: [&str; 6] = ["oga", "ogg", "wav", "flac", "opus", "mp3"];
 
-/// A sound found on this system.
+/// `(name, bytes of assets/sounds/<name>.oga)` for each name.
+macro_rules! bundled_sounds {
+    ($($name:literal),* $(,)?) => {
+        [$(($name, include_bytes!(concat!("../../assets/sounds/", $name, ".oga")) as &[u8])),*]
+    };
+}
+
+/// The sounds agent-swarm comes with, by name: original ones, synthesized
+/// for it (`assets/sounds/generate.py`; no third-party audio). Built into
+/// the binary and written to `<data dir>/sounds/<name>.oga` when played.
+pub const BUNDLED_SOUNDS: &[(&str, &[u8])] = &bundled_sounds![
+    "bubble", "chime", "ding", "doorbell", "error", "glass", "harp", "knock", "marimba", "pop",
+    "sparkle", "success",
+];
+
+/// A sound `[notify] sound` can name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Sound {
-    /// What `[notify] sound` names it by (the file name without extension).
+    /// Its name (the file name without extension).
     pub name: String,
+    /// The file played: your own, or where a bundled one is written when
+    /// it is played.
     pub path: PathBuf,
+    /// One of [`BUNDLED_SOUNDS`] (not a file of yours).
+    pub builtin: bool,
 }
 
-/// Where sounds are looked for, in order: `<config dir>/sounds/`, then
-/// `<dir>/sounds/<theme>/stereo/` of each XDG data dir (`$XDG_DATA_HOME`,
-/// then `$XDG_DATA_DIRS`), freedesktop's theme first.
-pub fn sound_dirs(config_dir: &Path) -> Vec<PathBuf> {
-    sound_dirs_with(config_dir, &|k| std::env::var(k).ok())
+/// Where your own sounds go: `<config dir>/sounds/`.
+pub fn own_sounds_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join("sounds")
 }
 
-fn sound_dirs_with(config_dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
-    let get = |k: &str| env(k).filter(|v| !v.is_empty());
-    let mut data_dirs: Vec<PathBuf> = Vec::new();
-    match get("XDG_DATA_HOME").map(PathBuf::from) {
-        Some(d) if d.is_absolute() => data_dirs.push(d),
-        _ => {
-            if let Some(h) = get("HOME") {
-                data_dirs.push(PathBuf::from(h).join(".local/share"));
-            }
-        }
-    }
-    let system = get("XDG_DATA_DIRS").unwrap_or_else(|| "/usr/local/share:/usr/share".into());
-    data_dirs.extend(
-        system
-            .split(':')
-            .map(PathBuf::from)
-            .filter(|d| d.is_absolute()),
-    );
-    let mut out = vec![config_dir.join("sounds")];
-    for d in data_dirs {
-        let root = d.join("sounds");
-        let Ok(rd) = std::fs::read_dir(&root) else {
-            continue;
-        };
-        let mut themes: Vec<String> = rd
-            .filter_map(|e| e.ok())
-            .filter(|e| e.path().join("stereo").is_dir())
-            .filter_map(|e| e.file_name().to_str().map(str::to_string))
-            .collect();
-        themes.sort_by_key(|t| (t != "freedesktop", t.clone()));
-        out.extend(themes.iter().map(|t| root.join(t).join("stereo")));
-    }
-    out.dedup();
-    out
+/// Every sound by name, sorted: the files in `<config dir>/sounds/`, then
+/// the bundled ones (an own file named like one replaces it). Writes
+/// nothing.
+pub fn list_sounds(paths: &Paths) -> Vec<Sound> {
+    list_sounds_in(&paths.config_dir, &paths.data_dir)
 }
 
-/// Every sound in `dirs` by name (the first file of a name wins), sorted
-/// by name.
-pub fn list_sounds_in(dirs: &[PathBuf]) -> Vec<Sound> {
+fn list_sounds_in(config_dir: &Path, data_dir: &Path) -> Vec<Sound> {
     let mut out: Vec<Sound> = Vec::new();
-    for dir in dirs {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            continue;
-        };
+    if let Ok(rd) = std::fs::read_dir(own_sounds_dir(config_dir)) {
         let mut files: Vec<PathBuf> = rd.filter_map(|e| e.ok()).map(|e| e.path()).collect();
         files.sort();
         for path in files {
@@ -282,17 +267,32 @@ pub fn list_sounds_in(dirs: &[PathBuf]) -> Vec<Sound> {
                 out.push(Sound {
                     name: stem.to_string(),
                     path,
+                    builtin: false,
                 });
             }
+        }
+    }
+    for &(name, _) in BUNDLED_SOUNDS {
+        if out.iter().all(|s| s.name != name) {
+            out.push(Sound {
+                name: name.to_string(),
+                path: data_dir.join("sounds").join(format!("{name}.oga")),
+                builtin: true,
+            });
         }
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
-/// The sounds `[notify] sound` can name.
-pub fn list_sounds(config_dir: &Path) -> Vec<Sound> {
-    list_sounds_in(&sound_dirs(config_dir))
+/// `bytes` at `path`, unless the file holds them already. Written to a
+/// temporary file and renamed into place: a player started meanwhile (by
+/// another session's deliverer) never reads half a file.
+fn install(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if std::fs::read(path).is_ok_and(|b| b == bytes) {
+        return Ok(());
+    }
+    util::write_atomic(path, bytes).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
 /// Whether a sound spec is a file rather than a name: a path, or a file
@@ -306,39 +306,61 @@ fn is_path(spec: &str) -> bool {
             .is_some_and(|e| SOUND_EXTS.iter().any(|x| x.eq_ignore_ascii_case(e)))
 }
 
-/// The file a sound spec means: a path (a leading `~` is expanded; a
-/// relative one is taken from the config dir, never from the current
-/// directory, which differs between a hook and a terminal), or a name from
-/// [`list_sounds`] (the very file it lists).
-pub fn resolve_sound(spec: &str, config_dir: &Path) -> Result<PathBuf, String> {
-    resolve_sound_in(
+/// The sound a spec means, without writing anything: a path (a leading `~`
+/// is expanded; a relative one is taken from the config dir, never from
+/// the current directory, which differs between a hook and a terminal), or
+/// a name from [`list_sounds`].
+pub fn find_sound(spec: &str, paths: &Paths) -> Result<Sound, String> {
+    find_sound_in(
         spec,
-        &sound_dirs(config_dir),
-        config_dir,
+        &paths.config_dir,
+        &paths.data_dir,
         util::home_dir().as_deref(),
     )
 }
 
-fn resolve_sound_in(
+fn find_sound_in(
     spec: &str,
-    dirs: &[PathBuf],
     config_dir: &Path,
+    data_dir: &Path,
     home: Option<&Path>,
-) -> Result<PathBuf, String> {
+) -> Result<Sound, String> {
     let spec = spec.trim();
     if is_path(spec) {
         let p = config_dir.join(util::expand_tilde(spec, home));
         return if p.is_file() {
-            Ok(p)
+            Ok(Sound {
+                name: spec.to_string(),
+                path: p,
+                builtin: false,
+            })
         } else {
             Err(format!("sound file {} not found", p.display()))
         };
     }
-    list_sounds_in(dirs)
+    list_sounds_in(config_dir, data_dir)
         .into_iter()
         .find(|s| s.name == spec)
-        .map(|s| s.path)
         .ok_or_else(|| format!("unknown sound '{spec}' (`agent-swarm notify sounds` lists them)"))
+}
+
+/// The file to play for a sound spec ([`find_sound`]); a bundled sound is
+/// written to the data dir first (and rewritten when this build's differs;
+/// a copy that cannot be rewritten is played as it is).
+pub fn resolve_sound(spec: &str, paths: &Paths) -> Result<PathBuf, String> {
+    let sound = find_sound(spec, paths)?;
+    if sound.builtin {
+        if let Some((_, bytes)) = BUNDLED_SOUNDS.iter().find(|(n, _)| *n == sound.name) {
+            if let Err(e) = install(&sound.path, bytes) {
+                // an older build's copy still plays
+                if !sound.path.is_file() {
+                    return Err(e);
+                }
+                log::warn!("notify: {e}; playing the copy there");
+            }
+        }
+    }
+    Ok(sound.path)
 }
 
 /// Players tried in order when `[notify] player` is empty, with the
@@ -390,8 +412,8 @@ fn spawn_error(prog: &str, e: &std::io::Error) -> String {
 }
 
 /// Start playing a sound spec (does not wait).
-pub fn start_sound(cfg: &NotifyConfig, config_dir: &Path, spec: &str) -> Result<Child, String> {
-    let path = resolve_sound(spec, config_dir)?;
+pub fn start_sound(cfg: &NotifyConfig, paths: &Paths, spec: &str) -> Result<Child, String> {
+    let path = resolve_sound(spec, paths)?;
     let mut argv = player(cfg).ok_or_else(|| {
         "no sound player found (install pipewire's pw-play or paplay, or set [notify] player)"
             .to_string()
@@ -404,6 +426,24 @@ pub fn start_sound(cfg: &NotifyConfig, config_dir: &Path, spec: &str) -> Result<
 
 /// The program that shows desktop notifications.
 pub const NOTIFY_SEND: &str = "notify-send";
+
+/// agent-swarm's logo, the header's "● ● ○" (`assets/icon.svg`): the
+/// popup's icon.
+pub const ICON_PNG: &[u8] = include_bytes!("../../assets/icon.png");
+
+/// The popup's icon: the logo, written to `<data dir>/icon.png` (a daemon
+/// takes an icon file, not its bytes); the event's theme icon when it
+/// cannot be written.
+pub fn popup_icon(paths: &Paths, event: NotifyEvent) -> String {
+    let p = paths.data_dir.join("icon.png");
+    match install(&p, ICON_PNG) {
+        Ok(()) => p.to_string_lossy().into_owned(),
+        Err(e) => {
+            log::warn!("notify: {e}");
+            event.icon().to_string()
+        }
+    }
+}
 
 /// Text for a notification body: most notification daemons read it as
 /// markup.
@@ -430,14 +470,15 @@ impl Delivery {
     }
 }
 
-/// The `notify-send` command line for a delivery.
-pub fn popup_argv(cfg: &NotifyConfig, d: &Delivery) -> Vec<String> {
+/// The `notify-send` command line for a delivery, with `icon` (a file or
+/// a theme icon's name).
+pub fn popup_argv(cfg: &NotifyConfig, d: &Delivery, icon: &str) -> Vec<String> {
     vec![
         NOTIFY_SEND.to_string(),
         "--app-name=agent-swarm".to_string(),
         "--urgency=normal".to_string(),
         format!("--expire-time={}", cfg.timeout_ms),
-        format!("--icon={}", d.event.icon()),
+        format!("--icon={icon}"),
         // daemons that know the hint replace the previous popup of the
         // same session instead of stacking them
         format!(
@@ -457,17 +498,29 @@ pub struct Started {
     pub problems: Vec<String>,
 }
 
+/// What [`wait`] calls the sound player.
+pub const SOUND_PLAYER: &str = "sound player";
+
+impl Started {
+    /// Take the sound player out of the children (the TUI keeps it, to
+    /// stop it when the next sound plays).
+    pub fn take_sound(&mut self) -> Option<Child> {
+        let i = self.children.iter().position(|(w, _)| w == SOUND_PLAYER)?;
+        Some(self.children.remove(i).1)
+    }
+}
+
 /// Start the sound and the popup `cfg` asks for (does not wait for them).
-pub fn start(cfg: &NotifyConfig, config_dir: &Path, d: &Delivery) -> Started {
+pub fn start(cfg: &NotifyConfig, paths: &Paths, d: &Delivery) -> Started {
     let mut s = Started::default();
     if let Some(spec) = cfg.sound_for(d.event) {
-        match start_sound(cfg, config_dir, spec) {
-            Ok(c) => s.children.push(("sound player".into(), c)),
+        match start_sound(cfg, paths, spec) {
+            Ok(c) => s.children.push((SOUND_PLAYER.into(), c)),
             Err(e) => s.problems.push(e),
         }
     }
     if cfg.desktop {
-        match spawn_quiet(&popup_argv(cfg, d)) {
+        match spawn_quiet(&popup_argv(cfg, d, &popup_icon(paths, d.event))) {
             Ok(c) => s.children.push((NOTIFY_SEND.into(), c)),
             Err(e) => s.problems.push(spawn_error(NOTIFY_SEND, &e)),
         }
@@ -531,7 +584,7 @@ pub fn reap(children: Vec<(String, Child)>) {
 /// waited for. Returns the problems.
 pub fn deliver(
     cfg: &NotifyConfig,
-    config_dir: &Path,
+    paths: &Paths,
     attached: impl FnOnce() -> bool,
     d: &Delivery,
 ) -> Vec<String> {
@@ -546,7 +599,7 @@ pub fn deliver(
         );
         return Vec::new();
     }
-    let s = start(cfg, config_dir, d);
+    let s = start(cfg, paths, d);
     let mut problems = s.problems;
     problems.extend(wait(s.children, DELIVER_TIMEOUT));
     problems
@@ -827,83 +880,162 @@ mod tests {
     }
 
     #[test]
-    fn sounds_are_found_by_name_own_ones_first() {
+    fn sounds_are_own_files_and_the_bundled_ones() {
         let t = tempfile::tempdir().unwrap();
-        let cfg = t.path().join("config");
+        let paths = Paths::under(t.path());
+        let (cfg, data) = (&paths.config_dir, &paths.data_dir);
         let home = t.path().join("home");
-        let sys = t.path().join("sys");
         touch(&cfg.join("sounds/mine.wav"));
-        touch(&cfg.join("sounds/bell.ogg"));
+        touch(&cfg.join("sounds/chime.ogg"));
         touch(&cfg.join("sounds/notes.txt"));
-        touch(&sys.join("sounds/freedesktop/stereo/bell.oga"));
-        touch(&sys.join("sounds/freedesktop/stereo/complete.oga"));
-        touch(&sys.join("sounds/alpha/stereo/complete.wav"));
-        touch(&sys.join("sounds/alpha/stereo/zing.flac"));
-        touch(&sys.join("sounds/alsa/Front_Center.wav"));
-        let env = |k: &str| match k {
-            "HOME" => Some(home.to_string_lossy().into_owned()),
-            "XDG_DATA_DIRS" => Some(format!("relative:{}", sys.display())),
-            _ => None,
-        };
-        let dirs = sound_dirs_with(&cfg, &env);
+        let sounds = list_sounds_in(cfg, data);
+        let mut names: Vec<&str> = BUNDLED_SOUNDS.iter().map(|(n, _)| *n).collect();
+        names.push("mine");
+        names.sort_unstable();
         assert_eq!(
-            dirs,
-            vec![
-                cfg.join("sounds"),
-                sys.join("sounds/freedesktop/stereo"),
-                sys.join("sounds/alpha/stereo"),
-            ]
+            sounds.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            names
         );
-        let sounds = list_sounds_in(&dirs);
-        let names: Vec<&str> = sounds.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["bell", "complete", "mine", "zing"]);
-        // the config dir's own file wins; freedesktop beats other themes
-        assert_eq!(sounds[0].path, cfg.join("sounds/bell.ogg"));
-        assert_eq!(
-            sounds[1].path,
-            sys.join("sounds/freedesktop/stereo/complete.oga")
-        );
+        // an own file replaces a bundled sound of its name
+        let chime = sounds.iter().find(|s| s.name == "chime").unwrap();
+        assert_eq!(chime.path, cfg.join("sounds/chime.ogg"));
+        assert!(!chime.builtin);
+        let ding = sounds.iter().find(|s| s.name == "ding").unwrap();
+        assert_eq!(ding.path, data.join("sounds/ding.oga"));
+        assert!(ding.builtin);
+        // listing writes nothing
+        assert!(!data.exists());
 
-        assert_eq!(
-            resolve_sound_in("complete", &dirs, &cfg, Some(&home)).unwrap(),
-            sys.join("sounds/freedesktop/stereo/complete.oga")
-        );
-        let err = resolve_sound_in("nope", &dirs, &cfg, Some(&home)).unwrap_err();
+        let err = find_sound_in("nope", cfg, data, Some(&home)).unwrap_err();
         assert!(err.contains("unknown sound 'nope'"), "{err}");
         // paths, with ~
         touch(&home.join("ding.wav"));
         assert_eq!(
-            resolve_sound_in("~/ding.wav", &dirs, &cfg, Some(&home)).unwrap(),
+            find_sound_in("~/ding.wav", cfg, data, Some(&home))
+                .unwrap()
+                .path,
             home.join("ding.wav")
         );
-        let err = resolve_sound_in("/no/such.wav", &dirs, &cfg, Some(&home)).unwrap_err();
+        let err = find_sound_in("/no/such.wav", cfg, data, Some(&home)).unwrap_err();
         assert!(err.contains("not found"), "{err}");
         // a relative path is the config dir's, whatever the cwd; so is a
         // file name with a sound extension
         assert_eq!(
-            resolve_sound_in("sounds/mine.wav", &dirs, &cfg, Some(&home)).unwrap(),
+            find_sound_in("sounds/mine.wav", cfg, data, Some(&home))
+                .unwrap()
+                .path,
             cfg.join("sounds/mine.wav")
         );
         touch(&cfg.join("ding.WAV"));
         assert_eq!(
-            resolve_sound_in("ding.WAV", &dirs, &cfg, Some(&home)).unwrap(),
+            find_sound_in("ding.WAV", cfg, data, Some(&home))
+                .unwrap()
+                .path,
             cfg.join("ding.WAV")
         );
-        let err = resolve_sound_in("mine.wav", &dirs, &cfg, Some(&home)).unwrap_err();
+        let err = find_sound_in("mine.wav", cfg, data, Some(&home)).unwrap_err();
         assert!(err.contains("not found"), "{err}");
-        // a name plays the file the listing shows, also when one directory
-        // has it in two formats
-        touch(&sys.join("sounds/freedesktop/stereo/complete.flac"));
-        let listed = list_sounds_in(&dirs)
-            .into_iter()
-            .find(|s| s.name == "complete")
+    }
+
+    #[test]
+    fn a_bundled_sound_is_written_when_played_and_kept_current() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths::under(t.path());
+        let (name, bytes) = BUNDLED_SOUNDS[0];
+        let p = resolve_sound(name, &paths).unwrap();
+        assert_eq!(p, paths.data_dir.join(format!("sounds/{name}.oga")));
+        assert_eq!(std::fs::read(&p).unwrap(), bytes);
+        // a stale or damaged copy is replaced
+        std::fs::write(&p, b"old").unwrap();
+        assert_eq!(resolve_sound(name, &paths).unwrap(), p);
+        assert_eq!(std::fs::read(&p).unwrap(), bytes);
+        // every bundled sound is a real Ogg file
+        for (n, b) in BUNDLED_SOUNDS {
+            assert!(b.starts_with(b"OggS") && b.len() > 1000, "{n}");
+        }
+    }
+
+    #[test]
+    fn a_bundled_sound_that_cannot_be_rewritten_plays_its_old_copy() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths::under(t.path());
+        let (name, _) = BUNDLED_SOUNDS[0];
+        let p = paths.data_dir.join(format!("sounds/{name}.oga"));
+        touch(&p);
+        // the directory is read-only: the stale copy stays and plays
+        let dir = p.parent().unwrap();
+        let ro = |mode| {
+            std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(mode))
+                .unwrap()
+        };
+        ro(0o500);
+        let got = resolve_sound(name, &paths);
+        ro(0o700);
+        if std::fs::read(&p).unwrap() == b"x" {
+            assert_eq!(got.unwrap(), p);
+        } // (else: running as root, the write went through)
+        // nothing there and nothing writable: an error
+        let file = t.path().join("file");
+        touch(&file);
+        let err = resolve_sound(name, &Paths::under(&file)).unwrap_err();
+        assert!(err.contains("cannot write"), "{err}");
+    }
+
+    #[test]
+    fn the_bundled_sounds_are_the_files_in_assets() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/sounds");
+        let mut files: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
-            .path;
-        assert_eq!(listed, sys.join("sounds/freedesktop/stereo/complete.flac"));
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "oga"))
+            .map(|p| p.file_stem().unwrap().to_string_lossy().into_owned())
+            .collect();
+        files.sort();
+        let mut names: Vec<&str> = BUNDLED_SOUNDS.iter().map(|(n, _)| *n).collect();
+        names.sort_unstable();
         assert_eq!(
-            resolve_sound_in("complete", &dirs, &cfg, Some(&home)).unwrap(),
-            listed
+            files, names,
+            "assets/sounds/*.oga and BUNDLED_SOUNDS differ"
         );
+    }
+
+    #[test]
+    fn the_sound_player_can_be_taken_out() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths::under(t.path());
+        let cfg = NotifyConfig {
+            sound: BUNDLED_SOUNDS[0].0.into(),
+            player: vec!["/bin/true".into()],
+            ..NotifyConfig::default()
+        };
+        let d = Delivery {
+            event: NotifyEvent::Done,
+            session_id: "sid".into(),
+            name: "api".into(),
+            text: "x".into(),
+        };
+        let mut s = start(&cfg, &paths, &d);
+        assert!(s.problems.is_empty(), "{:?}", s.problems);
+        let mut c = s.take_sound().expect("the sound player");
+        assert!(c.wait().unwrap().success());
+        assert!(s.children.is_empty());
+        assert!(s.take_sound().is_none());
+    }
+
+    #[test]
+    fn the_popup_icon_is_the_logo() {
+        let t = tempfile::tempdir().unwrap();
+        let paths = Paths::under(t.path());
+        let icon = popup_icon(&paths, NotifyEvent::Done);
+        assert_eq!(icon, paths.data_dir.join("icon.png").to_string_lossy());
+        assert_eq!(std::fs::read(&icon).unwrap(), ICON_PNG);
+        assert!(ICON_PNG.starts_with(b"\x89PNG"));
+        // no data dir to write to: the theme's icon
+        let file = t.path().join("file");
+        touch(&file);
+        let broken = Paths::under(&file);
+        assert_eq!(popup_icon(&broken, NotifyEvent::Error), "dialog-error");
     }
 
     #[test]
@@ -924,21 +1056,6 @@ mod tests {
         ] {
             assert_eq!(first_line(msg).unwrap_or_default(), want, "{msg:?}");
         }
-    }
-
-    #[test]
-    fn xdg_data_home_replaces_the_home_default() {
-        let t = tempfile::tempdir().unwrap();
-        let data = t.path().join("data");
-        touch(&data.join("sounds/x/stereo/a.oga"));
-        let env = |k: &str| match k {
-            "XDG_DATA_HOME" => Some(data.to_string_lossy().into_owned()),
-            "XDG_DATA_DIRS" => Some(String::new()),
-            "HOME" => Some("/nonexistent-home".into()),
-            _ => None,
-        };
-        let dirs = sound_dirs_with(Path::new("/nonexistent-config"), &env);
-        assert!(dirs.contains(&data.join("sounds/x/stereo")), "{dirs:?}");
     }
 
     #[test]
@@ -975,13 +1092,13 @@ mod tests {
             text: "use <b> & co".into(),
         };
         assert_eq!(
-            popup_argv(&cfg, &d),
+            popup_argv(&cfg, &d, "/data/icon.png"),
             [
                 "notify-send",
                 "--app-name=agent-swarm",
                 "--urgency=normal",
                 "--expire-time=3000",
-                "--icon=dialog-question",
+                "--icon=/data/icon.png",
                 "--hint=string:x-canonical-private-synchronous:agent-swarm-sid",
                 "--",
                 "work/-api needs input",
@@ -1050,15 +1167,16 @@ mod tests {
             text: "done".into(),
         };
         let played = || std::fs::read_to_string(&out).unwrap_or_default();
-        assert!(deliver(&cfg, t.path(), || true, &d).is_empty());
+        let paths = Paths::under(t.path());
+        assert!(deliver(&cfg, &paths, || true, &d).is_empty());
         assert_eq!(played(), "");
-        assert!(deliver(&cfg, t.path(), || false, &d).is_empty());
+        assert!(deliver(&cfg, &paths, || false, &d).is_empty());
         assert_eq!(played(), format!("{}\n", sound.display()));
         cfg.when_attached = true;
-        assert!(deliver(&cfg, t.path(), || true, &d).is_empty());
+        assert!(deliver(&cfg, &paths, || true, &d).is_empty());
         assert_eq!(played().lines().count(), 2);
         cfg.events = vec![NotifyEvent::Input];
-        assert!(deliver(&cfg, t.path(), || false, &d).is_empty());
+        assert!(deliver(&cfg, &paths, || false, &d).is_empty());
         assert_eq!(played().lines().count(), 2);
     }
 
@@ -1076,7 +1194,7 @@ mod tests {
             name: "api".into(),
             text: "x".into(),
         };
-        let p = deliver(&cfg, t.path(), || false, &d);
+        let p = deliver(&cfg, &Paths::under(t.path()), || false, &d);
         assert_eq!(p.len(), 1);
         assert!(p[0].contains("unknown sound"), "{p:?}");
         let sound = t.path().join("s.wav");
@@ -1086,14 +1204,14 @@ mod tests {
             player: vec!["/bin/false".into()],
             ..NotifyConfig::default()
         };
-        let p = deliver(&cfg, t.path(), || false, &d);
+        let p = deliver(&cfg, &Paths::under(t.path()), || false, &d);
         assert_eq!(p.len(), 1);
         assert!(p[0].contains("sound player failed"), "{p:?}");
         let cfg = NotifyConfig {
             player: vec!["/no/such/player".into()],
             ..cfg
         };
-        let p = deliver(&cfg, t.path(), || false, &d);
+        let p = deliver(&cfg, &Paths::under(t.path()), || false, &d);
         assert!(p[0].contains("/no/such/player not found"), "{p:?}");
     }
 }

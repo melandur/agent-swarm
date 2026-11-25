@@ -327,8 +327,11 @@ pub enum Effect {
     /// runtime answers with [`Msg::NotifySaved`]).
     SaveNotify(Vec<TableEdit>),
     /// Play this sound (a name or a file) with the current `[notify]`
-    /// player; answered with [`Msg::NotifyTried`].
+    /// player, stopping the one playing; answered with
+    /// [`Msg::NotifyTried`].
     PlaySound(String),
+    /// Stop the sound playing (a [`Effect::PlaySound`]'s, a test's) now.
+    StopSound,
     /// Show a test notification for this event the way the current
     /// `[notify]` says; answered with [`Msg::NotifyTried`].
     TestNotify(NotifyEvent),
@@ -2132,6 +2135,8 @@ impl App {
         let row = v.row();
         let is = |names: &[&str]| keys::matches_any(key, names);
         if is(&["esc", "q"]) || self.keymap.lookup(Scope::List, key) == Some(Cmd::Notify) {
+            // a sound still playing goes with the screen
+            fx.push(Effect::StopSound);
             return;
         }
         if is(&["up", "k", "ctrl+p"]) {
@@ -2238,10 +2243,11 @@ impl App {
                 }
                 let label = Self::notify_sound_label(next.as_deref());
                 v.notice = Some((format!("{}: {label}", row.label()), Level::Ok));
-                // what it sounds like now
-                if let Some(spec) = self.notify.sound_for(row.event()) {
-                    fx.push(Effect::PlaySound(spec.to_string()));
-                }
+                // what it sounds like now: the new sound, or silence
+                fx.push(match self.notify.sound_for(row.event()) {
+                    Some(spec) => Effect::PlaySound(spec.to_string()),
+                    None => Effect::StopSound,
+                });
             }
             NotifyRow::Timeout => {
                 let t = self.notify_timeouts();
@@ -2284,6 +2290,7 @@ impl App {
                 v.notice = Some((format!("playing {spec}"), Level::Info));
             }
             None => {
+                fx.push(Effect::StopSound);
                 v.notice = Some(("no sound set: ←/→ picks one".into(), Level::Info));
             }
         }

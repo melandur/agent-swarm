@@ -786,6 +786,15 @@ fn attach(term: &mut Term, ctx: &Context, w: &Workers, id: &str) -> Result<Resul
     Ok(r)
 }
 
+/// Stop the sound the notification screen plays, at once (the player is
+/// killed: its stream goes with it) and reap it.
+fn stop_sound(playing: &mut Option<std::process::Child>) {
+    if let Some(mut c) = playing.take() {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+}
+
 fn event_loop(
     app: &mut App,
     term: &mut Term,
@@ -847,7 +856,10 @@ fn event_loop(
         }
         while let Some(fx) = queue.pop_front() {
             match fx {
-                Effect::Quit => return Ok(()),
+                Effect::Quit => {
+                    stop_sound(&mut preview_sound);
+                    return Ok(());
+                }
                 Effect::RefreshStatus => {
                     let _ = w.status.send(StatusCtl::Refresh);
                 }
@@ -889,26 +901,20 @@ fn event_loop(
                     queue.extend(app.update(Msg::NotifySaved { edits, result }, Now::current()));
                 }
                 Effect::PlaySound(spec) => {
-                    // Started, not waited for; the previous preview stops
-                    // (and is reaped) first.
-                    if let Some(mut old) = preview_sound.take() {
-                        let _ = old.kill();
-                        let _ = old.wait();
-                    }
-                    let problems = match crate::core::notify::start_sound(
-                        &app.notify,
-                        &ctx.paths.config_dir,
-                        &spec,
-                    ) {
-                        Ok(child) => {
-                            preview_sound = Some(child);
-                            Vec::new()
-                        }
-                        Err(e) => vec![e],
-                    };
+                    // Started, not waited for; the previous one stops first.
+                    stop_sound(&mut preview_sound);
+                    let problems =
+                        match crate::core::notify::start_sound(&app.notify, &ctx.paths, &spec) {
+                            Ok(child) => {
+                                preview_sound = Some(child);
+                                Vec::new()
+                            }
+                            Err(e) => vec![e],
+                        };
                     let what = format!("playing {spec}");
                     queue.extend(app.update(Msg::NotifyTried { what, problems }, Now::current()));
                 }
+                Effect::StopSound => stop_sound(&mut preview_sound),
                 Effect::TestNotify(event) => {
                     let d = crate::core::notify::Delivery {
                         event,
@@ -916,7 +922,10 @@ fn event_loop(
                         name: "agent-swarm".into(),
                         text: format!("a test {event} notification"),
                     };
-                    let s = crate::core::notify::start(&app.notify, &ctx.paths.config_dir, &d);
+                    // its sound is the screen's one playing sound too
+                    stop_sound(&mut preview_sound);
+                    let mut s = crate::core::notify::start(&app.notify, &ctx.paths, &d);
+                    preview_sound = s.take_sound();
                     crate::core::notify::reap(s.children);
                     let what = format!("test {event}");
                     queue.extend(app.update(
@@ -951,7 +960,7 @@ pub fn run(ctx: Context, opts: TuiOptions) -> Result<Option<i32>> {
     }
     let mut settings = Settings::from_config(&ctx.config);
     settings.scope_group = opts.group.clone();
-    settings.sounds = crate::core::notify::list_sounds(&ctx.paths.config_dir)
+    settings.sounds = crate::core::notify::list_sounds(&ctx.paths)
         .into_iter()
         .map(|s| s.name)
         .collect();
