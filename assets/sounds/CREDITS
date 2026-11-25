@@ -1,0 +1,21 @@
+agent-swarm's bundled notification sounds
+==========================================
+
+bubble chime ding doorbell error glass harp knock marimba pop sparkle success
+    agent-swarm's own, synthesized by generate.py (encoded by build.sh).
+
+alarmed beeper belligerent calm chord chord2 chord2-rev cloud doorbell2
+enharpment flit-flute glass2 glisten glitch information-bell
+information-block jinja jinja2 koto modular newsflash newsflash-bright
+pizzabox polite ponderous reverie sharp sonar taptap tech unphased unstrung
+wahsup whistleronic whistleronic-down woodblock
+    "Notifications" by Aarni Koskela (akx)
+    https://github.com/akx/Notifications
+    commit db184d33834a94028b6600d155d312ce7b704e8d, OGG/
+    Dual-licensed by the author, CC0 or CC BY 3.0 at the user's choice;
+    used here under CC0 (https://creativecommons.org/publicdomain/zero/1.0/),
+    credited because the author asks for it.
+    Changes: renamed (lowercase, "_" -> "-"; Doorbell -> doorbell2,
+    Glass -> glass2, as doorbell and glass are taken), the level changed to
+    match the synthesized sounds (level.py), re-encoded. akx.sh does all
+    of it.

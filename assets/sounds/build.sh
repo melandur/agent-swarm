@@ -1,7 +1,8 @@
 #!/bin/sh
-# Regenerate the bundled notification sounds (assets/sounds/*.oga) from
-# generate.py: synthesize the WAVs, encode them to Ogg Vorbis. Needs
-# python3 and ffmpeg (with libvorbis). Usage: assets/sounds/build.sh [name...]
+# Regenerate the synthesized notification sounds (assets/sounds/*.oga) from
+# generate.py (akx.sh makes the others): synthesize the WAVs, encode them to
+# Ogg Vorbis. Needs python3 and ffmpeg (with libvorbis).
+# Usage: assets/sounds/build.sh [name...]
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d)

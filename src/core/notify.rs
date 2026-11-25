@@ -216,12 +216,62 @@ macro_rules! bundled_sounds {
     };
 }
 
-/// The sounds agent-swarm comes with, by name: original ones, synthesized
-/// for it (`assets/sounds/generate.py`; no third-party audio). Built into
-/// the binary and written to `<data dir>/sounds/<name>.oga` when played.
+/// The sounds agent-swarm comes with, by name: its own, synthesized for it
+/// (`assets/sounds/generate.py`: bubble, chime, ding, doorbell, error,
+/// glass, harp, knock, marimba, pop, sparkle, success), and Aarni
+/// Koskela's notification tones from akx/Notifications (CC0; imported and
+/// levelled to match by `assets/sounds/akx.sh`, see `assets/sounds/CREDITS`).
+/// Built into the binary and written to `<data dir>/sounds/<name>.oga`
+/// when played.
 pub const BUNDLED_SOUNDS: &[(&str, &[u8])] = &bundled_sounds![
-    "bubble", "chime", "ding", "doorbell", "error", "glass", "harp", "knock", "marimba", "pop",
-    "sparkle", "success",
+    "alarmed",
+    "beeper",
+    "belligerent",
+    "bubble",
+    "calm",
+    "chime",
+    "chord",
+    "chord2",
+    "chord2-rev",
+    "cloud",
+    "ding",
+    "doorbell",
+    "doorbell2",
+    "enharpment",
+    "error",
+    "flit-flute",
+    "glass",
+    "glass2",
+    "glisten",
+    "glitch",
+    "harp",
+    "information-bell",
+    "information-block",
+    "jinja",
+    "jinja2",
+    "knock",
+    "koto",
+    "marimba",
+    "modular",
+    "newsflash",
+    "newsflash-bright",
+    "pizzabox",
+    "polite",
+    "ponderous",
+    "pop",
+    "reverie",
+    "sharp",
+    "sonar",
+    "sparkle",
+    "success",
+    "taptap",
+    "tech",
+    "unphased",
+    "unstrung",
+    "wahsup",
+    "whistleronic",
+    "whistleronic-down",
+    "woodblock",
 ];
 
 /// A sound `[notify] sound` can name.

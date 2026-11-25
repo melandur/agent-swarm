@@ -628,10 +628,16 @@ closes. Every change is saved to `[notify]` in
 else stay as they were) and applies to every session immediately: hooks
 read the file each time.
 
-* **Sounds**: agent-swarm comes with its own, original ones (synthesized
-  for it, no third-party audio): `chime`, `ding`, `glass`, `marimba`,
-  `harp`, `success`, `sparkle`, `bubble`, `pop`, `knock`, `doorbell`,
-  `error`. They are built into the binary and written to
+* **Sounds**: agent-swarm comes with 48. Twelve are its own, synthesized
+  for it: `chime`, `ding`, `glass`, `marimba`, `harp`, `success`,
+  `sparkle`, `bubble`, `pop`, `knock`, `doorbell`, `error`. The other 36
+  are Aarni Koskela's notification tones from
+  [akx/Notifications](https://github.com/akx/Notifications) (CC0), at the
+  same level as the synthesized ones: `polite`, `chord`, `calm`, `cloud`,
+  `koto`, `sonar`, `woodblock`, ... (`agent-swarm notify sounds` lists
+  them all; akx's `Doorbell` and `Glass` are `doorbell2` and `glass2`
+  here; see `assets/sounds/CREDITS`). Some of them are long (`reverie`
+  11 s, `jinja` 6 s). They are built into the binary and written to
   `<data dir>/sounds/<name>.oga` when played. Your own `.oga`, `.ogg`,
   `.wav`, `.flac`, `.opus` or `.mp3` files go into `<config dir>/sounds/`
   and are named after their files (one named like a bundled sound replaces
@@ -640,9 +646,9 @@ read the file each time.
   `/usr/share/sounds/...`) or a file name with a sound extension
   (`ding.wav`); a relative one is taken from the config dir (a hook runs in
   the session's directory, not yours). `input_sound` (input and errors)
-  follows `sound` unless set; `""` is silence. The bundled sounds are made
-  by `assets/sounds/generate.py` (`assets/sounds/build.sh` regenerates the
-  `.oga` files).
+  follows `sound` unless set; `""` is silence. The synthesized sounds are
+  made by `assets/sounds/generate.py` (`assets/sounds/build.sh` regenerates
+  their `.oga` files); `assets/sounds/akx.sh` re-imports the akx ones.
 * **The player** is the first of `pw-play`, `paplay`, `canberra-gtk-play`,
   `ffplay`, `mpv`, `aplay` in `PATH`, or `[notify] player` (the file is
   appended to its arguments).
