@@ -196,8 +196,6 @@ pub struct Palette {
     pub key: Style,
     /// A key cap.
     pub key_chip: Style,
-    /// A key cap in the selection bar.
-    pub key_chip_in_bar: Style,
     /// The selection marker.
     pub marker: Style,
     /// The selection bar (what is in it keeps only bold and italic).
@@ -313,7 +311,6 @@ pub static TERMINAL: Palette = {
         scope: fg(Color::Cyan),
         key: bold(Color::Blue),
         key_chip: bold(Color::Blue).add_modifier(Modifier::REVERSED),
-        key_chip_in_bar: bold(Color::Blue).add_modifier(Modifier::REVERSED),
         marker: bold(Color::Blue),
         bar: plain.add_modifier(Modifier::REVERSED),
         chip_text: None,
@@ -384,7 +381,6 @@ pub static AGENT_DECK: Palette = {
         scope: bold(PURPLE),
         key: bold(ACCENT),
         key_chip: bold(BG).bg(ACCENT),
-        key_chip_in_bar: bold(ACCENT).bg(SURFACE_DARK),
         marker: bold(ACCENT),
         bar: Style::new().fg(BG).bg(ACCENT),
         chip_text: Some(BG),
@@ -724,14 +720,9 @@ pub fn key() -> Style {
     palette().key
 }
 
-/// A key cap in the footer and in action lists.
+/// A key cap in the footer and in the popups' hint lines.
 pub fn key_chip() -> Style {
     palette().key_chip
-}
-
-/// A key cap on the selection bar (keybinding screen).
-pub fn key_chip_in_bar() -> Style {
-    palette().key_chip_in_bar
 }
 
 /// A label chip in colour `c`: filled with `c` (in the terminal theme by
@@ -858,7 +849,6 @@ pub(crate) fn colours(p: &Palette) -> Vec<Color> {
         scope,
         key,
         key_chip,
-        key_chip_in_bar,
         marker,
         bar,
         chip_text,
@@ -905,7 +895,6 @@ pub(crate) fn colours(p: &Palette) -> Vec<Color> {
         *scope,
         *key,
         *key_chip,
-        *key_chip_in_bar,
         *marker,
         *bar,
         *chip_fill,

@@ -2885,16 +2885,33 @@ fn agent_deck_selection_chips_and_names() {
     let waiting = cells_of(&buf, 1, " ◉ waiting 1 ");
     assert!(waiting.iter().all(|c| (c.fg, c.bg) == (BG, YELLOW)));
     assert!(cells_of(&buf, 1, " All 5 ").iter().all(|c| c.bg == SURFACE));
-    // the keybinding screen: a purple frame on the surface, a key cap on
-    // the selection bar stands out from it
+    // the keybinding screen: a purple frame on the surface; the keys are
+    // no key caps: bold in the selection bar, in the accent elsewhere
     key(&mut app, KeyCode::Esc);
     key(&mut app, KeyCode::Char('?'));
     let buf = draw(&app, 120, 35);
     let r = popup_rect(&buf).unwrap();
     assert_eq!((buf[(r.x, r.y)].fg, buf[(r.x, r.y)].bg), (PURPLE, SURFACE));
     let y = row_of(&buf, "▶ Move down");
-    let cap = cells_of(&buf, y, " j ");
-    assert!(cap.iter().all(|c| (c.fg, c.bg) == (ACCENT, SURFACE_DARK)));
+    let keys = cells_of(&buf, y, "j ↓ ^n");
+    assert!(
+        keys.iter().all(|c| (c.fg, c.bg) == (BG, ACCENT)),
+        "{keys:?}"
+    );
+    assert!(
+        keys.iter()
+            .filter(|c| c.symbol() != " ")
+            .all(|c| c.modifier.contains(Modifier::BOLD)),
+        "{keys:?}"
+    );
+    let keys = cells_of(&buf, row_of(&buf, "Move up"), "k ↑ ^p");
+    assert!(keys.iter().all(|c| c.bg == SURFACE), "{keys:?}");
+    assert!(
+        keys.iter()
+            .filter(|c| c.symbol() != " ")
+            .all(|c| c.fg == ACCENT && c.modifier.contains(Modifier::BOLD)),
+        "{keys:?}"
+    );
     assert!(
         cells_of(&buf, y, "Move down")
             .iter()
@@ -3660,8 +3677,10 @@ fn dialog_fields_are_filled_and_one_is_focused() {
 }
 
 /// The keybinding screen: the selected action is a selection bar across
-/// the popup like the list's; waiting for a key and asking a question
-/// fill the prompt line; the section headings are filled.
+/// the popup like the list's, its keys in it as plain text; the actions'
+/// keys are no key caps (only the hint line has them); waiting for a key
+/// and asking a question fill the prompt line; the section headings are
+/// filled.
 #[test]
 fn the_keys_screen_has_a_selection_bar_and_a_filled_prompt() {
     for theme in Theme::ALL {
@@ -3677,18 +3696,32 @@ fn the_keys_screen_has_a_selection_bar_and_a_filled_prompt() {
             let c = popup_content(r, false);
             let _palette = theme::apply(theme);
             let bar = theme::in_bar(theme::text());
-            let cap = theme::key_chip_in_bar();
             let y = (c.y..c.y + c.height)
                 .find(|y| buf[(c.x, *y)].symbol() == "▶")
                 .unwrap_or_else(|| panic!("no selected row: {at}"));
             assert!(text(&buf)[usize::from(y)].contains("Go to the t"), "{at}");
+            // the whole row in the bar, its keys ("g", "Home") bold in it
             for x in c.x + 1..c.x + c.width {
                 let cell = &buf[(x, y)];
-                let in_bar = |s: ratatui::style::Style| {
-                    cell.bg == s.bg.unwrap_or(Color::Reset)
-                        && cell.modifier.contains(s.add_modifier)
-                };
-                assert!(in_bar(bar) || in_bar(cap), "{x}: {at}");
+                assert_eq!(cell.fg, bar.fg.unwrap_or(Color::Reset), "{x}: {at}");
+                assert_eq!(cell.bg, bar.bg.unwrap_or(Color::Reset), "{x}: {at}");
+                assert!(cell.modifier.contains(bar.add_modifier), "{x}: {at}");
+            }
+            let line = &text(&buf)[usize::from(y)];
+            let g = u16::try_from(width(&line[..line.find(" g ").unwrap()]) + 1).unwrap();
+            assert!(buf[(g, y)].modifier.contains(Modifier::BOLD), "{at}");
+            // the keys are no key caps: none above the hint line (the
+            // selection bar is left out, checked above: agent-deck's bar
+            // with bold text in it looks like a key cap)
+            let hints_y = (c.y..c.y + c.height)
+                .rev()
+                .find(|yy| (c.x..c.x + c.width).any(|x| is_cap(&app, &buf[(x, *yy)])))
+                .unwrap_or_else(|| panic!("no hint chips: {at}"));
+            assert!(text(&buf)[usize::from(hints_y)].contains("move"), "{at}");
+            for yy in (c.y..hints_y).filter(|yy| *yy != y) {
+                for x in c.x..c.x + c.width {
+                    assert!(!is_cap(&app, &buf[(x, yy)]), "a key cap at {x},{yy}: {at}");
+                }
             }
             // the headings are filled chips (scrolled away when short)
             let heading = (c.y..c.y + c.height)

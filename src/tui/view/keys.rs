@@ -173,39 +173,33 @@ fn action_row(
     );
     s.push(" ", bar(theme::text()));
     s.push(fit(cmd.label(), label_w), bar(theme::text()));
-    s.push("  ", bar(theme::text()));
-    // The chips stay key caps in the selection bar.
+    s.push("   ", bar(theme::text()));
+    // The keys as text in the key colour (no key caps: only the hint line
+    // has those), a space apart.
     let keys = app.keymap.keys(cmd);
     let keys_w = w.saturating_sub(s.width + id_w);
-    let mut chips = Spans::default();
+    let mut list = Spans::default();
     if keys.is_empty() {
-        // (aligned with the letters in the chips)
-        chips.push(" ", bar(theme::text()));
-        chips.push(
+        list.push(
             "unbound",
             bar(theme::secondary().add_modifier(Modifier::ITALIC)),
         );
     }
     for k in keys {
-        let chip = format!(" {} ", k.label());
-        if chips.width + width(&chip) + 1 > keys_w {
+        let label = k.label();
+        let gap = usize::from(list.width > 0);
+        // (a column stays free before the name)
+        if list.width + gap + width(&label) + 1 > keys_w {
             break;
         }
-        if chips.width > 0 {
-            chips.push(" ", bar(theme::text()));
+        if gap > 0 {
+            list.push(" ", bar(theme::text()));
         }
-        chips.push(
-            chip,
-            if selected {
-                theme::key_chip_in_bar()
-            } else {
-                theme::key_chip()
-            },
-        );
+        list.push(label, bar(theme::key()));
     }
-    let chips = chips.clip(keys_w);
-    let pad = keys_w.saturating_sub(chips.width);
-    s.extend(chips);
+    let list = list.clip(keys_w);
+    let pad = keys_w.saturating_sub(list.width);
+    s.extend(list);
     s.pad_styled(pad, bar(theme::text()));
     if id_w > 0 {
         // The name in [keys]; a star when it differs from the default.

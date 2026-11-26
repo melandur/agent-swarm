@@ -191,7 +191,6 @@ fn the_terminal_theme_is_what_the_tui_always_drew() {
         .fg(Color::Blue)
         .add_modifier(Modifier::REVERSED | Modifier::BOLD);
     assert_eq!(key_chip(), chip_key);
-    assert_eq!(key_chip_in_bar(), chip_key);
     for c in ALLOWED_FG {
         assert_eq!(chip(c), Style::new().fg(c).add_modifier(Modifier::REVERSED));
     }
@@ -338,15 +337,11 @@ fn agent_deck_text_has_enough_contrast() {
     }
     assert_eq!(base().bg, Some(BG));
     assert_eq!(popup().bg, Some(SURFACE));
-    // the selection bar, key chips (also on the bar), filled chips
+    // the selection bar, key chips, filled chips
     let bar = in_bar(text());
     check("selection bar", bar.fg.unwrap(), bar.bg.unwrap(), 4.5);
-    for (what, s) in [
-        ("key chip", key_chip()),
-        ("key chip in bar", key_chip_in_bar()),
-    ] {
-        check(what, s.fg.unwrap(), s.bg.unwrap(), 4.5);
-    }
+    let cap = key_chip();
+    check("key chip", cap.fg.unwrap(), cap.bg.unwrap(), 4.5);
     let mut chips = vec![
         ("All".to_string(), active_chip(None)),
         ("tool".to_string(), tool_chip("claude")),
@@ -371,8 +366,6 @@ fn agent_deck_text_has_enough_contrast() {
             4.5,
         );
     }
-    // the key chip on the bar is told apart from the bar
-    assert_ne!(key_chip_in_bar().bg, bar.bg);
     // popups: the fields' text and placeholders on their fills, labels on
     // the surface, the headings and prompts filled
     for focused in [false, true] {
