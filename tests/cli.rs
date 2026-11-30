@@ -700,6 +700,19 @@ fn titles_are_unique_per_group_and_addressed_as_group_slash_title() {
     assert_eq!(env.show(&w)["group"], "work");
     env.run(&["group", "move", "play/notes", "work"]);
     assert_eq!(env.show("work/notes")["group"], "work");
+    // renaming a group: its sessions follow; an existing name is refused
+    let err = env.run_fail(&["group", "rename", "work", "play"]);
+    assert!(err.contains("a group named 'play' already exists"), "{err}");
+    let err = env.run_fail(&["group", "rename", "nope", "x"]);
+    assert!(err.contains("nope"), "{err}");
+    let out = env.run(&["group", "rename", " work ", " job "]);
+    assert!(out.contains("renamed group work to job"), "{out}");
+    assert_eq!(env.show(&w)["group"], "job");
+    assert_eq!(env.show("job/notes")["group"], "job");
+    let v = env.json(&["group", "mv", "job", "work"]);
+    assert_eq!(v["group"], "work");
+    assert_eq!(v["from"], "job");
+    assert_eq!(env.show(&w)["group"], "work");
     // deleting a group whose sessions would clash when ungrouped
     let err = env.run_fail(&["group", "rm", "work"]);
     assert!(

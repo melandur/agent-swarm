@@ -765,6 +765,15 @@ fn cmd_group(ctx: &Context, g: GroupCmd, json: bool) -> Result<()> {
                 println!("removed group {name}");
             }
         }
+        GroupCmd::Rename { name, new_name } => {
+            let to = ctx.rename_group(&name, &new_name)?;
+            let from = crate::core::manager::normalize_group(&name);
+            if json {
+                print_json(&json!({ "group": to, "from": from }))?;
+            } else {
+                println!("renamed group {from} to {to}");
+            }
+        }
         GroupCmd::Move { target, group } => {
             let s = ctx.resolve(&target)?;
             // An empty (or blank) group ungroups.

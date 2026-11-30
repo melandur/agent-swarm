@@ -1446,6 +1446,24 @@ impl Context {
         }
     }
 
+    /// Rename a group; its sessions follow. `from` is trimmed like
+    /// [`Context::remove_group`] trims it, `to` is validated like
+    /// [`Context::add_group`] validates it. Refused when `to` exists.
+    /// Running sessions keep the old name in their `identity.md` until
+    /// their next start (as a session rename does).
+    pub fn rename_group(&self, from: &str, to: &str) -> Result<String> {
+        let from = normalize_group(from);
+        let to = validate_group(to)?;
+        if self.db.rename_group(from, &to)? {
+            if from != to {
+                log::info!("renamed group {from} to {to}");
+            }
+            Ok(to)
+        } else {
+            Err(Error::GroupNotFound(from.to_string()))
+        }
+    }
+
     // ----- inbox ----------------------------------------------------------
 
     pub fn drain_inbox(&self, id: &str) -> Result<Vec<InboxItem>> {

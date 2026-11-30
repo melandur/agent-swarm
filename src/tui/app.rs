@@ -234,6 +234,11 @@ pub enum Action {
     },
     /// Delete a group; its sessions become ungrouped.
     DeleteGroup(String),
+    /// Rename a group; its sessions follow.
+    RenameGroup {
+        from: String,
+        to: String,
+    },
     /// `agent-swarm recover` (optionally for one group).
     Recover {
         group: Option<String>,
@@ -370,7 +375,8 @@ pub struct Confirm {
     pub default_yes: bool,
 }
 
-/// A one-line prompt about one session (rename, move).
+/// A one-line prompt about one session (rename, move) or one group
+/// (rename: `id` and `session_title` are the group's name).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
     pub id: String,
@@ -480,6 +486,7 @@ pub enum Dialog {
     Fork(ForkForm),
     Rename(Prompt),
     Move(Prompt),
+    RenameGroup(Prompt),
 }
 
 impl Dialog {
@@ -488,7 +495,7 @@ impl Dialog {
             Dialog::Confirm(_) => None,
             Dialog::New(f) => f.busy,
             Dialog::Fork(f) => f.busy,
-            Dialog::Rename(p) | Dialog::Move(p) => p.busy,
+            Dialog::Rename(p) | Dialog::Move(p) | Dialog::RenameGroup(p) => p.busy,
         }
     }
 
@@ -503,7 +510,7 @@ impl Dialog {
                 f.busy = None;
                 f.error = Some(e);
             }
-            Dialog::Rename(p) | Dialog::Move(p) => {
+            Dialog::Rename(p) | Dialog::Move(p) | Dialog::RenameGroup(p) => {
                 p.busy = None;
                 p.error = Some(e);
             }
@@ -712,6 +719,9 @@ struct InFlight {
     /// once the delete succeeded (never before: a failed delete leaves the
     /// group as it was).
     deleted_group: Option<String>,
+    /// The (old, new) names of a `RenameGroup`: its collapsed state, the
+    /// `-g` scope and the selection move to the new name once it succeeded.
+    renamed_group: Option<(String, String)>,
 }
 
 // ----- preview -------------------------------------------------------------
@@ -1097,7 +1107,11 @@ impl App {
                 Some((name, _)) => name.is_some(),
                 None => s.is_some() && !busy,
             },
-            Cmd::NewChild | Cmd::Rename | Cmd::Move => s.is_some(),
+            Cmd::NewChild | Cmd::Move => s.is_some(),
+            Cmd::Rename => match group {
+                Some((name, _)) => name.is_some(),
+                None => s.is_some(),
+            },
             // (forking only reads the source: running or busy is fine)
             Cmd::Fork | Cmd::ForkOptions => s.is_some_and(|s| s.fork_refusal().is_none()),
             Cmd::NextWaiting => {
@@ -1561,6 +1575,10 @@ impl App {
             Action::DeleteGroup(g) => Some(g.clone()),
             _ => None,
         };
+        let renamed_group = match &action {
+            Action::RenameGroup { from, to } => Some((from.clone(), to.clone())),
+            _ => None,
+        };
         self.actions.insert(
             req,
             InFlight {
@@ -1568,6 +1586,7 @@ impl App {
                 session: pending.map(|(id, _)| id.to_string()),
                 quiet,
                 deleted_group,
+                renamed_group,
             },
         );
         if let Some((id, what)) = pending {
@@ -1602,6 +1621,9 @@ impl App {
         }
         match o.result {
             Ok(ok) => {
+                if let Some((from, to)) = info.as_ref().and_then(|i| i.renamed_group.clone()) {
+                    self.group_renamed(from, to);
+                }
                 if let Some(g) = info.and_then(|i| i.deleted_group) {
                     // Gone: a group created later under the same name
                     // starts from its own stored state.
@@ -1711,7 +1733,9 @@ impl App {
                 }
                 f.error = None;
             }
-            Mode::Dialog(Dialog::Rename(p) | Dialog::Move(p)) if p.busy.is_none() => {
+            Mode::Dialog(Dialog::Rename(p) | Dialog::Move(p) | Dialog::RenameGroup(p))
+                if p.busy.is_none() =>
+            {
                 p.input.insert_str(text);
                 p.error = None;
             }
@@ -2701,6 +2725,21 @@ impl App {
     }
 
     fn open_rename(&mut self) {
+        if let Some(Row::Group { name, .. }) = self.selected_row() {
+            let Some(name) = name.clone() else {
+                self.flash("select a session or a group".into(), Level::Info);
+                return;
+            };
+            self.mode = Mode::Dialog(Dialog::RenameGroup(Prompt {
+                id: name.clone(),
+                input: TextInput::new(&name),
+                session_title: name,
+                error: None,
+                busy: None,
+                completion: None,
+            }));
+            return;
+        }
         let Some(s) = self.selected_session() else {
             self.flash("select a session first".into(), Level::Info);
             return;
@@ -2744,6 +2783,7 @@ impl App {
             Dialog::Fork(f) => self.key_fork(k, f, fx),
             Dialog::Rename(p) => self.key_rename(k, p, fx),
             Dialog::Move(p) => self.key_move(k, p, fx),
+            Dialog::RenameGroup(p) => self.key_rename_group(k, p, fx),
         }
     }
 
@@ -2830,6 +2870,70 @@ impl App {
             }
         }
         self.mode = Mode::Dialog(Dialog::Rename(p));
+    }
+
+    fn key_rename_group(&mut self, k: KeyEvent, mut p: Prompt, fx: &mut Vec<Effect>) {
+        match k.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                let to = p.input.value().trim().to_string();
+                if to.is_empty() {
+                    p.error = Some("the group name must not be empty".into());
+                } else if to == p.id {
+                    return; // unchanged: just close
+                } else {
+                    let label = format!("rename group {}", p.id);
+                    let req = self.run(
+                        Action::RenameGroup {
+                            from: p.id.clone(),
+                            to,
+                        },
+                        label,
+                        None,
+                        fx,
+                    );
+                    p.busy = Some(req);
+                    p.error = None;
+                }
+            }
+            _ => {
+                if p.input.handle(k) {
+                    p.error = None;
+                }
+            }
+        }
+        self.mode = Mode::Dialog(Dialog::RenameGroup(p));
+    }
+
+    /// A group rename succeeded: the TUI's copy of the groups and
+    /// sessions, and what it keeps by group name (collapsed, `-g` scope,
+    /// the selection), follow at once rather than with the next status pass.
+    fn group_renamed(&mut self, from: String, to: String) {
+        let key = match self.selected_key() {
+            Some(RowKey::Group(Some(g))) if g == from => Some(RowKey::Group(Some(to.clone()))),
+            k => k,
+        };
+        if self.groups.iter().any(|g| g.name == to) {
+            self.groups.retain(|g| g.name != from);
+        } else if let Some(g) = self.groups.iter_mut().find(|g| g.name == from) {
+            g.name = to.clone();
+        }
+        for s in &mut self.all_sessions {
+            if s.group.as_deref() == Some(from.as_str()) {
+                s.group = Some(to.clone());
+            }
+        }
+        self.refilter();
+        if self.known_groups.remove(&from) {
+            self.known_groups.insert(to.clone());
+        }
+        if self.collapsed.remove(&Some(from.clone())) {
+            self.collapsed.insert(Some(to.clone()));
+        }
+        if self.settings.scope_group.as_deref() == Some(from.as_str()) {
+            self.settings.scope_group = Some(to);
+        }
+        self.rebuild(key, Fallback::Clamp);
     }
 
     fn group_names(&self) -> Vec<String> {

@@ -1390,6 +1390,7 @@ fn footer_offers_what_the_selection_can_do() {
             vec![
                 "⏎ fold".into(),
                 "n new session here".into(),
+                "R rename group".into(),
                 "d delete group".into(),
             ],
         ),
@@ -1398,10 +1399,11 @@ fn footer_offers_what_the_selection_can_do() {
             vec![
                 "⏎ expand".into(),
                 "n new session here".into(),
+                "R rename group".into(),
                 "d delete group".into(),
             ],
         ),
-        // the ungrouped sessions are no group that could be deleted
+        // the ungrouped sessions are no group that could be renamed or deleted
         (
             "ungrouped group",
             vec!["⏎ fold".into(), "n new session here".into()],
@@ -1409,7 +1411,11 @@ fn footer_offers_what_the_selection_can_do() {
         // groups stay expanded while filtering: no folding
         (
             "group while filtering",
-            vec!["n new session here".into(), "d delete group".into()],
+            vec![
+                "n new session here".into(),
+                "R rename group".into(),
+                "d delete group".into(),
+            ],
         ),
         ("running", session(&["⏎ attach", "x stop", "r restart"])),
         ("idle", session(&["⏎ attach", "x stop", "r restart"])),

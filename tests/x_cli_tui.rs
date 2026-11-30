@@ -3758,7 +3758,10 @@ mod reducer_props {
             | Action::Move { id, .. } => Some(id),
             Action::Add(r) => r.parent.as_ref(),
             Action::Fork(r) => Some(&r.source),
-            Action::SetCollapsed { .. } | Action::DeleteGroup(_) | Action::Recover { .. } => None,
+            Action::SetCollapsed { .. }
+            | Action::DeleteGroup(_)
+            | Action::RenameGroup { .. }
+            | Action::Recover { .. } => None,
         }
     }
 

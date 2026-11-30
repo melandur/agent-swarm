@@ -323,6 +323,10 @@ pub enum GroupCmd {
     /// Delete a group (its sessions become ungrouped; refused if that would
     /// give two ungrouped sessions the same title).
     Rm { name: String },
+    /// Rename a group (its sessions follow; refused if the new name is
+    /// already a group).
+    #[command(visible_alias = "mv")]
+    Rename { name: String, new_name: String },
     /// Move a session into a group (omit the group to ungroup).
     Move {
         target: String,

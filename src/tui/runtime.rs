@@ -565,6 +565,10 @@ fn perform_with(
             ctx.remove_group(&name)?;
             message(format!("deleted group {name}"))
         }
+        Action::RenameGroup { from, to } => {
+            let to = ctx.rename_group(&from, &to)?;
+            message(format!("renamed group {from} to {to}"))
+        }
         Action::Recover { group } => {
             let opts = recover::RecoverOptions {
                 group,
@@ -1237,6 +1241,32 @@ mod tests {
             .to_string();
         assert!(e.contains("cannot delete group 'a'"), "{e}");
         assert_eq!(ctx.list_groups().unwrap().len(), 2);
+        let e = perform(
+            &ctx,
+            Action::RenameGroup {
+                from: "a".into(),
+                to: "b".into(),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("a group named 'b' already exists"), "{e}");
+        let ok = perform(
+            &ctx,
+            Action::RenameGroup {
+                from: "a".into(),
+                to: "c".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(ok.message.as_deref(), Some("renamed group a to c"));
+        let names: Vec<String> = ctx
+            .list_groups()
+            .unwrap()
+            .into_iter()
+            .map(|g| g.name)
+            .collect();
+        assert_eq!(names, ["c", "b"]);
     }
 
     #[test]

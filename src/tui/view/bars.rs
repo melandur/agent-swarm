@@ -476,6 +476,7 @@ fn selection_hints(app: &App) -> Vec<(Cmd, &'static str)> {
                 if *collapsed { "expand" } else { "fold" },
             ),
             (&[Cmd::New], "new session here"),
+            (&[Cmd::Rename], "rename group"),
             (&[Cmd::Delete], "delete group"),
         ],
         Some(Row::Session { .. }) => {

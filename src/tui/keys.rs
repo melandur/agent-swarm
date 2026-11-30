@@ -143,7 +143,7 @@ pub static ACTIONS: [ActionDef; 37] = {
         def(Cmd::Stop,           "stop",            "Stop",                        List,   &["x"]),
         def(Cmd::Restart,        "restart",         "Restart",                     List,   &["r"]),
         def(Cmd::Delete,         "delete",          "Delete session or group",     List,   &["d", "delete"]),
-        def(Cmd::Rename,         "rename",          "Rename",                      List,   &["R"]),
+        def(Cmd::Rename,         "rename",          "Rename session or group",     List,   &["R"]),
         def(Cmd::Move,           "move",            "Move to a group",             List,   &["m"]),
         def(Cmd::Ack,            "ack",             "Acknowledge a finished turn", List,   &["a"]),
         def(Cmd::NextWaiting,    "next_waiting",    "Next waiting session",        List,   &["w"]),

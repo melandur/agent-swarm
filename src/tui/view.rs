@@ -755,6 +755,14 @@ fn render_dialog(app: &App, f: &mut Frame<'_>, area: Rect, d: &Dialog) {
             "group",
             "Enter move · Tab complete · empty = ungrouped · Esc cancel",
         ),
+        Dialog::RenameGroup(p) => render_prompt(
+            f,
+            area,
+            p,
+            "Rename group",
+            "name",
+            "Enter save · Esc cancel",
+        ),
     }
 }
 

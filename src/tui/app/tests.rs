@@ -548,7 +548,7 @@ fn actions_on_a_group_header_need_a_session() {
     );
     h.key('k');
     assert_eq!(h.selected(), "[g]");
-    for k in ['s', 'x', 'r', 'a', 'R', 'm'] {
+    for k in ['s', 'x', 'r', 'a', 'm'] {
         assert!(runs(&h.key(k)).is_empty(), "{k}");
         assert_eq!(h.app.mode, Mode::Normal, "{k}");
     }
@@ -626,6 +626,114 @@ fn delete_on_a_group_header_deletes_the_group() {
     let mut h = on_empty();
     let fx = h.key('y');
     assert_eq!(runs(&fx), vec![&Action::DeleteGroup("empty".into())]);
+}
+
+#[test]
+fn rename_on_a_group_header_renames_the_group() {
+    let sessions = || {
+        vec![
+            sess("a", "alpha", Some("work"), Status::Idle),
+            sess("b", "beta", Some("play"), Status::Idle),
+        ]
+    };
+    let mut h = H::new(sessions(), vec![group("work"), group("play")]);
+    h.key('k');
+    assert_eq!(h.selected(), "[work]");
+    assert!(h.app.offers(Cmd::Rename));
+    h.key('h'); // collapsed: the state follows the rename
+    assert_eq!(h.titles(), vec!["+work", "#play", "beta"]);
+    assert!(runs(&h.key('R')).is_empty());
+    let Mode::Dialog(Dialog::RenameGroup(p)) = &h.app.mode else {
+        panic!("expected the rename-group dialog, got {:?}", h.app.mode);
+    };
+    assert_eq!(p.input.value(), "work");
+    // unchanged: Enter just closes
+    assert!(runs(&h.code(KeyCode::Enter)).is_empty());
+    assert_eq!(h.app.mode, Mode::Normal);
+    // empty: an error, the dialog stays
+    h.key('R');
+    h.ctrl('u');
+    assert!(runs(&h.code(KeyCode::Enter)).is_empty());
+    let Mode::Dialog(Dialog::RenameGroup(p)) = &h.app.mode else {
+        panic!("expected the dialog to stay open");
+    };
+    assert!(p.error.as_deref().is_some_and(|e| e.contains("empty")));
+    h.typ("  job ");
+    let fx = h.code(KeyCode::Enter);
+    assert_eq!(
+        runs(&fx),
+        vec![&Action::RenameGroup {
+            from: "work".into(),
+            to: "job".into()
+        }]
+    );
+    // a refusal stays in the dialog
+    let e = "cannot rename group 'work' to 'job': a group named 'job' already exists".to_string();
+    h.done(req_of(&fx), Err(e.clone()));
+    let Mode::Dialog(Dialog::RenameGroup(p)) = &h.app.mode else {
+        panic!("expected the dialog to stay open");
+    };
+    assert_eq!(p.error.as_ref(), Some(&e));
+    let fx = h.code(KeyCode::Enter);
+    h.done(req_of(&fx), Ok(ActionOk::default()));
+    assert_eq!(h.app.mode, Mode::Normal);
+    // shown at once, still collapsed and selected
+    assert_eq!(h.titles(), vec!["+job", "#play", "beta"]);
+    assert_eq!(h.selected(), "[job]");
+    // and the next pass agrees
+    let mut moved = sessions();
+    moved[0].group = Some("job".into());
+    h.status(moved, vec![group("job"), group("play")]);
+    assert_eq!(h.titles(), vec!["+job", "#play", "beta"]);
+    assert_eq!(h.selected(), "[job]");
+}
+
+#[test]
+fn rename_on_the_ungrouped_header_does_nothing() {
+    let mut h = H::new(
+        vec![
+            sess("a", "alpha", Some("g"), Status::Idle),
+            sess("b", "beta", None, Status::Idle),
+        ],
+        vec![group("g")],
+    );
+    // ungrouped sessions come first, under their own header
+    h.key('g');
+    h.key('k');
+    assert_eq!(h.selected(), "[~]");
+    assert!(!h.app.offers(Cmd::Rename));
+    assert!(runs(&h.key('R')).is_empty());
+    assert_eq!(h.app.mode, Mode::Normal);
+}
+
+#[test]
+fn renaming_the_scoped_group_keeps_the_scope() {
+    let now = Now {
+        mono: Instant::now(),
+        wall_ms: WALL0,
+    };
+    let mut s = settings();
+    s.scope_group = Some("work".into());
+    let mut h = H {
+        app: App::new(s, (120, 40), now),
+        now,
+    };
+    h.status(
+        vec![sess("a", "alpha", Some("work"), Status::Idle)],
+        vec![group("work")],
+    );
+    h.key('k');
+    h.key('R');
+    h.ctrl('u');
+    h.typ("job");
+    let fx = h.code(KeyCode::Enter);
+    h.done(req_of(&fx), Ok(ActionOk::default()));
+    assert_eq!(h.app.settings.scope_group.as_deref(), Some("job"));
+    h.status(
+        vec![sess("a", "alpha", Some("job"), Status::Idle)],
+        vec![group("job")],
+    );
+    assert_eq!(h.titles(), vec!["#job", "alpha"]);
 }
 
 #[test]
@@ -1348,7 +1456,10 @@ fn any_other_key_binds_the_selected_action_directly() {
             ));
             fx = h.code(KeyCode::Enter);
             assert!(h.app.keymap.keys(Cmd::Rename).is_empty());
-            assert!(h.notice().starts_with("R moved from Rename to Restart"));
+            assert!(
+                h.notice()
+                    .starts_with("R moved from Rename session or group to Restart")
+            );
         } else {
             assert_eq!(h.notice(), format!("Restart: {label}"));
         }

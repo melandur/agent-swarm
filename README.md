@@ -296,7 +296,7 @@ Running `agent-swarm` without a subcommand opens the [TUI](#the-tui);
 | `session children [s]` | Child sessions (default: of the current session). |
 | `session ack <s>` | Mark a finished turn as seen (`waiting` → `idle`). |
 | `session archive <s> [--stop]` / `session unarchive <s>` | Archive: hidden from `list`/`status`, skipped by status passes, never recovered, cannot be started until unarchived. A running session needs `--stop`. Archiving runs a status pass first, so an end that happened before is recorded (and its dead pane reaped); like `start`, it refuses when tmux cannot be asked. |
-| `group list \| add <g> \| rm <g> \| move <s> [g]` | Groups. `rm` ungroups the group's sessions (refused if an ungrouped session already has one of their titles). `move` without a group ungroups; a move into a group that already has the title is refused. Names are trimmed everywhere (`add`, `rm`, `move`, `list -g`, `recover -g`, the TUI's `-g`) and are at most 100 bytes. |
+| `group list \| add <g> \| rm <g> \| rename <g> <new> \| move <s> [g]` | Groups. `rm` ungroups the group's sessions (refused if an ungrouped session already has one of their titles). `rename` (alias `mv`) keeps the group's sessions, order and folded state (refused if `<new>` is already a group; running agents see the new name in their `identity.md` from their next start). `move` without a group ungroups; a move into a group that already has the title is refused. Names are trimmed everywhere (`add`, `rm`, `rename`, `move`, `list -g`, `recover -g`, the TUI's `-g`) and are at most 100 bytes. |
 | `inbox drain [s]` / `inbox peek [s]` | Child→parent events (default: the current session's inbox). `drain` deletes them. |
 | `recover [--dry-run] [-y\|--yes] [-g group] [-n\|--limit n] [--spacing 2s]` | Restart the sessions that were meant to be running but are not (after a reboot, a server exit, a crash). See [Recovering](#recovering-after-a-reboot-or-server-exit). Without `--yes` it shows the list and asks (and refuses when stdin is not a terminal). Exit 1 if a restart failed or died again. |
 | `gc [--dry-run]` | Remove orphaned runtime dirs, orphaned `as-*` tmux sessions on our socket, leftover paste buffers, and old event-log rows. A `<data>/runtime` that is a symlink is left alone. |
@@ -763,7 +763,7 @@ default to it, `recover` is limited to it).
 * **Footer** (below a rule that the divider ends on): the one place for
   key chips, in three groups. First what the selection offers, labelled
   for it and only what it takes: on a group `fold` (or `expand`), `new
-  session here`, `delete group`; on a session `attach` (`start+attach` when
+  session here`, `rename group`, `delete group`; on a session `attach` (`start+attach` when
   it is not running), `start` or `stop` and `restart` as its state allows,
   `ack` only for a finished turn, `new`, `child`, `fork` and `fork…` only
   for a session that can be [forked](#forking), `rename`, `move`,
@@ -804,7 +804,7 @@ unbound action disappears everywhere. The defaults:
 | `fork_options` | `F` | fork with options (dialog: name, group, start now) |
 | `start` / `stop` / `restart` | `s` / `x` / `r` | |
 | `delete` | `d` `delete` | delete the session or the (empty or not) group, asks first |
-| `rename` | `R` | |
+| `rename` | `R` | rename the session, or the selected group |
 | `move` | `m` | move to a group (`Tab` completes names; empty = ungrouped) |
 | `ack` | `a` | acknowledge a finished turn (`waiting` → `idle`) |
 | `next_waiting` | `w` | jump to the next waiting session (expands its group) |

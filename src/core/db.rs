@@ -1195,6 +1195,38 @@ impl Db {
         })
     }
 
+    /// Rename a group; its sessions (archived ones too) follow through the
+    /// foreign key's `ON UPDATE CASCADE`, its order and collapsed flag stay.
+    /// Returns false if `from` did not exist. Refused when a group named
+    /// `to` already exists (move the sessions with `group move` instead).
+    pub fn rename_group(&self, from: &str, to: &str) -> Result<bool> {
+        self.write(|tx| {
+            let exists = |name: &str| -> Result<bool> {
+                Ok(tx
+                    .query_row("SELECT 1 FROM groups WHERE name = ?1", [name], |_| Ok(()))
+                    .optional()?
+                    .is_some())
+            };
+            if !exists(from)? {
+                return Ok(false);
+            }
+            if from == to {
+                return Ok(true);
+            }
+            if exists(to)? {
+                return Err(Error::Invalid(format!(
+                    "cannot rename group '{from}' to '{to}': a group named '{to}' already \
+                     exists; move the sessions with `group move` instead"
+                )));
+            }
+            tx.execute(
+                "UPDATE groups SET name = ?2 WHERE name = ?1",
+                params![from, to],
+            )?;
+            Ok(true)
+        })
+    }
+
     pub fn set_group_collapsed(&self, name: &str, collapsed: bool) -> Result<bool> {
         self.write(|tx| {
             Ok(tx.execute(
@@ -2643,6 +2675,58 @@ pub(crate) mod tests {
             .collect();
         assert!(groups.iter().all(Option::is_none), "{groups:?}");
         assert!(!db.delete_group("work").unwrap());
+    }
+
+    #[test]
+    fn renaming_a_group_carries_its_sessions_and_state() {
+        let db = Db::open_in_memory().unwrap();
+        for (id, title, g) in [
+            ("w1", "shell", Some("work")),
+            ("w2", "docs", Some("work")),
+            ("p1", "shell", Some("play")),
+            ("u1", "shell", None),
+        ] {
+            db.insert_session(&in_group(id, title, g)).unwrap();
+        }
+        db.set_archived("w2", Some(5)).unwrap(); // archived sessions follow too
+        db.set_group_collapsed("work", true).unwrap();
+        let order: Vec<i64> = db
+            .list_groups()
+            .unwrap()
+            .iter()
+            .map(|g| g.sort_order)
+            .collect();
+
+        assert!(db.rename_group("work", "job").unwrap());
+        let groups = db.list_groups().unwrap();
+        let names: Vec<&str> = groups.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, ["job", "play"], "renamed in place");
+        assert_eq!(
+            groups.iter().map(|g| g.sort_order).collect::<Vec<_>>(),
+            order
+        );
+        assert!(groups[0].collapsed);
+        assert!(!db.group_exists("work").unwrap());
+        for s in db.list_sessions(true).unwrap() {
+            let want = match s.id.as_str() {
+                "w1" | "w2" => Some("job"),
+                "p1" => Some("play"),
+                _ => None,
+            };
+            assert_eq!(s.group.as_deref(), want, "{}", s.id);
+        }
+
+        // Onto an existing group: refused, nothing changes.
+        let before = db.list_sessions(true).unwrap();
+        let e = db.rename_group("job", "play").unwrap_err().to_string();
+        assert!(e.contains("a group named 'play' already exists"), "{e}");
+        assert_eq!(db.list_sessions(true).unwrap(), before);
+        assert!(db.group_exists("job").unwrap());
+
+        assert!(db.rename_group("job", "job").unwrap(), "same name: a no-op");
+        assert!(db.rename_group("job", "Job").unwrap(), "case only");
+        assert!(!db.rename_group("missing", "x").unwrap());
+        assert!(!db.group_exists("x").unwrap());
     }
 
     #[test]
