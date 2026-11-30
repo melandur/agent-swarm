@@ -713,6 +713,9 @@ fn titles_are_unique_per_group_and_addressed_as_group_slash_title() {
     assert_eq!(v["group"], "work");
     assert_eq!(v["from"], "job");
     assert_eq!(env.show(&w)["group"], "work");
+    // "" is the ungrouped sessions: they all move into a new group
+    let err = env.run_fail(&["group", "rename", "", "play"]);
+    assert!(err.contains("a group named 'play' already exists"), "{err}");
     // deleting a group whose sessions would clash when ungrouped
     let err = env.run_fail(&["group", "rm", "work"]);
     assert!(
@@ -726,6 +729,16 @@ fn titles_are_unique_per_group_and_addressed_as_group_slash_title() {
     assert_eq!(env.show(&w)["group"], Value::Null);
     assert_eq!(id_of(&env.show("/shell")), w);
     assert_eq!(id_of(&env.show("notes")), id_of(&env.show("/notes")));
+    // the ungrouped sessions get a group of their own
+    let out = env.run(&["group", "rename", " ", "loose"]);
+    assert!(
+        out.contains("moved the ungrouped sessions to group loose"),
+        "{out}"
+    );
+    assert_eq!(env.show(&w)["group"], "loose");
+    assert_eq!(env.show("loose/notes")["group"], "loose");
+    let err = env.run_fail(&["group", "rename", "", "more"]);
+    assert!(err.contains("there are no ungrouped sessions"), "{err}");
 }
 
 /// Restores a file's permissions, also when an assertion fails meanwhile.

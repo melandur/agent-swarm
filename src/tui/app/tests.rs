@@ -663,7 +663,7 @@ fn rename_on_a_group_header_renames_the_group() {
     assert_eq!(
         runs(&fx),
         vec![&Action::RenameGroup {
-            from: "work".into(),
+            from: Some("work".into()),
             to: "job".into()
         }]
     );
@@ -689,21 +689,50 @@ fn rename_on_a_group_header_renames_the_group() {
 }
 
 #[test]
-fn rename_on_the_ungrouped_header_does_nothing() {
-    let mut h = H::new(
+fn rename_on_the_ungrouped_header_puts_them_into_a_new_group() {
+    let sessions = || {
         vec![
             sess("a", "alpha", Some("g"), Status::Idle),
             sess("b", "beta", None, Status::Idle),
-        ],
-        vec![group("g")],
-    );
+            sess("c", "gamma", None, Status::Idle),
+        ]
+    };
+    let mut h = H::new(sessions(), vec![group("g")]);
     // ungrouped sessions come first, under their own header
     h.key('g');
     h.key('k');
     assert_eq!(h.selected(), "[~]");
-    assert!(!h.app.offers(Cmd::Rename));
+    assert!(h.app.offers(Cmd::Rename));
     assert!(runs(&h.key('R')).is_empty());
+    let Mode::Dialog(Dialog::RenameGroup(p)) = &h.app.mode else {
+        panic!("expected the rename-group dialog, got {:?}", h.app.mode);
+    };
+    assert_eq!(p.input.value(), "", "no name yet");
+    assert_eq!(p.session_title, "ungrouped");
+    // Enter without a name: an error, the dialog stays
+    assert!(runs(&h.code(KeyCode::Enter)).is_empty());
+    assert!(matches!(h.app.mode, Mode::Dialog(Dialog::RenameGroup(_))));
+    h.typ("misc");
+    let fx = h.code(KeyCode::Enter);
+    assert_eq!(
+        runs(&fx),
+        vec![&Action::RenameGroup {
+            from: None,
+            to: "misc".into()
+        }]
+    );
+    h.done(req_of(&fx), Ok(ActionOk::default()));
     assert_eq!(h.app.mode, Mode::Normal);
+    // shown at once: no ungrouped header, the new group last and selected
+    assert_eq!(h.titles(), vec!["#g", "alpha", "#misc", "beta", "gamma"]);
+    assert_eq!(h.selected(), "[misc]");
+    // and the next pass agrees
+    let mut moved = sessions();
+    moved[1].group = Some("misc".into());
+    moved[2].group = Some("misc".into());
+    h.status(moved, vec![group("g"), group("misc")]);
+    assert_eq!(h.titles(), vec!["#g", "alpha", "#misc", "beta", "gamma"]);
+    assert_eq!(h.selected(), "[misc]");
 }
 
 #[test]

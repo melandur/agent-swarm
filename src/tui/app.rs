@@ -234,9 +234,10 @@ pub enum Action {
     },
     /// Delete a group; its sessions become ungrouped.
     DeleteGroup(String),
-    /// Rename a group; its sessions follow.
+    /// Rename a group; its sessions follow. `from: None`: the ungrouped
+    /// sessions all move into the new group `to`.
     RenameGroup {
-        from: String,
+        from: Option<String>,
         to: String,
     },
     /// `agent-swarm recover` (optionally for one group).
@@ -376,7 +377,8 @@ pub struct Confirm {
 }
 
 /// A one-line prompt about one session (rename, move) or one group
-/// (rename: `id` and `session_title` are the group's name).
+/// (rename: `id` and `session_title` are the group's name; for the
+/// ungrouped sessions `id` is empty, which no group name can be).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
     pub id: String,
@@ -721,7 +723,7 @@ struct InFlight {
     deleted_group: Option<String>,
     /// The (old, new) names of a `RenameGroup`: its collapsed state, the
     /// `-g` scope and the selection move to the new name once it succeeded.
-    renamed_group: Option<(String, String)>,
+    renamed_group: Option<(Option<String>, String)>,
 }
 
 // ----- preview -------------------------------------------------------------
@@ -1108,10 +1110,8 @@ impl App {
                 None => s.is_some() && !busy,
             },
             Cmd::NewChild | Cmd::Move => s.is_some(),
-            Cmd::Rename => match group {
-                Some((name, _)) => name.is_some(),
-                None => s.is_some(),
-            },
+            // (on the ungrouped header: put them all into a new group)
+            Cmd::Rename => group.is_some() || s.is_some(),
             // (forking only reads the source: running or busy is fine)
             Cmd::Fork | Cmd::ForkOptions => s.is_some_and(|s| s.fork_refusal().is_none()),
             Cmd::NextWaiting => {
@@ -2726,14 +2726,15 @@ impl App {
 
     fn open_rename(&mut self) {
         if let Some(Row::Group { name, .. }) = self.selected_row() {
-            let Some(name) = name.clone() else {
-                self.flash("select a session or a group".into(), Level::Info);
-                return;
-            };
+            let name = name.clone().unwrap_or_default();
             self.mode = Mode::Dialog(Dialog::RenameGroup(Prompt {
-                id: name.clone(),
                 input: TextInput::new(&name),
-                session_title: name,
+                session_title: if name.is_empty() {
+                    "ungrouped".into()
+                } else {
+                    name.clone()
+                },
+                id: name,
                 error: None,
                 busy: None,
                 completion: None,
@@ -2882,16 +2883,12 @@ impl App {
                 } else if to == p.id {
                     return; // unchanged: just close
                 } else {
-                    let label = format!("rename group {}", p.id);
-                    let req = self.run(
-                        Action::RenameGroup {
-                            from: p.id.clone(),
-                            to,
-                        },
-                        label,
-                        None,
-                        fx,
-                    );
+                    let from = Some(p.id.clone()).filter(|f| !f.is_empty());
+                    let label = match &from {
+                        Some(f) => format!("rename group {f}"),
+                        None => "group the ungrouped sessions".into(),
+                    };
+                    let req = self.run(Action::RenameGroup { from, to }, label, None, fx);
                     p.busy = Some(req);
                     p.error = None;
                 }
@@ -2908,30 +2905,34 @@ impl App {
     /// A group rename succeeded: the TUI's copy of the groups and
     /// sessions, and what it keeps by group name (collapsed, `-g` scope,
     /// the selection), follow at once rather than with the next status pass.
-    fn group_renamed(&mut self, from: String, to: String) {
+    /// `from: None`: the ungrouped sessions went into the new group `to`
+    /// (listed last, as the next pass lists it; it starts expanded).
+    fn group_renamed(&mut self, from: Option<String>, to: String) {
         let key = match self.selected_key() {
-            Some(RowKey::Group(Some(g))) if g == from => Some(RowKey::Group(Some(to.clone()))),
+            Some(RowKey::Group(g)) if g == from => Some(RowKey::Group(Some(to.clone()))),
             k => k,
         };
-        if self.groups.iter().any(|g| g.name == to) {
-            self.groups.retain(|g| g.name != from);
-        } else if let Some(g) = self.groups.iter_mut().find(|g| g.name == from) {
-            g.name = to.clone();
-        }
         for s in &mut self.all_sessions {
-            if s.group.as_deref() == Some(from.as_str()) {
+            if s.group == from {
                 s.group = Some(to.clone());
             }
         }
         self.refilter();
-        if self.known_groups.remove(&from) {
-            self.known_groups.insert(to.clone());
-        }
-        if self.collapsed.remove(&Some(from.clone())) {
-            self.collapsed.insert(Some(to.clone()));
-        }
-        if self.settings.scope_group.as_deref() == Some(from.as_str()) {
-            self.settings.scope_group = Some(to);
+        if let Some(from) = from {
+            if self.groups.iter().any(|g| g.name == to) {
+                self.groups.retain(|g| g.name != from);
+            } else if let Some(g) = self.groups.iter_mut().find(|g| g.name == from) {
+                g.name = to.clone();
+            }
+            if self.known_groups.remove(&from) {
+                self.known_groups.insert(to.clone());
+            }
+            if self.collapsed.remove(&Some(from.clone())) {
+                self.collapsed.insert(Some(to.clone()));
+            }
+            if self.settings.scope_group.as_deref() == Some(from.as_str()) {
+                self.settings.scope_group = Some(to);
+            }
         }
         self.rebuild(key, Fallback::Clamp);
     }

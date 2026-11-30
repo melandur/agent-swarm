@@ -1403,10 +1403,15 @@ fn footer_offers_what_the_selection_can_do() {
                 "d delete group".into(),
             ],
         ),
-        // the ungrouped sessions are no group that could be renamed or deleted
+        // the ungrouped sessions are no group that could be deleted; a
+        // rename puts them into a new group
         (
             "ungrouped group",
-            vec!["⏎ fold".into(), "n new session here".into()],
+            vec![
+                "⏎ fold".into(),
+                "n new session here".into(),
+                "R rename group".into(),
+            ],
         ),
         // groups stay expanded while filtering: no folding
         (

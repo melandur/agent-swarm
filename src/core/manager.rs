@@ -1446,21 +1446,28 @@ impl Context {
         }
     }
 
-    /// Rename a group; its sessions follow. `from` is trimmed like
-    /// [`Context::remove_group`] trims it, `to` is validated like
-    /// [`Context::add_group`] validates it. Refused when `to` exists.
-    /// Running sessions keep the old name in their `identity.md` until
-    /// their next start (as a session rename does).
-    pub fn rename_group(&self, from: &str, to: &str) -> Result<String> {
-        let from = normalize_group(from);
+    /// Rename a group; its sessions follow. `from = None` names the
+    /// ungrouped sessions: they all (archived ones too) move into the new
+    /// group `to`. `from` is trimmed like [`Context::remove_group`] trims
+    /// it, `to` is validated like [`Context::add_group`] validates it.
+    /// Refused when `to` exists. Running sessions keep the old name in
+    /// their `identity.md` until their next start (as a session rename
+    /// does).
+    pub fn rename_group(&self, from: Option<&str>, to: &str) -> Result<String> {
+        let from = from.map(normalize_group);
         let to = validate_group(to)?;
-        if self.db.rename_group(from, &to)? {
-            if from != to {
-                log::info!("renamed group {from} to {to}");
+        if self.db.rename_group(from, &to, now_ms())? {
+            match from {
+                Some(f) if f == to => {}
+                Some(f) => log::info!("renamed group {f} to {to}"),
+                None => log::info!("moved the ungrouped sessions to group {to}"),
             }
             Ok(to)
         } else {
-            Err(Error::GroupNotFound(from.to_string()))
+            match from {
+                Some(f) => Err(Error::GroupNotFound(f.to_string())),
+                None => Err(Error::Invalid("there are no ungrouped sessions".into())),
+            }
         }
     }
 

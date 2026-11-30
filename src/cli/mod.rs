@@ -766,12 +766,15 @@ fn cmd_group(ctx: &Context, g: GroupCmd, json: bool) -> Result<()> {
             }
         }
         GroupCmd::Rename { name, new_name } => {
-            let to = ctx.rename_group(&name, &new_name)?;
-            let from = crate::core::manager::normalize_group(&name);
+            // An empty (or blank) name stands for the ungrouped sessions.
+            let from = Some(crate::core::manager::normalize_group(&name)).filter(|f| !f.is_empty());
+            let to = ctx.rename_group(from, &new_name)?;
             if json {
                 print_json(&json!({ "group": to, "from": from }))?;
-            } else {
+            } else if let Some(from) = from {
                 println!("renamed group {from} to {to}");
+            } else {
+                println!("moved the ungrouped sessions to group {to}");
             }
         }
         GroupCmd::Move { target, group } => {

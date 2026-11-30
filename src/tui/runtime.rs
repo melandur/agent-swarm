@@ -566,8 +566,11 @@ fn perform_with(
             message(format!("deleted group {name}"))
         }
         Action::RenameGroup { from, to } => {
-            let to = ctx.rename_group(&from, &to)?;
-            message(format!("renamed group {from} to {to}"))
+            let to = ctx.rename_group(from.as_deref(), &to)?;
+            message(match from {
+                Some(from) => format!("renamed group {from} to {to}"),
+                None => format!("moved the ungrouped sessions to group {to}"),
+            })
         }
         Action::Recover { group } => {
             let opts = recover::RecoverOptions {
@@ -1231,7 +1234,7 @@ mod tests {
         let e = perform(
             &ctx,
             Action::Rename {
-                id: u,
+                id: u.clone(),
                 title: "shell".into(),
             },
         );
@@ -1244,7 +1247,7 @@ mod tests {
         let e = perform(
             &ctx,
             Action::RenameGroup {
-                from: "a".into(),
+                from: Some("a".into()),
                 to: "b".into(),
             },
         )
@@ -1254,7 +1257,7 @@ mod tests {
         let ok = perform(
             &ctx,
             Action::RenameGroup {
-                from: "a".into(),
+                from: Some("a".into()),
                 to: "c".into(),
             },
         )
@@ -1267,6 +1270,29 @@ mod tests {
             .map(|g| g.name)
             .collect();
         assert_eq!(names, ["c", "b"]);
+        let ok = perform(
+            &ctx,
+            Action::RenameGroup {
+                from: None,
+                to: "loose".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            ok.message.as_deref(),
+            Some("moved the ungrouped sessions to group loose")
+        );
+        assert_eq!(ctx.get_session(&u).unwrap().group.as_deref(), Some("loose"));
+        let e = perform(
+            &ctx,
+            Action::RenameGroup {
+                from: None,
+                to: "more".into(),
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("there are no ungrouped sessions"), "{e}");
     }
 
     #[test]

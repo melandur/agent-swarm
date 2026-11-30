@@ -324,7 +324,8 @@ pub enum GroupCmd {
     /// give two ungrouped sessions the same title).
     Rm { name: String },
     /// Rename a group (its sessions follow; refused if the new name is
-    /// already a group).
+    /// already a group). An empty name ("") stands for the ungrouped
+    /// sessions: they all move into the new group.
     #[command(visible_alias = "mv")]
     Rename { name: String, new_name: String },
     /// Move a session into a group (omit the group to ungroup).
