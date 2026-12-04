@@ -11,7 +11,8 @@ mod common;
 #[path = "common/ssh.rs"]
 mod ssh_fixture;
 
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -21,7 +22,7 @@ use agent_swarm::core::config::{Config, ConnectMode, HostConfig, HostGroups};
 use agent_swarm::core::hosts::{HostCmd, HostEvent, HostEventKind, HostState, Hosts};
 use agent_swarm::core::ssh::{Remote, Ssh};
 use common::{Env, wait_until};
-use ssh_fixture::{ShortDir, SshServer, processes_with, remote_wrapper};
+use ssh_fixture::{ShortDir, SshServer, processes_with, remote_wrapper, remote_wrapper_running};
 
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -138,4 +139,37 @@ fn keep_alives_hold_the_connection_and_a_lost_one_is_not_reopened() {
     let left = processes_with(&pattern);
     assert!(left.is_empty(), "left running: {left:?}");
     drop(server);
+}
+
+/// An sshd session starts with an empty environment in the real home
+/// directory. A coverage build run there through the wrapper must still
+/// write its profile where the test run's own profiles go (the run's
+/// `LLVM_PROFILE_FILE`, made absolute, or LLVM's default name next to the
+/// run), never a `default_*.profraw` into the session's directory (77 of
+/// them were once found in a real home directory).
+#[test]
+fn the_wrapper_keeps_coverage_profiles_out_of_the_session_directory() {
+    let remote = Env::new();
+    let dir = ShortDir::new();
+    let wrapper = dir.path().join("agent-swarm");
+    remote_wrapper_running(&remote, &wrapper, Path::new("/usr/bin/env"));
+    let session_dir = tempfile::tempdir().unwrap();
+    let o = Command::new(&wrapper)
+        .env_clear()
+        .current_dir(session_dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(o.status.success(), "{o:?}");
+    let out = String::from_utf8(o.stdout).unwrap();
+    let got = out
+        .lines()
+        .find_map(|l| l.strip_prefix("LLVM_PROFILE_FILE="))
+        .unwrap_or_else(|| panic!("no LLVM_PROFILE_FILE where the wrapper runs:\n{out}"));
+    let run_dir = std::env::current_dir().unwrap();
+    let want = match std::env::var_os("LLVM_PROFILE_FILE").filter(|v| !v.is_empty()) {
+        Some(own) => run_dir.join(own),
+        None => run_dir.join("default_%m_%p.profraw"),
+    };
+    assert_eq!(Path::new(got), want);
 }

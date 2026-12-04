@@ -97,7 +97,27 @@ impl Drop for ShortDir {
 /// Write the "remote" agent-swarm at `path`: it runs the test binary with
 /// `remote`'s private directories, socket and `HOME`, whatever the
 /// environment it is started in (an sshd session has the real `HOME`).
+/// It also carries the test run's [`profile_file`] there.
 pub fn remote_wrapper(remote: &Env, path: &Path) {
+    remote_wrapper_running(remote, path, Path::new(BIN));
+}
+
+/// Where a coverage build writes its profile: the test run's
+/// `LLVM_PROFILE_FILE`, made absolute, or LLVM's default name in the test
+/// run's directory. An sshd session starts with an empty environment in
+/// the real home directory; without this, every coverage run of the
+/// tests over the private server left `default_*.profraw` files in `~`.
+/// A build without coverage ignores the variable.
+fn profile_file() -> PathBuf {
+    let run_dir = std::env::current_dir().unwrap();
+    match std::env::var_os("LLVM_PROFILE_FILE").filter(|v| !v.is_empty()) {
+        Some(own) => run_dir.join(own),
+        None => run_dir.join("default_%m_%p.profraw"),
+    }
+}
+
+/// [`remote_wrapper`] that runs `bin` in place of the test binary.
+pub fn remote_wrapper_running(remote: &Env, path: &Path, bin: &Path) {
     let r = remote.root.path();
     let text = format!(
         "#!/bin/sh\n\
@@ -107,7 +127,7 @@ pub fn remote_wrapper(remote: &Env, path: &Path) {
          AGENT_SWARM_SOCKET={socket}; HOME={home}; PATH={path}\n\
          export AGENT_SWARM_CONFIG_DIR AGENT_SWARM_DATA_DIR AGENT_SWARM_CACHE_DIR \
          AGENT_SWARM_RUNTIME_DIR AGENT_SWARM_SOCKET HOME PATH\n\
-         export NO_COLOR=1 SHELL=/bin/sh\n\
+         export NO_COLOR=1 SHELL=/bin/sh LLVM_PROFILE_FILE={profile}\n\
          unset AGENT_SWARM_SESSION_ID AGENT_SWARM_BIN AGENT_SWARM_LOG TMUX TMUX_PANE \
          XDG_CONFIG_HOME XDG_DATA_HOME XDG_CACHE_HOME\n\
          exec {bin} \"$@\"\n",
@@ -118,7 +138,8 @@ pub fn remote_wrapper(remote: &Env, path: &Path) {
         socket = q(&remote.socket),
         home = q(&r.join("home").to_string_lossy()),
         path = q(&guarded_path()),
-        bin = q(BIN),
+        bin = q(&bin.to_string_lossy()),
+        profile = q(&profile_file().to_string_lossy()),
     );
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).unwrap();

@@ -705,7 +705,9 @@ impl Drop for Swarm {
 
 /// Run one hook command from a generated settings file the way Claude Code
 /// does (`sh -c`, payload on stdin), with an otherwise empty environment:
-/// the command line alone must reach the right database.
+/// the command line alone must reach the right database. Only the test
+/// run's `LLVM_PROFILE_FILE` is kept: a coverage build would otherwise
+/// write `default_*.profraw` into the package directory.
 fn run_hook(sw: &Swarm, settings: &Value, event: &str, payload: &Value) {
     let cmd = settings["hooks"][event][0]["hooks"][0]["command"]
         .as_str()
@@ -716,6 +718,7 @@ fn run_hook(sw: &Swarm, settings: &Value, event: &str, payload: &Value) {
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", &sw.home)
+        .envs(std::env::var_os("LLVM_PROFILE_FILE").map(|v| ("LLVM_PROFILE_FILE", v)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
