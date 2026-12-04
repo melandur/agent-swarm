@@ -36,6 +36,9 @@ pub enum Error {
     #[error(transparent)]
     Tmux(#[from] TmuxError),
 
+    #[error(transparent)]
+    Ssh(#[from] crate::core::ssh::SshError),
+
     #[error("{context}: {source}")]
     Io {
         context: String,

@@ -1,0 +1,63 @@
+# scene dialog_new_child (src/tui/view/tests/golden.rs)
+== 100x30
+  0 | agent-swarm  ◉ 1 waiting · ● 1 running · ○ 1 idle · ✕ 1 error · ■ 1 stopped        tmux ✓ · v##### |
+  1 |  All 5   ◉ 1   ● 1   ○ 1   ✕ 1   ■ 1                                                               |
+  2 | SESSIONS 5 ────────────────────────────┬─ PREVIEW ─────────────────────────────────────────────────|
+  3 | ▾ (ungrouped) (1)                  ✕ 1 │ 日本語のタイトルはとても長いです本当…  ✕ error    claude  |
+  4 | └─ ✕ 日本語のタイトルはとても…  claude │                                                           |
+  5 | ▾ work (3)                     ◉ 1 ● 1 │ Status        ✕ error · 1m ago                            |
+  6 | ├─ ● api  ┏ New child of '日本語のタイトルはとても長いです本当に長い' ━━━━━━━━━━━━━━━━━┓本当に長い |
+  7 | │  └─ ◉ ap┃                                                                            ┃           |
+  8 | └─ ○ a rea┃ ▌ Name      optional: defaults to the directory name                       ┃           |
+  9 | ▾ personal┃                                                                            ┃           |
+ 10 | └─ ■ docs ┃   Path      /work/日本語のタイトルはとても長いです本当に長い               ┃           |
+ 11 |           ┃                                                                            ┃────────── |
+ 12 |           ┃   Group     none                                                           ┃           |
+ 13 |           ┃                                                                            ┃           |
+ 14 |           ┃   Tool        claude                                                       ┃           |
+ 15 |           ┃                                                                            ┃           |
+ 16 |           ┃   Account     default                                                      ┃           |
+ 17 |           ┃                                                                            ┃           |
+ 18 |           ┃   Start       yes                                                          ┃           |
+ 19 |           ┃                                                                            ┃           |
+ 20 |           ┃                                                                            ┃           |
+ 21 |           ┃ Tab/↑↓ field · ←→ change · Enter create · Esc cancel                       ┃           |
+ 22 |           ┃                                                                            ┃           |
+ 23 |           ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛           |
+ 24 |                                        │                                                           |
+ 25 |                                        │                                                           |
+ 26 |                                        │                                                           |
+ 27 |                                        │                                                           |
+ 28 |────────────────────────────────────────┴───────────────────────────────────────────────────────────|
+ 29 |  ⏎  start+attach   s  start   n  new  │   /  filter   ⇥  status              │   ?  keys   q  quit |
+-- styles
+  0 0-99 -/-+DIM
+  1 0-99 -/-+DIM
+  2 0-99 -/-+DIM
+  3 0-42 -/-+DIM  44 -/-+DIM  46 -/-+DIM  48 -/-+DIM  50 -/-+DIM  52 -/-+DIM  54 -/-+DIM  56 -/-+DIM  58 -/-+DIM  60 -/-+DIM  62 -/-+DIM  64 -/-+DIM  66 -/-+DIM  68 -/-+DIM  70 -/-+DIM  72 -/-+DIM  74 -/-+DIM  76 -/-+DIM  78-99 -/-+DIM
+  4 0-6 -/-+DIM  8 -/-+DIM  10 -/-+DIM  12 -/-+DIM  14 -/-+DIM  16 -/-+DIM  18 -/-+DIM  20 -/-+DIM  22 -/-+DIM  24 -/-+DIM  26 -/-+DIM  28 -/-+DIM  30-99 -/-+DIM
+  5 0-99 -/-+DIM
+  6 0-10 -/-+DIM  11 Green/-  12-27 Green/-+BOLD  29 Green/-+BOLD  31 Green/-+BOLD  33 Green/-+BOLD  35 Green/-+BOLD  37 Green/-+BOLD  39 Green/-+BOLD  41 Green/-+BOLD  43 Green/-+BOLD  45 Green/-+BOLD  47 Green/-+BOLD  49 Green/-+BOLD  51 Green/-+BOLD  53 Green/-+BOLD  55 Green/-+BOLD  57 Green/-+BOLD  59 Green/-+BOLD  61 Green/-+BOLD  63 Green/-+BOLD  65 Green/-+BOLD  67 Green/-+BOLD  69-70 Green/-+BOLD  71-88 Green/-  89 -/-+DIM  91 -/-+DIM  93 -/-+DIM  95 -/-+DIM  97 -/-+DIM  99 -/-+DIM
+  7 0-10 -/-+DIM  11 Green/-  88 Green/-  89-99 -/-+DIM
+  8 0-10 -/-+DIM  11 Green/-  13-22 Blue/-+BOLD  24 -/-+REVERSED  25-64 -/-+DIM+ITALIC+REVERSED  65-86 -/-+REVERSED  88 Green/-  89-99 -/-+DIM
+  9 0-10 -/-+DIM  11 Green/-  88 Green/-  89-99 -/-+DIM
+ 10 0-10 -/-+DIM  11 Green/-  24-31 -/-+UNDERLINED  33 -/-+UNDERLINED  35 -/-+UNDERLINED  37 -/-+UNDERLINED  39 -/-+UNDERLINED  41 -/-+UNDERLINED  43 -/-+UNDERLINED  45 -/-+UNDERLINED  47 -/-+UNDERLINED  49 -/-+UNDERLINED  51 -/-+UNDERLINED  53 -/-+UNDERLINED  55 -/-+UNDERLINED  57 -/-+UNDERLINED  59 -/-+UNDERLINED  61 -/-+UNDERLINED  63 -/-+UNDERLINED  65 -/-+UNDERLINED  67 -/-+UNDERLINED  69 -/-+UNDERLINED  71 -/-+UNDERLINED  73-86 -/-+UNDERLINED  88 Green/-  89-99 -/-+DIM
+ 11 0-10 -/-+DIM  11 Green/-  88 Green/-  89-99 -/-+DIM
+ 12 0-10 -/-+DIM  11 Green/-  24 -/-+UNDERLINED  25-28 -/-+DIM+ITALIC+UNDERLINED  29-86 -/-+UNDERLINED  88 Green/-  89-99 -/-+DIM
+ 13 0-10 -/-+DIM  11 Green/-  88 Green/-  89-99 -/-+DIM
+ 14 0-10 -/-+DIM  11 Green/-  24-86 -/-+UNDERLINED  88 Green/-  89-99 -/-+DIM
+ 15 0-10 -/-+DIM  11 Green/-  88 Green/-  89-99 -/-+DIM
+ 16 0-10 -/-+DIM  11 Green/-  24-86 -/-+UNDERLINED  88 Green/-  89-99 -/-+DIM
+ 17 0-10 -/-+DIM  11 Green/-  88 Green/-  89-99 -/-+DIM
+ 18 0-10 -/-+DIM  11 Green/-  24-86 -/-+UNDERLINED  88 Green/-  89-99 -/-+DIM
+ 19 0-10 -/-+DIM  11 Green/-  88 Green/-  89-99 -/-+DIM
+ 20 0-10 -/-+DIM  11 Green/-  88 Green/-  89-99 -/-+DIM
+ 21 0-10 -/-+DIM  11 Green/-  13-64 -/-+DIM  88 Green/-  89-99 -/-+DIM
+ 22 0-10 -/-+DIM  11 Green/-  88 Green/-  89-99 -/-+DIM
+ 23 0-10 -/-+DIM  11-88 Green/-  89-99 -/-+DIM
+ 24 0-99 -/-+DIM
+ 25 0-99 -/-+DIM
+ 26 0-99 -/-+DIM
+ 27 0-99 -/-+DIM
+ 28 0-99 -/-+DIM
+ 29 0-99 -/-+DIM

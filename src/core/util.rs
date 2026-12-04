@@ -55,6 +55,15 @@ pub fn expand_tilde(p: &str, home: Option<&Path>) -> PathBuf {
     PathBuf::from(p)
 }
 
+/// The real uid of this process (the owner of `/proc/self`; 0 if that
+/// cannot be read).
+pub fn current_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self")
+        .map(|m| m.uid())
+        .unwrap_or(0)
+}
+
 /// The user's home directory from `$HOME`.
 pub fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")

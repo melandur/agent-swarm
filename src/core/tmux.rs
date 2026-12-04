@@ -151,7 +151,8 @@ impl Output {
 }
 
 /// The primary pane of one tmux session, as seen by `list-panes -a`.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct PaneInfo {
     pub session_name: String,
     pub window_index: u32,
@@ -176,7 +177,8 @@ pub struct PaneInfo {
 }
 
 /// All sessions on the server, from exactly one tmux call.
-#[derive(Debug, Clone, Default, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct TmuxSnapshot {
     /// False when no server is running (then `sessions` is empty).
     pub server_running: bool,
@@ -534,7 +536,7 @@ impl Tmux {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/tmp"));
-        base.join(format!("tmux-{}", current_uid()))
+        base.join(format!("tmux-{}", crate::core::util::current_uid()))
             .join(&self.socket)
     }
 
@@ -543,7 +545,8 @@ impl Tmux {
         &self.binary
     }
 
-    /// Run tmux with `args` (after `-L <socket>`), with the timeout applied.
+    /// Run tmux with `args` (after `-L <socket> -u`), with the timeout
+    /// applied.
     pub fn run(
         &self,
         op: &'static str,
@@ -571,7 +574,11 @@ impl Tmux {
             }
             None => Command::new(&self.binary),
         };
-        cmd.arg("-L").arg(&self.socket).args(args);
+        // `-u`: the output is UTF-8 whatever the locale. Without a UTF-8
+        // `LC_ALL`/`LC_CTYPE`/`LANG` (an sshd session often has none) tmux
+        // replaces the unit separators of `-F` formats, and non-ASCII
+        // text, with `_`, and every pane would look gone.
+        cmd.arg("-L").arg(&self.socket).arg("-u").args(args);
         let program = wrap.first().unwrap_or(&self.binary).clone();
         let out = self.exec(op, cmd, &program, stdin)?;
         log::trace!("tmux {op} {:?} -> {:?}", args, out.code);
@@ -1420,13 +1427,6 @@ pub fn is_shell_command(cmd: &str) -> bool {
     )
 }
 
-fn current_uid() -> u32 {
-    use std::os::unix::fs::MetadataExt;
-    std::fs::metadata("/proc/self")
-        .map(|m| m.uid())
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1774,5 +1774,95 @@ mod tests {
             return;
         }
         panic!("could not exec fake tmux");
+    }
+
+    /// Every call on the server passes `-L <socket> -u` before anything
+    /// else (`-u`: UTF-8 output whatever the locale of an sshd session):
+    /// a fake tmux records the arguments of each call. (`attach` is not
+    /// run here: it hands over the terminal and reads `$TMUX`; `version`
+    /// is `tmux -V` and talks to no server.)
+    #[test]
+    fn every_server_call_passes_the_socket_and_utf8_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = dir.path().join("args");
+        let fake = dir.path().join("tmux");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\nprintf '%s|' \"$@\" >> '{}'\necho >> '{}'\n",
+                log.display(),
+                log.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let t = Tmux::new(&fake.to_string_lossy(), "sock", Duration::from_secs(30));
+        // ETXTBSY: another test thread forked while the script was open
+        // for writing; once one exec worked the script is free.
+        let mut probe = t.run("probe", &["probe"], None);
+        for _ in 0..50 {
+            match &probe {
+                Err(TmuxError::Spawn(e)) if e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    probe = t.run("probe", &["probe"], None);
+                }
+                _ => break,
+            }
+        }
+        probe.unwrap();
+        // the answers of an empty fake are not the point: only the calls
+        let cwd = dir.path().to_path_buf();
+        let argv = vec!["sh".to_string()];
+        let _ = t.list_panes();
+        let _ = t.server_running();
+        let _ = t.list_session_names();
+        let _ = t.session_attached("as-1");
+        let _ = t.has_session("as-1");
+        let _ = t.new_session(&NewSessionSpec {
+            name: "as-1",
+            cwd: &cwd,
+            env: &[],
+            argv: &argv,
+            width: 80,
+            height: 24,
+            server_conf: None,
+            wrap: &[],
+            before: &[],
+            after: &[],
+        });
+        let _ = t.server_info();
+        let _ = t.capture_panes(&["%1"], 5);
+        let _ = t.kill_panes(&["%1"]);
+        let _ = t.kill_session("as-1");
+        let _ = t.capture_pane("as-1", 5, false);
+        let _ = t.send_text("as-1", "hi", true, Duration::ZERO);
+        let _ = t.send_keys("as-1", &["Enter"]);
+        let _ = t.typing_target("as-1", Some("%1"));
+        let _ = t.list_buffers();
+        let _ = t.delete_buffer("b");
+        let _ = t.show_global_option("status");
+        let _ = t.source_file(Path::new("/x.conf"));
+        let _ = t.kill_server();
+        let text = std::fs::read_to_string(&log).unwrap();
+        let calls: Vec<&str> = text.lines().collect();
+        // at least one call per method above, the probe first
+        assert!(calls.len() >= 21, "{text}");
+        assert_eq!(calls[0], "-L|sock|-u|probe|");
+        for c in &calls {
+            assert!(c.starts_with("-L|sock|-u|"), "{c:?}\n{text}");
+            assert_eq!(c.matches("|-u|").count(), 1, "{c:?}");
+        }
+        // the commands themselves follow (spot checks)
+        for cmd in [
+            "kill-session|-t|=as-1|",
+            "kill-server|",
+            "source-file|/x.conf|",
+        ] {
+            assert!(
+                calls.iter().any(|c| c == &format!("-L|sock|-u|{cmd}")),
+                "{cmd}\n{text}"
+            );
+        }
     }
 }

@@ -1,0 +1,65 @@
+# scene empty (src/tui/view/tests/golden.rs)
+== 100x20
+  0 | ● ● ○ agent-swarm  no sessions                                        pass 2.3ms · tmux ✓ · v##### |
+  1 |  All 0   ◉ 0   ● 0   ○ 0   ✕ 0   ■ 0                                                               |
+  2 | SESSIONS 0 ────────────────────────────┬─ PREVIEW ─────────────────────────────────────────────────|
+  3 | No sessions yet.                       │ No session selected.                                      |
+  4 |                                        │                                                           |
+  5 | Press n to create one.                 │                                                           |
+  6 |                                        │                                                           |
+  7 |                                        │                                                           |
+  8 |                                        │                                                           |
+  9 |                                        │                                                           |
+ 10 |                                        │                                                           |
+ 11 |                                        │                                                           |
+ 12 |                                        │                                                           |
+ 13 |                                        │                                                           |
+ 14 |                                        │                                                           |
+ 15 |                                        │                                                           |
+ 16 |                                        │                                                           |
+ 17 |                                        │                                                           |
+ 18 |────────────────────────────────────────┴───────────────────────────────────────────────────────────|
+ 19 |  n  new  │   /  filter   ⇥  status   A  archived                             │   ?  keys   q  quit |
+-- styles
+  0 1 Green/-  3 Yellow/-  7-17 Blue/-+BOLD  20-30 -/-+DIM  71-80 -/-+DIM  81-83 DarkGray/-  89 Green/-  90-92 DarkGray/-  93-98 -/-+DIM
+  1 1-7 -/-+BOLD+REVERSED  10-13 DarkGray/-  16-19 DarkGray/-  22-25 DarkGray/-  28-31 DarkGray/-  34-37 DarkGray/-
+  2 1-8 Blue/-+BOLD  12-42 DarkGray/-  43-49 Blue/-+BOLD  51-99 DarkGray/-
+  3 40 DarkGray/-  42-61 -/-+DIM+ITALIC
+  4 40 DarkGray/-
+  5 7 Blue/-+BOLD  40 DarkGray/-
+  6 40 DarkGray/-
+  7 40 DarkGray/-
+  8 40 DarkGray/-
+  9 40 DarkGray/-
+ 10 40 DarkGray/-
+ 11 40 DarkGray/-
+ 12 40 DarkGray/-
+ 13 40 DarkGray/-
+ 14 40 DarkGray/-
+ 15 40 DarkGray/-
+ 16 40 DarkGray/-
+ 17 40 DarkGray/-
+ 18 0-99 DarkGray/-
+ 19 1-3 Blue/-+BOLD+REVERSED  8-12 DarkGray/-  13-15 Blue/-+BOLD+REVERSED  25-27 Blue/-+BOLD+REVERSED  37-39 Blue/-+BOLD+REVERSED  76-80 DarkGray/-  81-83 Blue/-+BOLD+REVERSED  84-88 -/-+DIM  91-93 Blue/-+BOLD+REVERSED  94-98 -/-+DIM
+== 40x10
+  0 | agent-swarm  no sessions        tmux ✓ |
+  1 | SESSIONS 0 ─────────────────────────── |
+  2 | No sessions yet.                       |
+  3 |                                        |
+  4 | Press n to create one.                 |
+  5 |                                        |
+  6 |                                        |
+  7 |                                        |
+  8 |────────────────────────────────────────|
+  9 |  n  new          │   ?  keys   q  quit |
+-- styles
+  0 1-11 Blue/-+BOLD  14-24 -/-+DIM  38 Green/-
+  1 1-8 Blue/-+BOLD  12-38 DarkGray/-
+  2 -
+  3 -
+  4 7 Blue/-+BOLD
+  5 -
+  6 -
+  7 -
+  8 0-39 DarkGray/-
+  9 1-3 Blue/-+BOLD+REVERSED  16-20 DarkGray/-  21-23 Blue/-+BOLD+REVERSED  24-28 -/-+DIM  31-33 Blue/-+BOLD+REVERSED  34-38 -/-+DIM

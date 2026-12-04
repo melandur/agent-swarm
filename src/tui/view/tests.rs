@@ -1508,7 +1508,7 @@ fn footer_offers_what_the_selection_can_do() {
 /// it was taken (and what it asked for would be done by the core), or
 /// refused / did nothing.
 fn accepted(app: &mut App, cmd: Cmd) -> Result<(), String> {
-    use crate::tui::app::{Action, ConfirmKind, Dialog, Effect};
+    use crate::tui::app::{Action, ConfirmKind, Dialog, Effect, SessionKey};
     let Some(k) = app.keymap.keys(cmd).first().copied() else {
         return Err("unbound".into());
     };
@@ -1532,8 +1532,8 @@ fn accepted(app: &mut App, cmd: Cmd) -> Result<(), String> {
     // restart only do something to a running one (a restart of a stopped
     // one is a start); ack only changes a finished turn. Written out here
     // from the core, not with the app's own predicates.
-    let session = |id: &str| app.session(id).unwrap().clone();
-    let live_pane = |s: &Session| app.pane(s).is_some_and(|p| !p.dead);
+    let session = |id: &str| app.session(&SessionKey::local(id)).unwrap().clone();
+    let live_pane = |s: &Session| app.pane(&HostId::Local, s).is_some_and(|p| !p.dead);
     let running = |s: &Session| s.status.is_live() || live_pane(s);
     let startable = |s: &Session| !running(s) && s.archived_at.is_none();
     for e in &fx {
@@ -1552,7 +1552,7 @@ fn accepted(app: &mut App, cmd: Cmd) -> Result<(), String> {
                 }
                 _ => true,
             },
-            Effect::Attach(id) => live_pane(&session(id)),
+            Effect::Attach(k) => live_pane(&session(&k.id)),
             _ => true,
         };
         if !ok {
@@ -1560,7 +1560,7 @@ fn accepted(app: &mut App, cmd: Cmd) -> Result<(), String> {
         }
     }
     if let Mode::Dialog(Dialog::Confirm(c)) = &app.mode {
-        if let ConfirmKind::StartAttach(id) = &c.kind {
+        if let ConfirmKind::StartAttach(SessionKey { id, .. }) = &c.kind {
             if !startable(&session(id)) {
                 return Err(format!("starting {id} would be refused"));
             }
@@ -2116,6 +2116,29 @@ fn archived_sessions_count_while_they_are_listed() {
     assert!(lines[2].contains("SESSIONS 0/4 "), "{}", lines[2]);
 }
 
+/// The top border of the dialog shown, from its left corner to its right
+/// one (the screen behind it cut off); `None` without a dialog.
+fn popup_frame_top(buf: &Buffer) -> Option<String> {
+    let l = text(buf).into_iter().find(|l| l.contains('┏'))?;
+    let from = l.find('┏')?;
+    let l = &l[from..];
+    Some(match l.rfind('┓') {
+        Some(to) => l[..to + '┓'.len_utf8()].to_string(),
+        None => l.to_string(),
+    })
+}
+
+/// A dialog's title leaves at least two cells of the border before the
+/// right corner (the room it is given is the dialog's width less six),
+/// after a space.
+fn leaves_two_border_cells(top: &str) -> bool {
+    let Some(rest) = top.strip_suffix('┓') else {
+        return false;
+    };
+    let before = rest.trim_end_matches('━');
+    rest.chars().count() - before.chars().count() >= 2 && before.ends_with(' ')
+}
+
 /// The rows inside the first popup frame on screen (between its borders).
 fn popup_rows(buf: &Buffer) -> Vec<String> {
     let (x0, y0) = find(buf, "┏").expect("a popup");
@@ -2189,11 +2212,22 @@ fn every_working_key_is_on_the_keys_screen() {
     }
     // states: a session in the middle of the list, an expanded and a
     // collapsed group header, a status filter on
-    let states: [fn() -> App; 4] = [
+    let states: [fn() -> App; 5] = [
         || {
             let mut a = sample_app((120, 40));
             key(&mut a, KeyCode::Down);
             key(&mut a, KeyCode::Down);
+            a
+        },
+        // another machine of [hosts] (its keys act only then)
+        || {
+            let mut a = sample_app((120, 40));
+            a.add_remote(
+                "nugget",
+                "nugget",
+                crate::core::api::GroupSelection::Nothing,
+                None,
+            );
             a
         },
         || {
@@ -2272,7 +2306,25 @@ fn every_working_key_is_on_the_keys_screen() {
         assert!(working.contains(&Key::parse(k).unwrap()), "{k}");
     }
     // the keybinding screen: one row per action with all of its keys
+    // (those for other machines without [hosts]: none)
     let mut app = sample_app((120, 60));
+    key(&mut app, KeyCode::Char('?'));
+    let rows = popup_rows(&draw(&app, 120, 60));
+    for id in ["connect", "host_groups"] {
+        assert!(
+            !rows
+                .iter()
+                .any(|r| r.trim_end().ends_with(&format!(" {id}"))),
+            "{id}"
+        );
+    }
+    let mut app = sample_app((120, 60));
+    app.add_remote(
+        "nugget",
+        "nugget",
+        crate::core::api::GroupSelection::Nothing,
+        None,
+    );
     key(&mut app, KeyCode::Char('?'));
     let rows = popup_rows(&draw(&app, 120, 60));
     for d in &ACTIONS {
@@ -2987,7 +3039,7 @@ fn text_roles_follow_agent_deck_in_both_themes() {
     fn title_is(t: &'static str) -> impl Fn(&App, &Row) -> bool {
         move |a, r| match r {
             Row::Session { index, .. } => a.sessions[*index].title.starts_with(t),
-            Row::Group { .. } => false,
+            Row::Group { .. } | Row::Host { .. } => false,
         }
     }
     let none = Modifier::empty();
@@ -4205,6 +4257,892 @@ fn the_notification_screen_shows_every_setting_and_fits_any_size() {
                     assert!(width(&r) <= inner, "{w}x{h}: {r:?}");
                 }
             }
+        }
+    }
+}
+
+// ----- several machines ----------------------------------------------------------
+
+/// The sample app with machine `nugget` known and its pass delivered.
+fn with_nugget(app: &mut App, sessions: Vec<Session>, groups: Vec<Group>) {
+    use crate::tui::app::HostId;
+    app.add_host("nugget");
+    let snap = TmuxSnapshot {
+        server_running: true,
+        taken_at_ms: WALL0,
+        sessions: sessions
+            .iter()
+            .filter(|s| s.status.is_live())
+            .map(|s| (s.tmux_session.clone(), pane(&s.tmux_session)))
+            .collect::<HashMap<_, _>>(),
+        server_start: None,
+        server_pid: None,
+    };
+    app.update(
+        Msg::status(
+            HostId::remote("nugget"),
+            StatusUpdate {
+                sessions: Some(sessions),
+                groups: Some(groups),
+                snapshot: Some(snap),
+                elapsed: Duration::from_millis(9),
+                ..StatusUpdate::default()
+            },
+        ),
+        now(),
+    );
+}
+
+#[test]
+fn only_this_machine_draws_exactly_as_before_a_machine_came_and_went() {
+    for (w, h) in [(120, 30), (80, 24), (40, 12), (20, 6)] {
+        let mut app = sample_app((w, h));
+        let before = draw(&app, w, h);
+        with_nugget(
+            &mut app,
+            vec![sess("a1", "getaway", Some("herald"), Status::Running)],
+            vec![group("herald")],
+        );
+        assert_ne!(draw(&app, w, h), before, "{w}x{h}");
+        assert!(app.remove_host(&crate::tui::app::HostId::remote("nugget")));
+        app.update(Msg::Tick, now());
+        // every cell and style
+        assert_eq!(draw(&app, w, h), before, "{w}x{h}");
+    }
+}
+
+#[test]
+fn machine_rows_show_name_and_counts_and_indent_their_rows() {
+    let mut app = sample_app((120, 30));
+    // the same id as this machine's api (a1)
+    with_nugget(
+        &mut app,
+        vec![
+            sess("a1", "getaway", Some("herald"), Status::Running),
+            sess("n2", "shell", None, Status::Idle),
+        ],
+        vec![group("herald")],
+    );
+    app.add_host("uplink");
+    let buf = draw(&app, 120, 30);
+    let s = screen(&buf);
+    let lines = text(&buf);
+    let local = &lines[usize::from(row_of(&buf, "▾ local"))];
+    assert!(local.starts_with(" ▾ local "), "{s}");
+    // every status of the machine, waiting first
+    assert!(local.contains("◉ 1 ✕ 1 ● 1 ○ 1 ■ 1"), "{local}");
+    let nugget = &lines[usize::from(row_of(&buf, "▾ nugget"))];
+    assert!(nugget.contains("● 1 ○ 1"), "{nugget}");
+    // no sessions there (never loaded)
+    assert!(s.contains("▾ uplink  no sessions"), "{s}");
+    // groups and their sessions are indented under their machine
+    assert!(s.contains("   ▾ work (3)"), "{s}");
+    assert!(s.contains("   ▾ herald (1)"), "{s}");
+    let gw = lines.iter().position(|l| l.contains("● getaway")).unwrap();
+    assert!(lines[gw].starts_with("   └─ ● getaway"), "{}", lines[gw]);
+    // a machine with only ungrouped sessions next to a group: the
+    // ungrouped header, as on one machine
+    assert!(s.contains("   ▾ (ungrouped) (1)"), "{s}");
+    // the header counts every machine
+    assert!(lines[0].contains("● 2 running"), "{}", lines[0]);
+    assert!(lines[0].contains("○ 2 idle"), "{}", lines[0]);
+    // SESSIONS counts every machine's
+    assert!(s.contains("SESSIONS 7"), "{s}");
+}
+
+#[test]
+fn a_machine_row_has_its_preview_and_footer() {
+    use crate::tui::app::HostId;
+    let mut app = sample_app((120, 30));
+    with_nugget(
+        &mut app,
+        vec![sess("n1", "getaway", Some("herald"), Status::Running)],
+        vec![group("herald")],
+    );
+    let i = app
+        .rows
+        .iter()
+        .position(|r| matches!(r, Row::Host { host, .. } if *host == HostId::remote("nugget")))
+        .unwrap();
+    app.selected = i;
+    app.update(Msg::Tick, now());
+    let s = screen(&draw(&app, 120, 30));
+    assert!(s.contains("Machine"), "{s}");
+    assert!(s.contains("another machine"), "{s}");
+    assert!(s.contains("expanded"), "{s}");
+    assert!(s.contains("getaway"), "{s}");
+    // the footer offers folding it
+    assert!(s.contains("fold"), "{s}");
+    key(&mut app, KeyCode::Char('h'));
+    let s = screen(&draw(&app, 120, 30));
+    assert!(s.contains("▸ nugget"), "{s}");
+    assert!(s.contains("folded"), "{s}");
+    assert!(s.contains("expand"), "{s}");
+    // this machine's row
+    app.selected = 0;
+    app.update(Msg::Tick, now());
+    let s = screen(&draw(&app, 120, 30));
+    assert!(s.contains("this machine"), "{s}");
+}
+
+#[test]
+fn another_machines_session_shows_its_own_state_and_preview() {
+    use crate::tui::app::{HostId, PreviewError, SessionKey};
+    let mut app = sample_app((120, 30));
+    // the same id as this machine's api-tests (a2)
+    let mut gw = sess("a2", "getaway", Some("herald"), Status::Idle);
+    gw.status_detail = None;
+    with_nugget(&mut app, vec![gw], vec![group("herald")]);
+    let i = app
+        .rows
+        .iter()
+        .position(|r| matches!(r, Row::Session { host, .. } if !host.is_local()))
+        .unwrap();
+    app.selected = i;
+    app.update(Msg::Tick, now());
+    app.update(
+        Msg::preview(
+            HostId::remote("nugget"),
+            PreviewUpdate {
+                id: "a2".into(),
+                result: Err(PreviewError::Failed(
+                    "not supported yet: a preview on nugget (another machine)".into(),
+                )),
+                activity: 0,
+                captured_at_ms: WALL0,
+                lines: 20,
+                recorded: false,
+            },
+        ),
+        now(),
+    );
+    assert!(
+        app.preview
+            .cache
+            .contains_key(&SessionKey::new(HostId::remote("nugget"), "a2"))
+    );
+    let s = screen(&draw(&app, 120, 30));
+    assert!(s.contains("preview failed: not supported yet"), "{s}");
+    // its own fields, not this machine's a2 (api-tests, waiting)
+    assert!(s.contains("│ getaway  ○ idle"), "{s}");
+    assert!(s.contains("Group         herald"), "{s}");
+    assert!(!s.contains("│ api-tests"), "{s}");
+}
+
+#[test]
+fn machine_rows_draw_in_any_size() {
+    for w in 0..70u16 {
+        for h in [0u16, 1, 3, 8, 20] {
+            let mut app = sample_app((w, h));
+            with_nugget(
+                &mut app,
+                vec![sess("n1", "日本語のタイトル", Some("🚀"), Status::Waiting)],
+                vec![group("🚀")],
+            );
+            app.add_host("a-very-long-machine-name_with_underscores");
+            for _ in 0..12 {
+                key(&mut app, KeyCode::Char('j'));
+                let _ = draw(&app, w, h);
+            }
+        }
+    }
+}
+
+mod golden;
+
+// ----- machines of [hosts] (step 2B) ---------------------------------------------
+
+mod machines {
+    use super::*;
+    use crate::core::api::{GroupCount, GroupSelection, Snapshot};
+    use crate::core::hosts::{
+        Cached, ClockOffset, Failure, Fetched, HostEvent, HostEventKind, HostState, Problem,
+    };
+    use crate::tui::app::HostId;
+
+    mod details;
+
+    fn failed(problem: Problem, open: bool) -> HostState {
+        HostState::Failed(Failure {
+            problem,
+            detail:
+                "ssh: connect to host nugget port 22: No route to host (a long reason that goes on)"
+                    .into(),
+            connection_open: open,
+        })
+    }
+
+    fn ev(app: &mut App, name: &str, kind: HostEventKind) {
+        app.update(
+            Msg::host_event(HostEvent {
+                host: name.into(),
+                kind,
+            }),
+            now(),
+        );
+    }
+
+    fn snap(sessions: &[Session], groups: &[Group]) -> Snapshot {
+        Snapshot {
+            version: env!("CARGO_PKG_VERSION").into(),
+            all_groups: groups
+                .iter()
+                .map(|g| GroupCount {
+                    name: g.name.clone(),
+                    sessions: 1,
+                    archived: 0,
+                })
+                .chain([GroupCount {
+                    name: "other".into(),
+                    sessions: 4,
+                    archived: 2,
+                }])
+                .collect(),
+            groups: groups.to_vec(),
+            sessions: sessions.to_vec(),
+            panes: Some(TmuxSnapshot {
+                server_running: true,
+                taken_at_ms: WALL0,
+                sessions: sessions
+                    .iter()
+                    .filter(|s| s.status.is_live())
+                    .map(|s| (s.tmux_session.clone(), pane(&s.tmux_session)))
+                    .collect::<HashMap<_, _>>(),
+                server_start: None,
+                server_pid: None,
+            }),
+            ..Snapshot::default()
+        }
+    }
+
+    /// The sample app with machine `name` of [hosts], connected with one
+    /// running session in group herald when `connected`.
+    fn with_machine(app: &mut App, name: &str, state: HostState) {
+        app.add_remote(
+            name,
+            name,
+            GroupSelection::Groups(vec!["herald".into()]),
+            None,
+        );
+        if state == HostState::Connected {
+            ev(app, name, HostEventKind::State(HostState::Connected));
+            let s = vec![sess("n1", "getaway", Some("herald"), Status::Running)];
+            let f = Fetched {
+                snapshot: snap(&s, &[group("herald")]),
+                groups: GroupSelection::Groups(vec!["herald".into()]),
+                call: Duration::from_millis(30),
+                rtt: Duration::from_millis(12),
+                clock: None,
+                received_ms: WALL0,
+            };
+            ev(app, name, HostEventKind::Snapshot(Box::new(f)));
+        }
+        ev(app, name, HostEventKind::State(state));
+    }
+
+    fn states() -> Vec<(HostState, &'static str)> {
+        vec![
+            (HostState::NotConnected, "not connected · ⏎ connects"),
+            (HostState::Waiting, "waiting to connect"),
+            (HostState::Connecting, "connecting… touch your key"),
+            (HostState::Connected, "connected · 12 ms"),
+            (HostState::Lost, "⚠ connection lost · ⏎ reconnects"),
+            (failed(Problem::Unreachable, false), "⚠ unreachable"),
+            (failed(Problem::LoginFailed, false), "⚠ login failed"),
+            (failed(Problem::UnknownHostKey, false), "⚠ unknown host key"),
+            (
+                failed(Problem::AgentSwarmMissing, true),
+                "⚠ agent-swarm not found",
+            ),
+            (failed(Problem::NeedsUpdate, true), "⚠ needs update"),
+            (failed(Problem::TimedOut, false), "⚠ timed out"),
+            (failed(Problem::SshMissing, false), "⚠ ssh not found"),
+            (failed(Problem::Error, true), "⚠ error"),
+        ]
+    }
+
+    fn host_line(buf: &Buffer, name: &str) -> String {
+        let lines = text(buf);
+        let i = lines
+            .iter()
+            .position(|l| l.contains(&format!("▾ {name}")) || l.contains(&format!("▸ {name}")))
+            .unwrap_or_else(|| panic!("no row of {name}:\n{}", lines.join("\n")));
+        // (the list's part of the line)
+        lines[i].split('│').next().unwrap_or("").to_string()
+    }
+
+    #[test]
+    fn a_machine_row_shows_its_state_in_words_in_every_state() {
+        for (state, words) in states() {
+            let mut app = sample_app((120, 30));
+            with_machine(&mut app, "nugget", state.clone());
+            let buf = draw(&app, 120, 30);
+            let l = host_line(&buf, "nugget");
+            assert!(l.contains(&format!("nugget  {words}")), "{state:?}: {l}");
+        }
+    }
+
+    #[test]
+    fn a_connected_machine_row_has_its_counts_right() {
+        let mut app = sample_app((120, 30));
+        with_machine(&mut app, "nugget", HostState::Connected);
+        let l = host_line(&draw(&app, 120, 30), "nugget");
+        assert!(l.trim_end().ends_with("● 1"), "{l}");
+        // the header counts it
+        let s = screen(&draw(&app, 120, 30));
+        assert!(s.contains("● 2 running"), "{s}");
+    }
+
+    #[test]
+    fn narrow_machine_rows_keep_the_name_longest_then_the_state() {
+        let name = "nugget";
+        let mut app = sample_app((120, 30));
+        with_machine(&mut app, name, HostState::Connected);
+        // wide: name, state with its round trip, counts
+        let l = host_line(&draw(&app, 120, 30), name);
+        assert!(l.contains("connected · 12 ms") && l.contains("● 1"), "{l}");
+        // the list narrows (a narrow screen: the list alone)
+        let mut seen_counts_only_with_state = true;
+        for w in (8..60u16).rev() {
+            app.update(Msg::Resize(w, 30), now());
+            let buf = draw(&app, w, 30);
+            let l = host_line(&buf, &name[..1]);
+            let has_counts = l.contains("● 1");
+            let has_state = l.contains("connected");
+            if has_counts && !has_state {
+                seen_counts_only_with_state = false;
+            }
+            if has_state {
+                assert!(l.contains(name), "{w}: {l}");
+            }
+            assert!(width(&l) <= usize::from(w), "{w}: {l}");
+        }
+        assert!(seen_counts_only_with_state, "counts outlived the state");
+        // very narrow: still the start of the name
+        app.update(Msg::Resize(12, 30), now());
+        let l = host_line(&draw(&app, 12, 30), "nug");
+        assert!(!l.contains("connected"), "{l}");
+    }
+
+    #[test]
+    fn machine_rows_draw_in_every_state_at_any_width_with_long_and_wide_names() {
+        for (state, _) in states() {
+            for name in [
+                "nugget",
+                "a-very-long-machine-name_with_underscores",
+                "日本語のマシン",
+            ] {
+                for w in [0u16, 1, 5, 12, 20, 40, 80, 160] {
+                    let mut app = sample_app((w, 20));
+                    with_machine(&mut app, name, state.clone());
+                    let buf = draw(&app, w, 20);
+                    for l in text(&buf) {
+                        assert!(width(&l) <= usize::from(w), "{state:?} {name} {w}: {l}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_machine_rows_preview_tells_all_about_its_connection() {
+        let mut app = sample_app((140, 40));
+        with_machine(&mut app, "nugget", failed(Problem::LoginFailed, false));
+        let i = app
+            .rows
+            .iter()
+            .position(|r| matches!(r, Row::Host { host, .. } if *host == HostId::remote("nugget")))
+            .unwrap();
+        app.selected = i;
+        app.update(Msg::Tick, now());
+        let s = screen(&draw(&app, 140, 40));
+        assert!(s.contains("SSH"), "{s}");
+        assert!(s.contains("⚠ login failed"), "{s}");
+        assert!(s.contains("No route to host"), "{s}");
+        assert!(s.contains("a long reason that goes on"), "full reason: {s}");
+        assert!(s.contains("agent-swarm host connect nugget"), "{s}");
+        assert!(s.contains("never (since this start)"), "{s}");
+        assert!(s.contains("Its sessions show once it is connected."), "{s}");
+        // the footer: connect (Enter), groups not yet known
+        assert!(s.contains("connect"), "{s}");
+        // connected: version, round trip, groups, missing ones
+        let mut app = sample_app((140, 40));
+        app.add_remote(
+            "nugget",
+            "me@nugget",
+            GroupSelection::Groups(vec!["herald".into(), "gone".into()]),
+            None,
+        );
+        ev(
+            &mut app,
+            "nugget",
+            HostEventKind::State(HostState::Connected),
+        );
+        let sessions = vec![sess("n1", "getaway", Some("herald"), Status::Running)];
+        let mut sn = snap(&sessions, &[group("herald")]);
+        sn.version = "0.0.1".into();
+        sn.host.hostname = "nug.lan".into();
+        sn.error = None;
+        let f = Fetched {
+            snapshot: sn,
+            groups: GroupSelection::Groups(vec!["herald".into(), "gone".into()]),
+            call: Duration::from_millis(30),
+            rtt: Duration::from_millis(12),
+            clock: Some(ClockOffset::from_ms(-300_000)),
+            received_ms: WALL0 - 5000,
+        };
+        ev(&mut app, "nugget", HostEventKind::Snapshot(Box::new(f)));
+        // (the picker does not open: groups are chosen)
+        let i = app
+            .rows
+            .iter()
+            .position(|r| matches!(r, Row::Host { host, .. } if *host == HostId::remote("nugget")))
+            .unwrap();
+        app.selected = i;
+        app.update(Msg::Tick, now());
+        app.flash = None;
+        let s = screen(&draw(&app, 140, 40));
+        assert!(s.contains("me@nugget"), "{s}");
+        assert!(s.contains("12 ms"), "{s}");
+        assert!(s.contains("0.0.1"), "{s}");
+        assert!(s.contains("it runs agent-swarm 0.0.1, this machine"), "{s}");
+        assert!(s.contains("nug.lan"), "{s}");
+        assert!(s.contains("1 of 2 groups"), "{s}");
+        assert!(s.contains("not there: gone"), "{s}");
+        assert!(s.contains("300s behind this machine"), "{s}");
+        assert!(s.contains("5s ago"), "{s}");
+        assert!(s.contains("disconnect"), "{s}");
+        assert!(s.contains("groups"), "{s}");
+    }
+
+    #[test]
+    fn cached_rows_are_dimmed_with_their_age_and_not_counted() {
+        let mut app = sample_app((120, 30));
+        let before = screen(&draw(&app, 120, 30));
+        app.add_remote("nugget", "nugget", GroupSelection::All, None);
+        let sessions = vec![sess("n1", "getaway", Some("herald"), Status::Running)];
+        ev(
+            &mut app,
+            "nugget",
+            HostEventKind::Cached(Box::new(Cached {
+                snapshot: snap(&sessions, &[group("herald")]),
+                saved_ms: WALL0 - 240_000,
+                age: Duration::from_secs(240),
+                clock: None,
+            })),
+        );
+        ev(
+            &mut app,
+            "nugget",
+            HostEventKind::State(HostState::NotConnected),
+        );
+        let buf = draw(&app, 120, 30);
+        let l = host_line(&buf, "nugget");
+        assert!(l.contains("as of 4m ago"), "{l}");
+        let gw = row_of(&buf, "getaway");
+        let x = text(&buf)[usize::from(gw)].find("getaway").unwrap();
+        let cell = &buf[(u16::try_from(x).unwrap(), gw)];
+        assert_eq!(
+            cell.fg,
+            crate::tui::theme::faint().fg.unwrap_or_default(),
+            "dimmed"
+        );
+        // the header counts this machine's only (as before)
+        let header = |s: &str| s.lines().next().unwrap_or("").to_string();
+        assert_eq!(header(&screen(&buf)), header(&before));
+    }
+
+    #[test]
+    fn a_not_connected_machines_session_preview_says_so() {
+        let mut app = sample_app((120, 30));
+        app.add_remote("nugget", "nugget", GroupSelection::All, None);
+        let sessions = vec![sess("n1", "getaway", Some("herald"), Status::Running)];
+        ev(
+            &mut app,
+            "nugget",
+            HostEventKind::Cached(Box::new(Cached {
+                snapshot: snap(&sessions, &[group("herald")]),
+                saved_ms: WALL0,
+                age: Duration::ZERO,
+                clock: None,
+            })),
+        );
+        let i = app
+            .rows
+            .iter()
+            .position(|r| matches!(r, Row::Session { host, .. } if !host.is_local()))
+            .unwrap();
+        app.selected = i;
+        app.update(Msg::Tick, now());
+        let s = screen(&draw(&app, 120, 30));
+        assert!(
+            s.contains("nugget is not connected: its output shows once"),
+            "{s}"
+        );
+        // a stopped one, connected: what it is (Enter starts it)
+        let mut app = sample_app((120, 30));
+        app.add_remote("nugget", "nugget", GroupSelection::All, None);
+        ev(
+            &mut app,
+            "nugget",
+            HostEventKind::State(HostState::Connected),
+        );
+        let sessions = vec![sess("deadbeef99", "old", None, Status::Stopped)];
+        let f = Fetched {
+            snapshot: snap(&sessions, &[]),
+            groups: GroupSelection::All,
+            call: Duration::ZERO,
+            rtt: Duration::ZERO,
+            clock: None,
+            received_ms: WALL0,
+        };
+        ev(&mut app, "nugget", HostEventKind::Snapshot(Box::new(f)));
+        let i = app
+            .rows
+            .iter()
+            .position(|r| matches!(r, Row::Session { host, .. } if !host.is_local()))
+            .unwrap();
+        app.selected = i;
+        app.update(Msg::Tick, now());
+        let s = screen(&draw(&app, 120, 30));
+        assert!(s.contains("Not running"), "{s}");
+        // (it starts from here now: no hint to start it there)
+        assert!(!s.contains("session start"), "{s}");
+        assert!(!s.contains("not supported yet"), "{s}");
+    }
+
+    #[test]
+    fn an_archived_session_there_says_to_unarchive_it_with_its_machine() {
+        let mut app = sample_app((120, 30));
+        app.add_remote("nugget", "nugget", GroupSelection::All, None);
+        ev(
+            &mut app,
+            "nugget",
+            HostEventKind::State(HostState::Connected),
+        );
+        let mut s = sess("cafe0123456", "ancient", None, Status::Stopped);
+        s.archived_at = Some(WALL0 - 1000);
+        let f = Fetched {
+            snapshot: snap(&[s], &[]),
+            groups: GroupSelection::All,
+            call: Duration::ZERO,
+            rtt: Duration::ZERO,
+            clock: None,
+            received_ms: WALL0,
+        };
+        ev(&mut app, "nugget", HostEventKind::Snapshot(Box::new(f)));
+        key(&mut app, KeyCode::Char('A'));
+        let i = app
+            .rows
+            .iter()
+            .position(|r| matches!(r, Row::Session { host, .. } if !host.is_local()))
+            .unwrap();
+        app.selected = i;
+        app.update(Msg::Tick, now());
+        let s = screen(&draw(&app, 120, 30));
+        assert!(
+            s.contains("agent-swarm -H nugget session unarchive cafe0123"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn the_group_picker_draws_its_lines_ticks_and_errors() {
+        let mut app = sample_app((100, 30));
+        app.add_remote("nugget", "nugget", GroupSelection::Nothing, None);
+        ev(
+            &mut app,
+            "nugget",
+            HostEventKind::State(HostState::Connected),
+        );
+        let f = Fetched {
+            snapshot: snap(&[], &[group("herald"), group("日本語")]),
+            groups: GroupSelection::Nothing,
+            call: Duration::ZERO,
+            rtt: Duration::ZERO,
+            clock: None,
+            received_ms: WALL0,
+        };
+        ev(&mut app, "nugget", HostEventKind::Snapshot(Box::new(f)));
+        assert!(screen(&draw(&app, 100, 30)).contains("Groups shown of nugget"));
+        let rows = popup_rows(&draw(&app, 100, 30));
+        let all = rows.join("\n");
+        assert!(all.contains("Choose which groups"), "{all}");
+        assert!(all.contains("▶ [ ] all groups, also new ones"), "{all}");
+        assert!(all.contains("[ ] herald  1"), "{all}");
+        assert!(all.contains("[ ] 日本語  1"), "{all}");
+        assert!(all.contains("[ ] other  4 · 2 archived"), "{all}");
+        assert!(
+            all.contains("Space tick · Enter save · Esc cancel"),
+            "{all}"
+        );
+        key(&mut app, KeyCode::Char(' '));
+        let all = popup_rows(&draw(&app, 100, 30)).join("\n");
+        assert!(all.contains("[x] herald"), "{all}");
+        // a failed save
+        key(&mut app, KeyCode::Enter);
+        app.update(
+            Msg::HostGroupsSaved {
+                req: match &app.mode {
+                    crate::tui::app::Mode::Dialog(crate::tui::app::Dialog::Groups(p)) => {
+                        p.busy.unwrap()
+                    }
+                    m => panic!("{m:?}"),
+                },
+                host: "nugget".into(),
+                groups: GroupSelection::All,
+                result: Err("config.toml is read-only".into()),
+            },
+            now(),
+        );
+        let all = popup_rows(&draw(&app, 100, 30)).join("\n");
+        assert!(all.contains("config.toml is read-only"), "{all}");
+        // any size
+        for w in 0..60u16 {
+            for h in [0u16, 3, 6, 12] {
+                let buf = draw(&app, w, h);
+                for l in text(&buf) {
+                    assert!(width(&l) <= usize::from(w), "{w}x{h}: {l}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_keys_screen_lists_the_machine_actions_only_with_machines() {
+        let mut app = sample_app((120, 60));
+        key(&mut app, KeyCode::Char('?'));
+        let rows = popup_rows(&draw(&app, 120, 60)).join("\n");
+        assert!(!rows.contains("Connect / disconnect machine"), "{rows}");
+        let mut app = sample_app((120, 60));
+        app.add_remote("nugget", "nugget", GroupSelection::All, None);
+        key(&mut app, KeyCode::Char('?'));
+        let rows = popup_rows(&draw(&app, 120, 60)).join("\n");
+        assert!(rows.contains("Connect / disconnect machine"), "{rows}");
+        assert!(rows.contains("Groups shown of a machine"), "{rows}");
+    }
+
+    /// The sample app with nugget's cached session `getaway` selected,
+    /// then these events of nugget.
+    fn cached_getaway(events: Vec<HostEventKind>) -> App {
+        let mut app = sample_app((160, 30));
+        app.add_remote("nugget", "nugget", GroupSelection::All, None);
+        let sessions = vec![sess("n1", "getaway", Some("herald"), Status::Running)];
+        ev(
+            &mut app,
+            "nugget",
+            HostEventKind::Cached(Box::new(Cached {
+                snapshot: snap(&sessions, &[group("herald")]),
+                saved_ms: WALL0 - 240_000,
+                age: Duration::from_secs(240),
+                clock: None,
+            })),
+        );
+        for e in events {
+            ev(&mut app, "nugget", e);
+        }
+        let i = app
+            .rows
+            .iter()
+            .position(|r| matches!(r, Row::Session { host, .. } if !host.is_local()))
+            .unwrap();
+        app.selected = i;
+        app.update(Msg::Tick, now());
+        app
+    }
+
+    #[test]
+    fn the_preview_of_a_machine_not_live_says_why_in_its_own_words() {
+        let connects = "its output shows once it is connected";
+        let cases: Vec<(Vec<HostEventKind>, &str, bool)> = vec![
+            (vec![], "nugget is not connected", true),
+            (
+                vec![HostEventKind::State(HostState::Lost)],
+                "the connection to nugget was lost",
+                true,
+            ),
+            (
+                vec![HostEventKind::State(HostState::Connecting)],
+                "nugget is connecting",
+                true,
+            ),
+            (
+                vec![HostEventKind::State(failed(Problem::Unreachable, false))],
+                "nugget: unreachable",
+                true,
+            ),
+            (
+                vec![HostEventKind::State(failed(
+                    Problem::AgentSwarmMissing,
+                    true,
+                ))],
+                "nugget: agent-swarm not found",
+                false,
+            ),
+            (
+                vec![HostEventKind::State(HostState::Connected)],
+                "nugget is connected, waiting for its first answer",
+                false,
+            ),
+            (
+                vec![
+                    HostEventKind::State(HostState::Connected),
+                    HostEventKind::WorkerDied("boom".into()),
+                ],
+                "nugget is no longer watched (boom): restart agent-swarm",
+                false,
+            ),
+        ];
+        for (events, words, connecting_helps) in cases {
+            let app = cached_getaway(events);
+            let s = screen(&draw(&app, 160, 30));
+            assert!(s.contains(words), "{words}:\n{s}");
+            assert_eq!(s.contains(connects), connecting_helps, "{words}:\n{s}");
+        }
+    }
+
+    #[test]
+    fn a_capture_kept_from_before_says_its_age_in_that_machines_clock() {
+        // captured while connected (its clock 600 s ahead), shown once lost
+        let mut app = sample_app((160, 30));
+        app.add_remote("nugget", "nugget", GroupSelection::All, None);
+        ev(
+            &mut app,
+            "nugget",
+            HostEventKind::State(HostState::Connected),
+        );
+        let sessions = vec![sess("n1", "getaway", Some("herald"), Status::Running)];
+        let f = Fetched {
+            snapshot: snap(&sessions, &[group("herald")]),
+            groups: GroupSelection::All,
+            call: Duration::ZERO,
+            rtt: Duration::ZERO,
+            clock: Some(ClockOffset::from_ms(600_000)),
+            received_ms: WALL0,
+        };
+        ev(&mut app, "nugget", HostEventKind::Snapshot(Box::new(f)));
+        let i = app
+            .rows
+            .iter()
+            .position(|r| matches!(r, Row::Session { host, .. } if !host.is_local()))
+            .unwrap();
+        app.selected = i;
+        app.update(Msg::Tick, now());
+        app.update(
+            Msg::preview(
+                HostId::remote("nugget"),
+                PreviewUpdate {
+                    id: "n1".into(),
+                    result: Ok(crate::tui::ansi::parse("kept")),
+                    activity: 0,
+                    captured_at_ms: WALL0 - 120_000,
+                    lines: 20,
+                    recorded: false,
+                },
+            ),
+            now(),
+        );
+        ev(&mut app, "nugget", HostEventKind::State(HostState::Lost));
+        let s = screen(&draw(&app, 160, 30));
+        assert!(s.contains("captured 2m ago"), "{s}");
+    }
+
+    #[test]
+    fn its_sessions_ages_are_of_its_clock_ahead_or_behind() {
+        for offset_s in [600i64, -600] {
+            let mut app = sample_app((160, 60));
+            app.add_remote("nugget", "nugget", GroupSelection::All, None);
+            ev(
+                &mut app,
+                "nugget",
+                HostEventKind::State(HostState::Connected),
+            );
+            let mut gw = sess("n1", "getaway", Some("herald"), Status::Running);
+            // active 3 minutes ago there
+            gw.last_activity_at = Some(WALL0 + offset_s * 1000 - 180_000);
+            let mut sn = snap(&[gw], &[group("herald")]);
+            sn.panes = None;
+            let f = Fetched {
+                snapshot: sn,
+                groups: GroupSelection::All,
+                call: Duration::ZERO,
+                rtt: Duration::ZERO,
+                clock: Some(ClockOffset::from_ms(offset_s * 1000)),
+                received_ms: WALL0,
+            };
+            ev(&mut app, "nugget", HostEventKind::Snapshot(Box::new(f)));
+            let i = app
+                .rows
+                .iter()
+                .position(|r| matches!(r, Row::Session { host, .. } if !host.is_local()))
+                .unwrap();
+            app.selected = i;
+            app.update(Msg::Tick, now());
+            let s = screen(&draw(&app, 160, 60));
+            assert!(s.contains("active 3m ago"), "{offset_s}:\n{s}");
+            // its group's preview lists it with the same age
+            let g = app
+                .rows
+                .iter()
+                .position(|r| matches!(r, Row::Group { host, .. } if !host.is_local()))
+                .unwrap();
+            app.selected = g;
+            app.update(Msg::Tick, now());
+            let s = screen(&draw(&app, 160, 60));
+            assert!(s.contains("running · 3m"), "{offset_s}:\n{s}");
+        }
+    }
+}
+
+// ----- actions on other machines (phase 3) ---------------------------------
+
+mod phase3;
+
+#[test]
+fn dialogs_about_another_machines_row_name_it_in_their_title() {
+    use crate::tui::app::{ForkField, ForkForm, Prompt};
+    use crate::tui::input::TextInput;
+    let prompt = |host: HostId| Prompt {
+        host,
+        id: "a".into(),
+        session_title: "getaway".into(),
+        input: TextInput::new("getaway"),
+        error: None,
+        busy: None,
+        completion: None,
+    };
+    let fork = |host: HostId| ForkForm {
+        host,
+        source: ("a".into(), "getaway".into()),
+        title: TextInput::new("getaway-fork"),
+        group: TextInput::new(""),
+        start: true,
+        focus: ForkField::Title,
+        error: None,
+        busy: None,
+    };
+    for (remote, on) in [(false, ""), (true, " on nugget")] {
+        let host = || {
+            if remote {
+                HostId::remote("nugget")
+            } else {
+                HostId::Local
+            }
+        };
+        let dialogs = [
+            (Dialog::Rename(prompt(host())), "Rename 'getaway'"),
+            (Dialog::Move(prompt(host())), "Move to group 'getaway'"),
+            (
+                Dialog::RenameGroup(prompt(host())),
+                "Rename group 'getaway'",
+            ),
+            (Dialog::Fork(fork(host())), "Fork 'getaway'"),
+        ];
+        for (d, title) in dialogs {
+            let mut app = sample_app((120, 30));
+            app.mode = Mode::Dialog(d);
+            let s = screen(&draw(&app, 120, 30));
+            assert!(s.contains(&format!(" {title}{on} ")), "{title}{on}: {s}");
         }
     }
 }

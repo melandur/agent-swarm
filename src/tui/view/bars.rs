@@ -42,9 +42,11 @@ pub(super) fn render_header(app: &App, f: &mut Frame<'_>, a: &Areas) {
             return;
         }
     }
-    // The listed sessions: archived ones count while they are shown, so
-    // the chips (filters over the list) match its rows.
-    let counts = count_statuses(&app.sessions);
+    // The listed sessions (of this machine and the connected ones; rows
+    // shown from what was known before are not counted): archived ones
+    // count while they are shown, so the chips (filters over the list)
+    // match its rows.
+    let counts = count_statuses(app.counted_sessions());
     let w = usize::from(r.width);
     f.render_widget(
         Paragraph::new(header_line(app, &counts, w, a.chips.is_none())),
@@ -100,7 +102,7 @@ fn brand(app: &App, with_filters: bool, logo: bool) -> Spans<'static> {
 /// theme's colour for status words).
 fn count_spans(app: &App, counts: &Counts, full: bool) -> Spans<'static> {
     let mut s = Spans::default();
-    if !app.loaded {
+    if !app.local.loaded {
         s.push("loading…", theme::secondary());
         return s;
     }
@@ -123,17 +125,18 @@ fn count_spans(app: &App, counts: &Counts, full: bool) -> Spans<'static> {
     s
 }
 
-/// Health of the data sources (and of `[keys]`): the most important
-/// indicator, kept when everything else is dropped.
+/// Health of this machine's data sources (and of `[keys]`): the most
+/// important indicator, kept when everything else is dropped.
 fn health(app: &App) -> Spans<'static> {
     let mut s = Spans::default();
+    let local = &app.local;
     if let Some(e) = &app.fatal {
         s.push(e.clone(), theme::error());
-    } else if let Some(e) = &app.pass_error {
+    } else if let Some(e) = &local.pass_error {
         s.push(format!("db ✗ {e}"), theme::error());
-    } else if let Some(e) = &app.tmux_error {
+    } else if let Some(e) = &local.tmux_error {
         s.push(format!("tmux ✗ {e}"), theme::error());
-    } else if let Some(snap) = &app.snapshot {
+    } else if let Some(snap) = &local.snapshot {
         if snap.server_running {
             s.push("tmux ", theme::text());
             s.push("✓", theme::ok());
@@ -177,7 +180,7 @@ fn right_side(health: &Spans<'static>, pass: Option<&str>, version: bool) -> Spa
 
 fn header_line(app: &App, counts: &Counts, w: usize, one_line: bool) -> Line<'static> {
     let health = health(app);
-    let pass = app.pass_ms.map(|ms| format!("pass {ms:.1}ms"));
+    let pass = app.local.pass_ms.map(|ms| format!("pass {ms:.1}ms"));
     // Drop the least useful parts first: the logo (shown only with
     // everything else), pass time, version, then the status words; health
     // always stays.
@@ -323,8 +326,8 @@ fn banner_for(app: &App, room: usize) -> Option<String> {
         long
     } else {
         match app.keymap.label(Cmd::Recover) {
-            Some(k) => format!("⚠ {} to recover ({k})", app.recover.count),
-            None => format!("⚠ {} to recover", app.recover.count),
+            Some(k) => format!("⚠ {} to recover ({k})", app.recover_total()),
+            None => format!("⚠ {} to recover", app.recover_total()),
         }
     };
     Some(truncate(&text, room).into_owned())
@@ -346,16 +349,19 @@ pub(super) fn render_titles(app: &App, f: &mut Frame<'_>, a: &Areas) {
     // Left: "SESSIONS 9" (or "3/9" while filtering), scroll position, rule.
     // Archived sessions count while they are listed.
     let lw = usize::from(a.list.width);
-    let total = app.sessions.len();
+    let total = app.counted_sessions().count();
     let mut l = Spans::default();
     l.push(" ", theme::text());
     l.push("SESSIONS", theme::heading());
-    if app.loaded {
+    if app.local.loaded {
         let n = if app.filtering() {
             let shown = app
                 .rows
                 .iter()
-                .filter(|r| matches!(r, Row::Session { .. }))
+                .filter(|r| {
+                    matches!(r, Row::Session { host, .. }
+                        if app.world(host).is_some_and(|w| w.live()))
+                })
                 .count();
             format!(" {shown}/{total}")
         } else {
@@ -428,10 +434,12 @@ pub(super) struct Hint {
 /// (the selection's most useful actions, then filter and status, ...), and
 /// `keys` and `quit` stay as long as anything does.
 fn prio(cmd: Cmd) -> u8 {
-    const ORDER: [Cmd; 18] = [
+    const ORDER: [Cmd; 20] = [
         Cmd::Keys,
         Cmd::Quit,
         Cmd::Attach,
+        Cmd::Connect,
+        Cmd::HostGroups,
         Cmd::New,
         Cmd::Filter,
         Cmd::Start,
@@ -464,27 +472,66 @@ fn prio(cmd: Cmd) -> u8 {
 /// actions it takes ([`App::offers`]) and that have a key (an unbound one
 /// leaves no gap).
 fn selection_hints(app: &App) -> Vec<(Cmd, &'static str)> {
+    // Another machine's rows: connect (or disconnect) and its groups too.
+    let link = app
+        .selected_row()
+        .and_then(|r| app.world(r.host()))
+        .and_then(|w| w.link.as_ref());
+    let connect: &'static str = if link.is_some_and(|l| l.open_or_opening()) {
+        "disconnect"
+    } else {
+        "connect"
+    };
+    let machine: Vec<(&[Cmd], &'static str)> = if link.is_some() {
+        vec![(&[Cmd::Connect], connect), (&[Cmd::HostGroups], "groups")]
+    } else {
+        Vec::new()
+    };
     let wanted: Vec<(&[Cmd], &'static str)> = match app.selected_row() {
-        Some(Row::Group { collapsed, .. }) => vec![
-            // Enter folds a group; without it the other folding keys do
-            (
+        // Enter connects a machine that is not connected
+        Some(Row::Host { .. }) if link.is_some_and(|l| l.needs_connect()) => {
+            let mut v: Vec<(&[Cmd], &'static str)> = vec![(&[Cmd::Attach], "connect")];
+            v.extend(machine.into_iter().skip(1));
+            v.push((&[Cmd::ToggleGroup], "fold"));
+            v
+        }
+        // Enter folds a machine as it folds a group
+        Some(Row::Host { collapsed, .. }) => {
+            let mut v: Vec<(&[Cmd], &'static str)> = vec![(
                 if *collapsed {
                     &[Cmd::Attach, Cmd::ToggleGroup, Cmd::Expand]
                 } else {
                     &[Cmd::Attach, Cmd::ToggleGroup, Cmd::Collapse]
                 },
                 if *collapsed { "expand" } else { "fold" },
-            ),
-            (&[Cmd::New], "new session here"),
-            (&[Cmd::Rename], "rename group"),
-            (&[Cmd::Delete], "delete group"),
-        ],
-        Some(Row::Session { .. }) => {
+            )];
+            v.extend(machine);
+            v
+        }
+        Some(Row::Group { collapsed, .. }) => {
+            let mut v: Vec<(&[Cmd], &'static str)> = vec![
+                // Enter folds a group; without it the other folding keys do
+                (
+                    if *collapsed {
+                        &[Cmd::Attach, Cmd::ToggleGroup, Cmd::Expand]
+                    } else {
+                        &[Cmd::Attach, Cmd::ToggleGroup, Cmd::Collapse]
+                    },
+                    if *collapsed { "expand" } else { "fold" },
+                ),
+                (&[Cmd::New], "new session here"),
+                (&[Cmd::Rename], "rename group"),
+                (&[Cmd::Delete], "delete group"),
+            ];
+            v.extend(machine);
+            v
+        }
+        Some(Row::Session { host, .. }) => {
             // labelled for what Enter does (offers hides it when refused)
             let attach = app
                 .selected_session()
-                .is_some_and(|s| app.enter_action(s) == EnterAction::Attach);
-            vec![
+                .is_some_and(|s| app.enter_action(host, s) == EnterAction::Attach);
+            let mut v: Vec<(&[Cmd], &'static str)> = vec![
                 (
                     &[Cmd::Attach],
                     if attach { "attach" } else { "start+attach" },
@@ -500,7 +547,9 @@ fn selection_hints(app: &App) -> Vec<(Cmd, &'static str)> {
                 (&[Cmd::Rename], "rename"),
                 (&[Cmd::Move], "move"),
                 (&[Cmd::Delete], "delete"),
-            ]
+            ];
+            v.extend(machine);
+            v
         }
         None => vec![(&[Cmd::New], "new")],
     };
@@ -746,11 +795,22 @@ fn render_filter_input(app: &App, f: &mut Frame<'_>, area: Rect, input: &TextInp
     }
 }
 
-/// The one-line recover banner, when sessions are waiting to be recovered.
+/// The one-line recover banner, when sessions are waiting to be recovered
+/// (on this machine, or on another one whose rows are live: then it says
+/// where, "3 here, 2 on nugget").
 pub fn recover_banner(app: &App) -> Option<String> {
-    let n = app.recover.count;
+    let n = app.recover_total();
     if n == 0 {
         return None;
+    }
+    if let Some(at) = app.recover_where() {
+        let s = if n == 1 { "session" } else { "sessions" };
+        let press = app
+            .keymap
+            .label(Cmd::Recover)
+            .map(|k| format!(" — press {k} to recover"))
+            .unwrap_or_default();
+        return Some(format!("⚠ {n} {s} to recover ({at}){press}"));
     }
     let (s, were) = if n == 1 {
         ("session", "was")
@@ -762,7 +822,7 @@ pub fn recover_banner(app: &App) -> Option<String> {
         .label(Cmd::Recover)
         .map(|k| format!(" — press {k} to recover"))
         .unwrap_or_default();
-    Some(if app.recover.after_server_exit {
+    Some(if app.local.recover.after_server_exit {
         format!("⚠ {n} {s} {were} running before the last server exit{press}")
     } else {
         format!("⚠ {n} {s} {were} meant to be running but died{press}")

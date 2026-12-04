@@ -1,0 +1,65 @@
+# scene flash_error (src/tui/view/tests/golden.rs)
+== 100x20
+  0 | agent-swarm  ◉ 1 waiting · ● 1 running · ○ 1 idle · ✕ 1 error · ■ 1 stopped        tmux ✓ · v##### |
+  1 |  All 5   ◉ 1   ● 1   ○ 1   ✕ 1   ■ 1                                                               |
+  2 | SESSIONS 5 ────────────────────────────┬─ PREVIEW ─────────────────────────────────────────────────|
+  3 | ▾ (ungrouped) (1)                  ✕ 1 │ api  ● running                             claude   work  |
+  4 | └─ ✕ 日本語のタイトルはとても…  claude │                                                           |
+  5 | ▾ work (3)                     ◉ 1 ● 1 │ Status        ● running · 1m ago                          |
+  6 | ├─ ● api                        claude │ Path          ~/code/api                                  |
+  7 | │  └─ ◉ api-tests               claude │ Group         work                                        |
+  8 | └─ ○ a really long session tit… claude │ Output ──────────────────────────────────────────── live  |
+  9 | ▾ personal (1)                         │ capturing…                                                |
+ 10 | └─ ■ docs                       claude │                                                           |
+ 11 |                                        │                                                           |
+ 12 |                                        │                                                           |
+ 13 |                                        │                                                           |
+ 14 |                                        │                                                           |
+ 15 |                                        │                                                           |
+ 16 |                                        │                                                           |
+ 17 |                                        │                                                           |
+ 18 |────────────────────────────────────────┴───────────────────────────────────────────────────────────|
+ 19 | stop api failed: tmux: can't find session: as-a1                                 ?  keys   q  quit |
+-- styles
+  0 1-11 Blue/-+BOLD  14-16 Yellow/-  25-27 DarkGray/-  28-30 Green/-  39-41 DarkGray/-  50-52 DarkGray/-  53-55 Red/-  62-67 DarkGray/-  89 Green/-  90-92 DarkGray/-  93-98 -/-+DIM
+  1 1-7 -/-+BOLD+REVERSED  10-13 Yellow/-  16-19 Green/-  28-31 Red/-  34-37 DarkGray/-
+  2 1-8 Blue/-+BOLD  12-42 DarkGray/-  43-49 Blue/-+BOLD  51-99 DarkGray/-
+  3 1-2 Blue/-+BOLD  3-13 Blue/-+BOLD+ITALIC  36-38 Red/-  40 DarkGray/-  42-44 Blue/-+BOLD  47 Green/-  84-91 Magenta/-+REVERSED  93-98 Cyan/-+REVERSED
+  4 1-3 DarkGray/-  4 Red/-+BOLD  6 -/-+UNDERLINED  8 -/-+UNDERLINED  10 -/-+UNDERLINED  12 -/-+UNDERLINED  14 -/-+UNDERLINED  16 -/-+UNDERLINED  18 -/-+UNDERLINED  20 -/-+UNDERLINED  22 -/-+UNDERLINED  24 -/-+UNDERLINED  26 -/-+UNDERLINED  28 -/-+UNDERLINED  30 -/-+UNDERLINED  33-38 Magenta/-  40 DarkGray/-
+  5 1-6 Blue/-+BOLD  32-34 Yellow/-  36-38 Green/-  40 DarkGray/-  56 Green/-+BOLD  57-64 -/-+BOLD  65-67 DarkGray/-  68-73 -/-+DIM
+  6 1-3 DarkGray/-  4 Green/-  6-8 -/-+BOLD+REVERSED  9-39 -/-+REVERSED  40 DarkGray/-
+  7 1-6 DarkGray/-  7 Yellow/-+BOLD  9-17 -/-+BOLD  33-38 Magenta/-  40 DarkGray/-
+  8 1-3 DarkGray/-  33-38 Magenta/-  40 DarkGray/-  42-47 -/-+BOLD  49-92 DarkGray/-  93-98 -/-+DIM
+  9 1-10 Blue/-+BOLD  40 DarkGray/-  42-51 -/-+DIM+ITALIC
+ 10 1-4 DarkGray/-  33-38 Magenta/-  40 DarkGray/-
+ 11 40 DarkGray/-
+ 12 40 DarkGray/-
+ 13 40 DarkGray/-
+ 14 40 DarkGray/-
+ 15 40 DarkGray/-
+ 16 40 DarkGray/-
+ 17 40 DarkGray/-
+ 18 0-99 DarkGray/-
+ 19 1-48 Red/-+BOLD  81-83 Blue/-+BOLD+REVERSED  84-88 -/-+DIM  91-93 Blue/-+BOLD+REVERSED  94-98 -/-+DIM
+== 40x10
+  0 | agent-swarm  ◉ 1 ● 1 ○ 1 ✕ 1 …  tmux ✓ |
+  1 | SESSIONS 5 ─────────────────────── ↓2  |
+  2 | ▾ (ungrouped) (1)                  ✕ 1 |
+  3 | └─ ✕ 日本語のタイトルはとても…  claude |
+  4 | ▾ work (3)                     ◉ 1 ● 1 |
+  5 | ├─ ● api                        claude |
+  6 | │  └─ ◉ api-tests               claude |
+  7 | └─ ○ a really long session tit… claude |
+  8 |────────────────────────────────────────|
+  9 | stop api failed: tmux: can't find ses… |
+-- styles
+  0 1-11 Blue/-+BOLD  14-16 Yellow/-  17 DarkGray/-  18-20 Green/-  21 DarkGray/-  25 DarkGray/-  26-28 Red/-  29-30 DarkGray/-  38 Green/-
+  1 1-8 Blue/-+BOLD  12-34 DarkGray/-  35-37 -/-+DIM
+  2 1-2 Blue/-+BOLD  3-13 Blue/-+BOLD+ITALIC  36-38 Red/-
+  3 1-3 DarkGray/-  4 Red/-+BOLD  6 -/-+UNDERLINED  8 -/-+UNDERLINED  10 -/-+UNDERLINED  12 -/-+UNDERLINED  14 -/-+UNDERLINED  16 -/-+UNDERLINED  18 -/-+UNDERLINED  20 -/-+UNDERLINED  22 -/-+UNDERLINED  24 -/-+UNDERLINED  26 -/-+UNDERLINED  28 -/-+UNDERLINED  30 -/-+UNDERLINED  33-38 Magenta/-
+  4 1-6 Blue/-+BOLD  32-34 Yellow/-  36-38 Green/-
+  5 1-3 DarkGray/-  4 Green/-  6-8 -/-+BOLD+REVERSED  9-39 -/-+REVERSED
+  6 1-6 DarkGray/-  7 Yellow/-+BOLD  9-17 -/-+BOLD  33-38 Magenta/-
+  7 1-3 DarkGray/-  33-38 Magenta/-
+  8 0-39 DarkGray/-
+  9 1-38 Red/-+BOLD

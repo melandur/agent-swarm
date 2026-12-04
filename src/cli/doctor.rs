@@ -11,6 +11,8 @@ use crate::core::model::Tool;
 use crate::core::paths::Paths;
 use crate::core::{Context, gc, util};
 
+mod hosts;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Level {
@@ -74,7 +76,9 @@ pub fn run(json: bool, reset_perf: bool) -> Result<ExitCode> {
         }
     };
     // [keys] problems never stop the TUI (it reports them too): warnings.
-    let keymap = crate::tui::keys::Keymap::from_config(&config.keys);
+    // (as the TUI: the actions for other machines take their default keys
+    // only with [hosts])
+    let keymap = crate::tui::keys::Keymap::with_machines(&config.keys, !config.hosts.is_empty());
     if keymap.problems().is_empty() {
         let custom = crate::tui::keys::Cmd::all()
             .filter(|c| keymap.is_custom(*c))
@@ -119,6 +123,9 @@ pub fn run(json: bool, reset_perf: bool) -> Result<ExitCode> {
             u64::from(config.log.max_files) + 1
         ),
     );
+    // Other machines: only with [hosts] (the output stays as it was
+    // without them).
+    hosts::checks(&config, &paths, &mut add);
 
     // Read-only from here on: doctor never creates the store, never runs
     // migrations and never writes status changes (only --reset-perf writes).

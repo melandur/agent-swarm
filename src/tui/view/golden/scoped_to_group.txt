@@ -1,0 +1,51 @@
+# scene scoped_to_group (src/tui/view/tests/golden.rs)
+== 100x24
+  0 | ● ● ○ agent-swarm · work  ◉ 1 waiting · ● 1 running · ○ 1 idle        pass 3.0ms · tmux ✓ · v##### |
+  1 |  All 3   ◉ 1   ● 1   ○ 1   ✕ 0   ■ 0                                                               |
+  2 | SESSIONS 3 ────────────────────────────┬─ PREVIEW ─────────────────────────────────────────────────|
+  3 | ▾ work (3)                     ◉ 1 ● 1 │ api  ● running                             claude   work  |
+  4 | ├─ ● api                        claude │                                                           |
+  5 | │  └─ ◉ api-tests               claude │ Status        ● running · 1m ago                          |
+  6 | └─ ○ a really long session tit… claude │ Path          ~/code/api                                  |
+  7 |                                        │ Group         work                                        |
+  8 |                                        │ Output ──────────────────────────────────────────── live  |
+  9 |                                        │ capturing…                                                |
+ 10 |                                        │                                                           |
+ 11 |                                        │                                                           |
+ 12 |                                        │                                                           |
+ 13 |                                        │                                                           |
+ 14 |                                        │                                                           |
+ 15 |                                        │                                                           |
+ 16 |                                        │                                                           |
+ 17 |                                        │                                                           |
+ 18 |                                        │                                                           |
+ 19 |                                        │                                                           |
+ 20 |                                        │                                                           |
+ 21 |                                        │                                                           |
+ 22 |────────────────────────────────────────┴───────────────────────────────────────────────────────────|
+ 23 |  ⏎  attach   x  stop   n  new  │   /  filter   ⇥  status   w  waiting        │   ?  keys   q  quit |
+-- styles
+  0 1 Green/-  3 Yellow/-  7-17 Blue/-+BOLD  18-20 DarkGray/-  21-24 Cyan/-  27-29 Yellow/-  38-40 DarkGray/-  41-43 Green/-  52-54 DarkGray/-  71-80 -/-+DIM  81-83 DarkGray/-  89 Green/-  90-92 DarkGray/-  93-98 -/-+DIM
+  1 1-7 -/-+BOLD+REVERSED  10-13 Yellow/-  16-19 Green/-  28-31 DarkGray/-  34-37 DarkGray/-
+  2 1-8 Blue/-+BOLD  12-42 DarkGray/-  43-49 Blue/-+BOLD  51-99 DarkGray/-
+  3 1-6 Blue/-+BOLD  32-34 Yellow/-  36-38 Green/-  40 DarkGray/-  42-44 Blue/-+BOLD  47 Green/-  84-91 Magenta/-+REVERSED  93-98 Cyan/-+REVERSED
+  4 1-3 DarkGray/-  4 Green/-  6-8 -/-+BOLD+REVERSED  9-39 -/-+REVERSED  40 DarkGray/-
+  5 1-6 DarkGray/-  7 Yellow/-+BOLD  9-17 -/-+BOLD  33-38 Magenta/-  40 DarkGray/-  56 Green/-+BOLD  57-64 -/-+BOLD  65-67 DarkGray/-  68-73 -/-+DIM
+  6 1-3 DarkGray/-  33-38 Magenta/-  40 DarkGray/-
+  7 40 DarkGray/-
+  8 40 DarkGray/-  42-47 -/-+BOLD  49-92 DarkGray/-  93-98 -/-+DIM
+  9 40 DarkGray/-  42-51 -/-+DIM+ITALIC
+ 10 40 DarkGray/-
+ 11 40 DarkGray/-
+ 12 40 DarkGray/-
+ 13 40 DarkGray/-
+ 14 40 DarkGray/-
+ 15 40 DarkGray/-
+ 16 40 DarkGray/-
+ 17 40 DarkGray/-
+ 18 40 DarkGray/-
+ 19 40 DarkGray/-
+ 20 40 DarkGray/-
+ 21 40 DarkGray/-
+ 22 0-99 DarkGray/-
+ 23 1-3 Blue/-+BOLD+REVERSED  13-15 Blue/-+BOLD+REVERSED  23-25 Blue/-+BOLD+REVERSED  30-34 DarkGray/-  35-37 Blue/-+BOLD+REVERSED  47-49 Blue/-+BOLD+REVERSED  59-61 Blue/-+BOLD+REVERSED  76-80 DarkGray/-  81-83 Blue/-+BOLD+REVERSED  84-88 -/-+DIM  91-93 Blue/-+BOLD+REVERSED  94-98 -/-+DIM

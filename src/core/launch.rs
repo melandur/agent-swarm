@@ -280,13 +280,15 @@ pub fn build(inp: &LaunchInputs<'_>) -> Result<LaunchSpec> {
     })
 }
 
-/// Env overrides of agent-swarm's own directories, to propagate into
-/// sessions so nested `agent-swarm` calls use the same store.
+/// Env overrides of agent-swarm's own directories (the runtime dir too:
+/// SSH control sockets), to propagate into sessions so nested
+/// `agent-swarm` calls use the same store and connections.
 pub fn passthrough_env() -> Vec<(String, String)> {
     [
         crate::core::paths::ENV_CONFIG_DIR,
         crate::core::paths::ENV_DATA_DIR,
         crate::core::paths::ENV_CACHE_DIR,
+        crate::core::paths::ENV_RUNTIME_DIR,
     ]
     .iter()
     .filter_map(|k| {

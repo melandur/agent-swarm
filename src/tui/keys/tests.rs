@@ -477,3 +477,93 @@ fn the_screen_keys_are_fixed_and_parse() {
     assert_eq!(screen_cmd(k("delete")), Some(ScreenCmd::Reset));
     assert_eq!(screen_cmd(k("tab")), Some(ScreenCmd::Add));
 }
+
+// ----- the actions for other machines --------------------------------------------
+
+fn keymap_with(toml_text: &str, machines: bool) -> Keymap {
+    let t: BTreeMap<String, toml::Value> = toml::from_str(toml_text).unwrap();
+    Keymap::with_machines(&t, machines)
+}
+
+#[test]
+fn without_machines_their_actions_take_no_default_key_and_nothing_conflicts() {
+    // `fork = "p"` was fine before `host_groups` took 'p' by default
+    let m = keymap_with("fork = \"p\"\nfork_options = \"C\"", false);
+    assert!(m.problems().is_empty(), "{:?}", m.problems());
+    assert_eq!(m.keys(Cmd::Fork), [k("p")]);
+    assert_eq!(m.keys(Cmd::ForkOptions), [k("C")]);
+    assert!(m.keys(Cmd::HostGroups).is_empty());
+    assert!(m.keys(Cmd::Connect).is_empty());
+    assert_eq!(m.lookup(Scope::List, k("p")), Some(Cmd::Fork));
+    // (not "changed from the defaults": `doctor` counts these)
+    assert!(!m.is_custom(Cmd::Connect) && !m.is_custom(Cmd::HostGroups));
+    let m = keymap_with("", false);
+    assert!(m.problems().is_empty(), "{:?}", m.problems());
+    assert_eq!(m.lookup(Scope::List, k("C")), None);
+    assert!(Cmd::all().all(|c| !m.is_custom(c)));
+    // a key set for them stays theirs
+    let m = keymap_with("connect = \"ctrl+k\"\nhost_groups = \"P\"", false);
+    assert!(m.problems().is_empty(), "{:?}", m.problems());
+    assert_eq!(m.keys(Cmd::Connect), [k("ctrl+k")]);
+    assert_eq!(m.keys(Cmd::HostGroups), [k("P")]);
+    // a reset goes back to no key, as without the entry
+    let mut m = m;
+    m.reset(Cmd::Connect);
+    assert!(m.keys(Cmd::Connect).is_empty());
+    assert!(m.problems().is_empty(), "{:?}", m.problems());
+}
+
+#[test]
+fn with_machines_their_default_keys_conflict_as_before() {
+    let m = keymap_with("fork = \"p\"", true);
+    assert!(
+        has_problem(&m, "'p' is bound to both fork and host_groups"),
+        "{:?}",
+        m.problems()
+    );
+    assert_eq!(m.keys(Cmd::Connect), [k("C")]);
+    // `from_config` is the keymap with machines
+    assert_eq!(keymap("fork = \"p\""), m);
+    assert!(keymap_with("", true).problems().is_empty());
+}
+
+#[test]
+fn an_unusable_key_for_a_machine_action_without_machines_leaves_it_unbound_and_says_why() {
+    for id in ["connect", "host_groups"] {
+        let cmd = if id == "connect" {
+            Cmd::Connect
+        } else {
+            Cmd::HostGroups
+        };
+        // no machines: nothing to fall back to, said so
+        let m = keymap_with(&format!("{id} = \"ctrl+nope\""), false);
+        assert!(m.keys(cmd).is_empty(), "{id}: {:?}", m.keys(cmd));
+        assert!(has_problem(&m, &format!("{id}: 'ctrl+nope' is not a key")));
+        assert!(
+            has_problem(
+                &m,
+                &format!("{id}: no usable key (and no default key without [hosts])")
+            ),
+            "{id}: {:?}",
+            m.problems()
+        );
+        assert!(
+            !has_problem(&m, "keeping the default"),
+            "{id}: {:?}",
+            m.problems()
+        );
+        // with machines: the default is kept, as for every other action
+        let m = keymap_with(&format!("{id} = \"ctrl+nope\""), true);
+        assert_eq!(m.keys(cmd), cmd.defaults().as_slice(), "{id}");
+        assert!(
+            has_problem(&m, &format!("{id}: no usable key, keeping the default")),
+            "{id}: {:?}",
+            m.problems()
+        );
+        // either way the action is not custom: what it has is its default
+        for machines in [false, true] {
+            let m = keymap_with(&format!("{id} = \"ctrl+nope\""), machines);
+            assert!(!m.is_custom(cmd), "{id} {machines}");
+        }
+    }
+}

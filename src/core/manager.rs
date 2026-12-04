@@ -117,6 +117,9 @@ pub struct LaunchOutcome {
     pub message_sent: bool,
     /// Why the message was not sent, if it was not.
     pub note: Option<String>,
+    /// The session was created, but starting it failed (why); then no
+    /// message was sent and `session` is the created, stopped session.
+    pub start_error: Option<String>,
 }
 
 const MAX_TITLE: usize = crate::core::db::MAX_TITLE_CHARS;
@@ -193,10 +196,24 @@ pub fn normalize_group(g: &str) -> &str {
 /// title `c` in group `a/b`, title `b/c` in group `a`, or the title
 /// `a/b/c` itself; more than one of them is ambiguous (the id always
 /// works).
+///
+/// A query in the form of a complete session id (a uuid, in any letter
+/// case) is matched against ids and tmux names only, never against
+/// titles: a session deleted since the caller looked (another machine's
+/// TUI, a script) is "not found", never another session whose title
+/// happens to be that id string. Such a session stays reachable by its own
+/// id and by `<group>/<title>`.
 pub fn resolve_in(sessions: &[Session], query: &str) -> Result<Session> {
     let q = query.trim();
     if q.is_empty() {
         return Err(Error::SessionNotFound(query.to_string()));
+    }
+    if let Some(id) = crate::core::procscan::as_uuid(q) {
+        return sessions
+            .iter()
+            .find(|s| s.id.eq_ignore_ascii_case(&id) || s.tmux_session == q)
+            .cloned()
+            .ok_or_else(|| Error::SessionNotFound(q.to_string()));
     }
     let pick = |matches: Vec<&Session>| -> Option<Result<Session>> {
         match matches.len() {
@@ -1391,6 +1408,8 @@ impl Context {
     }
 
     /// add + start + (optionally) wait for readiness and send a message.
+    /// A failed add is an error; a failed start after it is not (the
+    /// session exists): it is [`LaunchOutcome::start_error`].
     pub fn launch_session(
         &self,
         req: NewSession,
@@ -1398,12 +1417,23 @@ impl Context {
         wait: Duration,
     ) -> Result<LaunchOutcome> {
         let s = self.add_session(req)?;
-        let s = self.start_session(&s.id)?;
+        let s = match self.start_session(&s.id) {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(LaunchOutcome {
+                    session: self.get_session(&s.id).unwrap_or(s),
+                    message_sent: false,
+                    note: None,
+                    start_error: Some(e.to_string()),
+                });
+            }
+        };
         let Some(msg) = message.filter(|m| !m.trim().is_empty()) else {
             return Ok(LaunchOutcome {
                 session: s,
                 message_sent: false,
                 note: None,
+                start_error: None,
             });
         };
         match self.wait_until_ready(&s.id, wait) {
@@ -1413,12 +1443,14 @@ impl Context {
                     session: self.get_session(&s.id)?,
                     message_sent: true,
                     note: None,
+                    start_error: None,
                 })
             }
             Err(e) => Ok(LaunchOutcome {
                 session: self.get_session(&s.id)?,
                 message_sent: false,
                 note: Some(format!("message not sent: {e}")),
+                start_error: None,
             }),
         }
     }
@@ -1664,6 +1696,86 @@ pub(crate) mod tests {
             resolve_in(std::slice::from_ref(&z), "a/b/c").unwrap().id,
             z.id
         );
+    }
+
+    /// Review X7: an argument in the form of a complete session id names
+    /// a session by its id (or tmux name) only. A session deleted since
+    /// the caller looked is "not found", never another session whose
+    /// title happens to be that id string.
+    #[test]
+    fn a_complete_id_never_matches_a_title() {
+        let gone = "0a1b2c3d-1111-4222-8333-444455556666";
+        let other = grouped("beef0001-0000-4000-8000-000000000000", gone, Some("g"));
+        let all = vec![other.clone()];
+        assert!(
+            matches!(resolve_in(&all, gone), Err(Error::SessionNotFound(_))),
+            "{:?}",
+            resolve_in(&all, gone)
+        );
+        // not by a title in another letter case either
+        let upper = gone.to_ascii_uppercase();
+        assert!(
+            matches!(resolve_in(&all, &upper), Err(Error::SessionNotFound(_))),
+            "{:?}",
+            resolve_in(&all, &upper)
+        );
+        // (with spaces around: the same)
+        assert!(matches!(
+            resolve_in(&all, &format!(" {gone} ")),
+            Err(Error::SessionNotFound(_))
+        ));
+        // that session stays reachable by its own id and by group/title
+        assert_eq!(resolve_in(&all, &other.id).unwrap().id, other.id);
+        assert_eq!(resolve_in(&all, &format!("g/{gone}")).unwrap().id, other.id);
+        // an existing id, in upper case: still that session (and never the
+        // one whose title is that id in lower case)
+        let real = grouped(gone, "real", None);
+        let both = vec![other.clone(), real.clone()];
+        assert_eq!(resolve_in(&both, gone).unwrap().id, real.id);
+        assert_eq!(resolve_in(&both, &upper).unwrap().id, real.id);
+        assert_eq!(
+            resolve_in(&both, &other.id.to_ascii_uppercase())
+                .unwrap()
+                .id,
+            other.id
+        );
+        // a title that only looks like an id in part is still a title
+        let partial = grouped(
+            "cccc0002-0000-4000-8000-000000000000",
+            "0a1b2c3d-1111",
+            None,
+        );
+        let all = vec![partial.clone()];
+        assert_eq!(resolve_in(&all, "0a1b2c3d-1111").unwrap().id, partial.id);
+    }
+
+    /// A complete id also names a session whose tmux name is that id (one
+    /// imported with its tmux session), exactly as written; a uuid that is
+    /// one character short or long is not an id and goes the title way.
+    #[test]
+    fn a_complete_id_matches_a_tmux_name_but_a_near_id_is_a_title() {
+        let id = "0a1b2c3d-1111-4222-8333-444455556666";
+        let mut imported = grouped("beef0001-0000-4000-8000-000000000000", "t", None);
+        imported.tmux_session = id.into();
+        let all = vec![imported.clone()];
+        assert_eq!(resolve_in(&all, id).unwrap().id, imported.id);
+        // the tmux name is compared as written: not in another case
+        assert!(matches!(
+            resolve_in(&all, &id.to_ascii_uppercase()),
+            Err(Error::SessionNotFound(_))
+        ));
+        let short = &id[..35];
+        let long = format!("{id}7");
+        let titled = vec![
+            grouped("cccc0002-0000-4000-8000-000000000000", short, None),
+            grouped("dddd0003-0000-4000-8000-000000000000", &long, None),
+        ];
+        assert_eq!(resolve_in(&titled, short).unwrap().title, short);
+        assert_eq!(resolve_in(&titled, &long).unwrap().title, long);
+        // a hyphen out of place: not an id either
+        let odd = "0a1b2c3d1-111-4222-8333-444455556666";
+        let titled = vec![grouped("eeee0004-0000-4000-8000-000000000000", odd, None)];
+        assert_eq!(resolve_in(&titled, odd).unwrap().title, odd);
     }
 
     #[test]

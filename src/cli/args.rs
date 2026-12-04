@@ -1,8 +1,11 @@
 //! clap definitions.
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand};
+
+use crate::core::config::ConnectMode;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -12,7 +15,8 @@ use clap::{Args, Parser, Subcommand};
     long_about = "Terminal session manager for AI coding agents (Claude Code) and shells.\n\n\
         Sessions run on a dedicated tmux server (tmux -L agent-swarm). Claude status comes from \
         Claude Code hooks; shell status from one `tmux list-panes` call per status pass.\n\n\
-        Run without a subcommand to open the TUI.",
+        Run without a subcommand to open the TUI. With `-H <host>` before the subcommand, \
+        the command runs on another machine ([hosts.<name>] in the config).",
     propagate_version = true
 )]
 pub struct Cli {
@@ -23,6 +27,11 @@ pub struct Cli {
     /// TUI only: show just this group (new sessions default to it).
     #[arg(short = 'g', long = "group", value_name = "GROUP")]
     pub group: Option<String>,
+
+    /// Run the command on another machine ([hosts.<name>]); put it before
+    /// the subcommand: `agent-swarm -H nugget list`.
+    #[arg(short = 'H', long = "host", value_name = "NAME")]
+    pub host: Option<String>,
 
     #[command(subcommand)]
     pub command: Option<Cmd>,
@@ -73,6 +82,10 @@ pub enum Cmd {
     /// input or fails ([notify] in the config; `N` in the TUI).
     #[command(subcommand)]
     Notify(NotifyCmd),
+    /// Other machines ([hosts.<name>]): add, list, check, connect; run a
+    /// command on one with `agent-swarm -H <name> <command>`.
+    #[command(subcommand)]
+    Host(HostCmd),
     /// Claude Code hook entry point (reads the hook JSON on stdin; always exits 0).
     #[command(hide = true)]
     Hook {
@@ -88,6 +101,9 @@ pub enum Cmd {
         #[arg(long)]
         data_dir: Option<PathBuf>,
     },
+    /// Machine-readable interface for another agent-swarm (over SSH).
+    #[command(subcommand, hide = true)]
+    Api(ApiCmd),
     /// Restart sessions that were running before the tmux server exited or
     /// the host rebooted (one attempt each, sequentially; never automatic).
     Recover(RecoverArgs),
@@ -181,9 +197,10 @@ pub struct RecoverArgs {
     /// Do not ask for confirmation.
     #[arg(short = 'y', long)]
     pub yes: bool,
-    /// Only sessions in this group.
+    /// Only sessions in this group (repeatable; "" is the ungrouped
+    /// sessions).
     #[arg(short, long)]
-    pub group: Option<String>,
+    pub group: Vec<String>,
     /// Restart at most this many sessions.
     #[arg(short = 'n', long)]
     pub limit: Option<usize>,
@@ -280,6 +297,170 @@ pub enum SessionCmd {
     },
     /// Undo `session archive`.
     Unarchive { target: String },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ApiCmd {
+    /// One status pass, printed as one line: `@agent-swarm-api@ ` and
+    /// compact JSON (what another machine shows of this one).
+    Snapshot {
+        /// A group whose sessions are included (repeatable; "" is the
+        /// ungrouped sessions).
+        #[arg(long = "group", value_name = "NAME", allow_hyphen_values = true)]
+        groups: Vec<String>,
+        /// Include every group.
+        #[arg(long, conflicts_with = "groups")]
+        all_groups: bool,
+    },
+}
+
+/// What `-H` needs before the subcommand: the top-level options, and
+/// everything from the subcommand on taken verbatim (it is the other
+/// machine's agent-swarm that parses it).
+#[derive(Debug, Parser)]
+#[command(
+    name = "agent-swarm",
+    disable_help_flag = true,
+    disable_version_flag = true
+)]
+pub struct PreCli {
+    #[arg(long)]
+    pub json: bool,
+    #[arg(short = 'g', long = "group")]
+    pub group: Option<String>,
+    #[arg(short = 'H', long = "host")]
+    pub host: Option<String>,
+    /// (passed along: the other machine prints its help)
+    #[arg(short = 'h', long = "help")]
+    pub help: bool,
+    /// (passed along: the other machine prints its version)
+    #[arg(short = 'V', long = "version")]
+    pub version: bool,
+    /// Not `allow_hyphen_values`: that would take `-Hnugget` or `-gwork`
+    /// for the start of the rest.
+    #[arg(trailing_var_arg = true)]
+    pub rest: Vec<OsString>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum HostCmd {
+    /// Add another machine ([hosts.<name>] in the config; no network).
+    Add(HostAddArgs),
+    /// Remove a machine: disconnect, remove its entry and its cached
+    /// snapshot.
+    Rm { name: String },
+    /// The machines: destination, connected or not (a local check), the
+    /// groups shown here.
+    List,
+    /// Reach machines (all without a name) and report what is there and
+    /// what is wrong. Exit 1 if a check fails.
+    Check { names: Vec<String> },
+    /// Open the shared connection(s), one at a time, and keep them in use
+    /// until Ctrl-C; then close the ones opened here.
+    Connect(HostConnectArgs),
+    /// Close the shared connection(s) now.
+    Disconnect {
+        #[arg(required_unless_present = "all")]
+        names: Vec<String>,
+        /// Every configured machine.
+        #[arg(long, conflicts_with = "names")]
+        all: bool,
+    },
+    /// A machine's groups with counts and which are shown here; with
+    /// options, change which are shown.
+    Groups(HostGroupsArgs),
+    /// Put agent-swarm on a machine over its shared connection: written
+    /// next to `bin` there, checked to run, then renamed over it.
+    Install(HostInstallArgs),
+    /// Replace agent-swarm on machines where it is installed (others are
+    /// skipped), one after the other.
+    Update(HostUpdateArgs),
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct HostInstallArgs {
+    pub name: String,
+    /// The file to send, or a directory holding the release files
+    /// (`agent-swarm-<target>`); default: this program, when that machine
+    /// is the same kind.
+    #[arg(long, value_name = "PATH")]
+    pub from: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct HostUpdateArgs {
+    #[arg(required_unless_present = "all")]
+    pub names: Vec<String>,
+    /// Every configured machine.
+    #[arg(long, conflicts_with = "names")]
+    pub all: bool,
+    /// The file to send, or a directory holding the release files
+    /// (`agent-swarm-<target>`); default: this program, where that
+    /// machine is the same kind.
+    #[arg(long, value_name = "PATH")]
+    pub from: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct HostAddArgs {
+    /// Name here: letters, digits, '-' and '_' (at most 32).
+    pub name: String,
+    /// SSH destination: an ssh alias or user@host (default: the name).
+    #[arg(long, value_name = "DEST")]
+    pub ssh: Option<String>,
+    /// agent-swarm on that machine: a name on its PATH or a path (`~/`
+    /// allowed; quote it).
+    #[arg(long, value_name = "PATH")]
+    pub bin: Option<String>,
+    /// A group of that machine shown here (repeatable; "" is its
+    /// ungrouped sessions).
+    #[arg(long = "group", value_name = "GROUP")]
+    pub groups: Vec<String>,
+    /// Show every group of that machine, also those created later.
+    #[arg(long, conflicts_with = "groups")]
+    pub all_groups: bool,
+    /// auto: the TUI connects when it starts.
+    #[arg(long, value_name = "auto|manual", value_parser = parse_connect_mode)]
+    pub connect: Option<ConnectMode>,
+}
+
+fn parse_connect_mode(s: &str) -> Result<ConnectMode, String> {
+    match s {
+        "auto" => Ok(ConnectMode::Auto),
+        "manual" => Ok(ConnectMode::Manual),
+        _ => Err(format!("expected auto or manual, found '{s}'")),
+    }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct HostConnectArgs {
+    #[arg(required_unless_present = "all")]
+    pub names: Vec<String>,
+    /// Every configured machine.
+    #[arg(long, conflicts_with = "names")]
+    pub all: bool,
+    /// Open them and return at once; each closes by itself after [ssh]
+    /// idle_exit_s without use.
+    #[arg(long)]
+    pub no_hold: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct HostGroupsArgs {
+    pub name: String,
+    /// Show exactly these groups (repeatable; "" is the ungrouped
+    /// sessions).
+    #[arg(long = "group", value_name = "GROUP")]
+    pub groups: Vec<String>,
+    /// Show every group, also those created later.
+    #[arg(long, conflicts_with_all = ["groups", "add"])]
+    pub all_groups: bool,
+    /// Also show this group (repeatable).
+    #[arg(long, value_name = "GROUP")]
+    pub add: Vec<String>,
+    /// No longer show this group (repeatable).
+    #[arg(long, value_name = "GROUP")]
+    pub remove: Vec<String>,
 }
 
 #[derive(Debug, Subcommand)]

@@ -145,17 +145,18 @@ impl H {
         self.app.update(Msg::Tick, self.now)
     }
 
-    fn done(&mut self, req: u64, result: Result<ActionOk, String>) -> Vec<Effect> {
+    fn done(&mut self, req: u64, result: Result<ActionOk, ActionFailed>) -> Vec<Effect> {
         self.app
             .update(Msg::ActionDone(ActionOutcome { req, result }), self.now)
     }
 
     fn selected(&self) -> String {
         match self.app.selected_row() {
-            Some(Row::Session { index, .. }) => self.app.sessions[*index].title.clone(),
+            Some(r @ Row::Session { .. }) => self.app.row_session(r).unwrap().title.clone(),
             Some(Row::Group { name, .. }) => {
                 format!("[{}]", name.clone().unwrap_or_else(|| "~".into()))
             }
+            Some(Row::Host { host, .. }) => format!("@{host}"),
             None => "<none>".into(),
         }
     }
@@ -179,8 +180,9 @@ impl H {
             .rows
             .iter()
             .map(|r| match r {
-                Row::Session { index, depth, .. } => {
-                    format!("{}{}", "-".repeat(*depth), self.app.sessions[*index].title)
+                Row::Session { depth, .. } => {
+                    let title = &self.app.row_session(r).unwrap().title;
+                    format!("{}{title}", "-".repeat(*depth))
                 }
                 Row::Group {
                     name, collapsed, ..
@@ -189,6 +191,9 @@ impl H {
                     if *collapsed { "+" } else { "#" },
                     name.clone().unwrap_or_else(|| "~".into())
                 ),
+                Row::Host {
+                    host, collapsed, ..
+                } => format!("@{host}{}", if *collapsed { "+" } else { "" }),
             })
             .collect()
     }
@@ -562,7 +567,7 @@ fn delete_asks_first_and_defaults_to_yes() {
     let Mode::Dialog(Dialog::Confirm(c)) = &h.app.mode else {
         panic!("expected a confirm dialog, got {:?}", h.app.mode);
     };
-    assert_eq!(c.kind, ConfirmKind::Delete("a".into()));
+    assert_eq!(c.kind, ConfirmKind::Delete(SessionKey::local("a")));
     assert!(c.default_yes);
     assert!(c.message.contains("alpha"));
     assert!(c.message.contains("idle"), "{}", c.message);
@@ -613,7 +618,10 @@ fn delete_on_a_group_header_deletes_the_group() {
     let Mode::Dialog(Dialog::Confirm(c)) = &h.app.mode else {
         panic!("expected a confirm dialog, got {:?}", h.app.mode);
     };
-    assert_eq!(c.kind, ConfirmKind::DeleteGroup("empty".into()));
+    assert_eq!(
+        c.kind,
+        ConfirmKind::DeleteGroup(HostId::Local, "empty".into())
+    );
     assert!(c.default_yes);
     // Esc keeps it
     assert!(runs(&h.code(KeyCode::Esc)).is_empty());
@@ -669,7 +677,7 @@ fn rename_on_a_group_header_renames_the_group() {
     );
     // a refusal stays in the dialog
     let e = "cannot rename group 'work' to 'job': a group named 'job' already exists".to_string();
-    h.done(req_of(&fx), Err(e.clone()));
+    h.done(req_of(&fx), Err(e.clone().into()));
     let Mode::Dialog(Dialog::RenameGroup(p)) = &h.app.mode else {
         panic!("expected the dialog to stay open");
     };
@@ -768,13 +776,16 @@ fn renaming_the_scoped_group_keeps_the_scope() {
 #[test]
 fn enter_attaches_live_sessions_and_offers_to_start_stopped_ones() {
     let mut h = H::new(three(), vec![]);
-    assert_eq!(h.code(KeyCode::Enter), vec![Effect::Attach("a".into())]);
+    assert_eq!(
+        h.code(KeyCode::Enter),
+        vec![Effect::Attach(SessionKey::local("a"))]
+    );
     h.key('G'); // gamma, stopped
     assert!(h.code(KeyCode::Enter).is_empty());
     let Mode::Dialog(Dialog::Confirm(c)) = &h.app.mode else {
         panic!("expected confirm");
     };
-    assert_eq!(c.kind, ConfirmKind::StartAttach("c".into()));
+    assert_eq!(c.kind, ConfirmKind::StartAttach(SessionKey::local("c")));
     assert!(c.default_yes);
     // Esc and n cancel
     for k in [KeyCode::Esc, KeyCode::Char('n')] {
@@ -792,7 +803,7 @@ fn enter_attaches_live_sessions_and_offers_to_start_stopped_ones() {
             ..ActionOk::default()
         }),
     );
-    assert!(fx.contains(&Effect::Attach("c".into())));
+    assert!(fx.contains(&Effect::Attach(SessionKey::local("c"))));
     // coming back: a refresh, and a failed attach is reported
     let fx = h.app.update(
         Msg::AttachDone {
@@ -847,22 +858,31 @@ fn enter_goes_by_the_pane_not_the_status_word() {
     // an error reported while the process still runs: attach directly, to
     // see what went wrong (no dialog: starting it would be refused)
     let mut h = one_with_pane(Status::Error, Live);
-    assert_eq!(h.app.enter_action(&h.app.sessions[0]), EnterAction::Attach);
+    assert_eq!(
+        h.app.enter_action(&HostId::Local, &h.app.sessions[0]),
+        EnterAction::Attach
+    );
     assert!(h.app.offers(Cmd::Attach));
     assert!(!h.app.offers(Cmd::Start));
     assert!(h.app.offers(Cmd::Stop) && h.app.offers(Cmd::Restart));
-    assert_eq!(h.code(KeyCode::Enter), vec![Effect::Attach("e".into())]);
+    assert_eq!(
+        h.code(KeyCode::Enter),
+        vec![Effect::Attach(SessionKey::local("e"))]
+    );
     assert_eq!(h.app.mode, Mode::Normal);
     // while an action is in flight too, like any live session
     h.app.pending.insert("e".into(), "stopping".into());
-    assert_eq!(h.code(KeyCode::Enter), vec![Effect::Attach("e".into())]);
+    assert_eq!(
+        h.code(KeyCode::Enter),
+        vec![Effect::Attach(SessionKey::local("e"))]
+    );
 
     // the process exited and its pane was kept: nothing to attach to, so
     // start (which reaps the dead pane) and attach, after asking
     for pane_state in [Dead, NoPane] {
         let mut h = one_with_pane(Status::Error, pane_state);
         assert_eq!(
-            h.app.enter_action(&h.app.sessions[0]),
+            h.app.enter_action(&HostId::Local, &h.app.sessions[0]),
             EnterAction::StartAttach,
             "{pane_state:?}"
         );
@@ -875,7 +895,7 @@ fn enter_goes_by_the_pane_not_the_status_word() {
                 h.app.mode
             );
         };
-        assert_eq!(c.kind, ConfirmKind::StartAttach("e".into()));
+        assert_eq!(c.kind, ConfirmKind::StartAttach(SessionKey::local("e")));
         assert_eq!(c.message, "'echo' is error. Start it and attach?");
         let fx = h.key('y');
         assert_eq!(runs(&fx), vec![&Action::StartThenAttach("e".into())]);
@@ -892,7 +912,7 @@ fn enter_goes_by_the_pane_not_the_status_word() {
         let mut h = one_with_pane(st, Live);
         assert_eq!(
             h.code(KeyCode::Enter),
-            vec![Effect::Attach("e".into())],
+            vec![Effect::Attach(SessionKey::local("e"))],
             "{st}"
         );
         assert_eq!(h.app.mode, Mode::Normal, "{st}");
@@ -916,7 +936,10 @@ fn enter_goes_by_the_pane_not_the_status_word() {
     // a stopped row whose pane is live (a SessionEnd while the process
     // is still exiting, a session not adopted yet): attach, like an error
     let mut h = one_with_pane(Status::Stopped, Live);
-    assert_eq!(h.code(KeyCode::Enter), vec![Effect::Attach("e".into())]);
+    assert_eq!(
+        h.code(KeyCode::Enter),
+        vec![Effect::Attach(SessionKey::local("e"))]
+    );
 }
 
 /// Where neither attach nor start would work, Enter says why and does
@@ -927,7 +950,7 @@ fn enter_refuses_what_the_core_would_refuse() {
     // attach needs a pane, start refuses an open launch
     let mut h = one_with_pane(Status::Starting, PaneState::None);
     assert!(matches!(
-        h.app.enter_action(&h.app.sessions[0]),
+        h.app.enter_action(&HostId::Local, &h.app.sessions[0]),
         EnterAction::Refused(_)
     ));
     assert!(!h.app.offers(Cmd::Attach) && !h.app.offers(Cmd::Start));
@@ -1319,10 +1342,18 @@ impl H {
             "{:?}",
             self.app.mode
         );
-        for _ in 0..cmd as usize {
+        for _ in 0..self.listed_before(cmd) {
             self.code(KeyCode::Down);
         }
         assert_eq!(self.view().cmd(), cmd);
+    }
+
+    /// The actions the keybinding screen lists before `cmd`.
+    fn listed_before(&self, cmd: Cmd) -> usize {
+        keys::ACTIONS[..cmd as usize]
+            .iter()
+            .filter(|d| self.app.action_listed(d.cmd))
+            .count()
     }
 
     fn view(&self) -> KeysView {
@@ -1693,7 +1724,7 @@ fn the_keys_action_can_be_rebound_but_never_unbound() {
     // its only key cannot be taken by another action either (Enter first:
     // pressed directly it closes the screen)
     h.code(KeyCode::Home);
-    for _ in 0..Cmd::Quit as usize {
+    for _ in 0..h.listed_before(Cmd::Quit) {
         h.code(KeyCode::Down);
     }
     h.code(KeyCode::Enter);
@@ -2024,7 +2055,7 @@ fn preview_is_debounced_and_captures_the_settled_selection() {
     let c = captures(&fx);
     assert_eq!(c.len(), 1);
     assert_eq!(c[0].id, "b");
-    assert!(h.app.preview.cache.contains_key("a"));
+    assert!(h.app.preview.cache.contains_key(&SessionKey::local("a")));
 }
 
 #[test]
@@ -2081,7 +2112,7 @@ fn reselecting_a_fresh_preview_does_not_capture_again() {
     h.key('k');
     assert_eq!(h.selected(), "alpha");
     assert!(captures(&h.advance(150)).is_empty());
-    assert!(h.app.preview.cache.contains_key("a"));
+    assert!(h.app.preview.cache.contains_key(&SessionKey::local("a")));
 }
 
 #[test]
@@ -2143,7 +2174,7 @@ fn capture_errors_and_resize() {
         h.now,
     );
     assert_eq!(
-        h.app.preview.cache["a"].error,
+        h.app.preview.cache[&SessionKey::local("a")].error,
         Some(PreviewError::NotRunning)
     );
     // a bigger preview area needs more lines: recapture after resize
@@ -2173,7 +2204,7 @@ fn no_busy_loop_while_a_capture_is_in_flight() {
     // the selection moves and settles while the capture hangs
     h.key('j');
     h.advance(300);
-    assert!(h.app.preview.in_flight.is_some());
+    assert!(!h.app.preview.in_flight.is_empty());
     let d = h.app.next_deadline().expect("in-flight timeout");
     assert!(
         d > h.now.mono + Duration::from_secs(5),
@@ -2192,6 +2223,78 @@ fn a_second_action_on_a_busy_session_is_refused() {
     assert!(h.app.flash.as_ref().unwrap().text.contains("busy"));
     h.done(req_of(&fx), Ok(ActionOk::default()));
     assert_eq!(runs(&h.key('x')).len(), 1);
+}
+
+#[test]
+fn without_other_machines_a_start_finished_after_the_user_moved_on_does_not_attach() {
+    let attach = |id: &str| {
+        Ok(ActionOk {
+            attach: Some(id.into()),
+            ..ActionOk::default()
+        })
+    };
+    let mut h = H::new(three(), vec![]);
+    assert!(!h.app.hosts_shown());
+    // another row selected meanwhile
+    h.select_title("gamma");
+    h.code(KeyCode::Enter);
+    let r = req_of(&h.key('y'));
+    h.select_title("alpha");
+    let fx = h.done(r, attach("c"));
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Attach(_))), "{fx:?}");
+    assert_eq!(h.selected(), "alpha");
+    assert_eq!(
+        h.app.flash.as_ref().map(|f| f.text.as_str()),
+        Some("'gamma' started; Enter attaches")
+    );
+    // the filter opened meanwhile: it stays open
+    h.select_title("gamma");
+    h.code(KeyCode::Enter);
+    let r = req_of(&h.key('y'));
+    h.key('/');
+    let fx = h.done(r, attach("c"));
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Attach(_))), "{fx:?}");
+    assert!(matches!(h.app.mode, Mode::Filter(_)), "{:?}", h.app.mode);
+    assert_eq!(
+        h.app.flash.as_ref().map(|f| f.text.as_str()),
+        Some("'gamma' started; Enter attaches")
+    );
+}
+
+#[test]
+fn without_other_machines_an_action_sent_while_another_runs_says_it_is_queued() {
+    let mut h = H::new(three(), vec![]);
+    assert!(!h.app.hosts_shown());
+    h.select_title("alpha");
+    let first = h.key('x');
+    assert_eq!(runs(&first).len(), 1);
+    let said = h
+        .app
+        .flash
+        .as_ref()
+        .map(|f| f.text.clone())
+        .unwrap_or_default();
+    assert!(!said.contains("queued"), "{said}");
+    h.select_title("gamma");
+    let fx = h.key('s');
+    assert_eq!(runs(&fx).len(), 1, "sent at once, run after the first");
+    assert_eq!(
+        h.app.flash.as_ref().map(|f| f.text.as_str()),
+        Some("queued behind stop alpha")
+    );
+    // the first one done: the next is not queued
+    h.done(req_of(&first), Ok(ActionOk::default()));
+    h.done(req_of(&fx), Ok(ActionOk::default()));
+    h.app.flash = None;
+    h.select_title("beta");
+    h.key('x');
+    let said = h
+        .app
+        .flash
+        .as_ref()
+        .map(|f| f.text.clone())
+        .unwrap_or_default();
+    assert!(!said.contains("queued"), "{said}");
 }
 
 // ----- death records, recover, scope, children, archived, signals -------------
@@ -2270,7 +2373,7 @@ fn recover_key_asks_then_runs_recover() {
     let Mode::Dialog(Dialog::Confirm(c)) = &h.app.mode else {
         panic!("expected a confirmation")
     };
-    assert_eq!(c.kind, ConfirmKind::Recover(2));
+    assert_eq!(c.kind, ConfirmKind::Recover(vec![(HostId::Local, 2)]));
     assert!(c.default_yes);
     // Esc and n decline
     for k in [KeyCode::Esc, KeyCode::Char('n')] {
@@ -2300,6 +2403,37 @@ fn recover_key_asks_then_runs_recover() {
     assert_eq!(
         crate::tui::view::recover_banner(&h.app).unwrap(),
         "⚠ 1 session was meant to be running but died — press v to recover"
+    );
+}
+
+#[test]
+fn without_other_machines_recover_while_one_runs_says_so_and_asks_nothing() {
+    let mut h = H::new(three(), vec![]);
+    assert!(!h.app.hosts_shown());
+    let some = RecoverSummary {
+        count: 2,
+        after_server_exit: false,
+    };
+    h.status_full(three(), HashMap::new(), some);
+    h.key('v');
+    let fx = h.key('y');
+    let r = req_of(&fx);
+    // still counted (no new pass yet): no question, no second recover
+    h.status_full(three(), HashMap::new(), some);
+    let fx = h.key('v');
+    assert!(runs(&fx).is_empty(), "{fx:?}");
+    assert_eq!(h.app.mode, Mode::Normal);
+    assert_eq!(
+        h.app.flash.as_ref().map(|f| f.text.as_str()),
+        Some("a recover is already running")
+    );
+    // done: v asks again
+    h.done(r, Ok(ActionOk::default()));
+    h.key('v');
+    assert!(
+        matches!(&h.app.mode, Mode::Dialog(Dialog::Confirm(c)) if c.kind == ConfirmKind::Recover(vec![(HostId::Local, 2)])),
+        "{:?}",
+        h.app.mode
     );
 }
 
@@ -2441,13 +2575,17 @@ fn ended_sessions_preview_their_recorded_last_lines() {
         })),
         h.now,
     );
-    assert!(h.app.preview.cache["c"].recorded);
+    assert!(h.app.preview.cache[&SessionKey::local("c")].recorded);
     assert!(captures(&h.advance(2_000)).is_empty(), "fetched once");
-    assert!(h.app.last_death(&h.app.sessions[2]).is_some());
+    assert!(
+        h.app
+            .last_death(&HostId::Local, &h.app.sessions[2])
+            .is_some()
+    );
     // a death of an older launch is not "the last death"
     let mut relaunched = s[2].clone();
     relaunched.launch_gen = 4;
-    assert!(h.app.last_death(&relaunched).is_none());
+    assert!(h.app.last_death(&HostId::Local, &relaunched).is_none());
 }
 
 // ----- forks -------------------------------------------------------------------
@@ -2985,3 +3123,2782 @@ fn a_test_notification_needs_something_to_show() {
         Some("playing bell: no sound player found")
     );
 }
+
+// ----- several machines ----------------------------------------------------------
+
+fn nug() -> HostId {
+    HostId::remote("nugget")
+}
+
+impl H {
+    /// A status pass of machine `host` (another one than this).
+    fn host_status(
+        &mut self,
+        host: &str,
+        sessions: Vec<Session>,
+        groups: Vec<Group>,
+    ) -> Vec<Effect> {
+        let snap = snapshot(&sessions, (WALL0 - 60_000) / 1000);
+        let u = StatusUpdate {
+            sessions: Some(sessions),
+            groups: Some(groups),
+            snapshot: Some(snap),
+            elapsed: Duration::from_millis(3),
+            ..StatusUpdate::default()
+        };
+        self.app
+            .update(Msg::status(HostId::remote(host), u), self.now)
+    }
+
+    /// Select the row `pick` finds.
+    fn select_row(&mut self, pick: impl Fn(&Row) -> bool) {
+        let i = self.app.rows.iter().position(pick).expect("no such row");
+        self.app.selected = i;
+        self.app.update(Msg::Tick, self.now);
+    }
+}
+
+fn requests(fx: &[Effect]) -> Vec<&ActionRequest> {
+    fx.iter()
+        .filter_map(|e| match e {
+            Effect::Run(r) => Some(r),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn machine_rows_only_once_another_machine_is_known() {
+    let mut h = H::new(three(), vec![]);
+    assert!(!h.app.hosts_shown());
+    assert_eq!(h.titles(), vec!["alpha", "beta", "gamma"]);
+    // this machine's name, an empty one: refused, nothing changes
+    for bad in ["", "local", "LOCAL", "Local"] {
+        assert!(!h.app.add_host(bad), "{bad:?}");
+    }
+    assert_eq!(h.titles(), vec!["alpha", "beta", "gamma"]);
+    assert!(h.app.add_host("nugget"));
+    assert!(!h.app.add_host("nugget"), "known already");
+    assert!(h.app.hosts_shown());
+    // never loaded: its row only
+    assert_eq!(
+        h.titles(),
+        vec!["@local", "alpha", "beta", "gamma", "@nugget"]
+    );
+    assert_eq!(h.selected(), "alpha");
+    // removing it gives the list as it was
+    assert!(!h.app.remove_host(&HostId::Local), "this machine stays");
+    assert!(!h.app.remove_host(&HostId::remote("ghost")));
+    assert!(h.app.remove_host(&nug()));
+    assert!(!h.app.remove_host(&nug()));
+    assert_eq!(h.titles(), vec!["alpha", "beta", "gamma"]);
+    assert_eq!(h.selected(), "alpha");
+}
+
+#[test]
+fn machines_are_listed_in_order_with_their_own_sessions() {
+    let mut h = H::new(three(), vec![]);
+    assert!(h.app.add_host("zeta"));
+    assert!(h.app.add_host("nugget"));
+    // the same id as this machine's alpha
+    h.host_status(
+        "nugget",
+        vec![
+            sess("a", "getaway", Some("herald"), Status::Running),
+            sess("x", "shell", Some("herald"), Status::Waiting),
+        ],
+        vec![group("herald")],
+    );
+    assert_eq!(
+        h.titles(),
+        vec![
+            "@local", "alpha", "beta", "gamma", "@nugget", "#herald", "getaway", "shell", "@zeta"
+        ]
+    );
+    let Some(Row::Host {
+        host,
+        total,
+        counts,
+        collapsed,
+    }) = h.app.rows.get(4)
+    else {
+        panic!("machine row expected: {:?}", h.app.rows.get(4))
+    };
+    assert_eq!((host, *total, *collapsed), (&nug(), 2, false));
+    assert_eq!(counts[rows::status_index(Status::Waiting)], 1);
+    assert_eq!(counts[rows::status_index(Status::Running)], 1);
+    // a machine with no sessions: its row, nothing counted
+    assert!(matches!(
+        h.app.rows.last(),
+        Some(Row::Host { total: 0, .. })
+    ));
+    // two sessions with one id, kept apart
+    let local_a = h.app.session(&SessionKey::local("a")).unwrap();
+    assert_eq!(local_a.title, "alpha");
+    let nug_a = h.app.session(&SessionKey::new(nug(), "a")).unwrap();
+    assert_eq!(nug_a.title, "getaway");
+    // counted across machines; this machine's own list as before
+    assert_eq!(h.app.listed_sessions().count(), 5);
+    assert_eq!(h.app.active_sessions().count(), 5);
+    assert_eq!(h.app.sessions.len(), 3);
+    // the next waiting session is on the other machine
+    assert!(h.app.offers(Cmd::NextWaiting));
+    h.key('w');
+    assert_eq!(h.selected(), "shell");
+}
+
+#[test]
+fn a_status_of_an_unknown_machine_changes_nothing() {
+    let mut h = H::new(three(), vec![]);
+    let fx = h.host_status(
+        "ghost",
+        vec![sess("g", "ghost", None, Status::Waiting)],
+        vec![],
+    );
+    assert!(fx.is_empty(), "{fx:?}");
+    assert_eq!(h.titles(), vec!["alpha", "beta", "gamma"]);
+    assert!(h.app.world(&HostId::remote("ghost")).is_none());
+    // also not once another machine is known
+    h.app.add_host("nugget");
+    h.host_status(
+        "ghost",
+        vec![sess("g", "ghost", None, Status::Waiting)],
+        vec![],
+    );
+    assert_eq!(
+        h.titles(),
+        vec!["@local", "alpha", "beta", "gamma", "@nugget"]
+    );
+    // the local `-g` scope is no view of another machine
+    let mut settings = settings();
+    settings.scope_group = Some("work".into());
+    let now = h.now;
+    let mut h = H {
+        app: App::new(settings, (120, 40), now),
+        now,
+    };
+    h.status(
+        vec![
+            sess("a", "alpha", Some("work"), Status::Idle),
+            sess("b", "beta", Some("play"), Status::Idle),
+        ],
+        vec![group("work"), group("play")],
+    );
+    h.app.add_host("nugget");
+    h.host_status(
+        "nugget",
+        vec![sess("n", "one", Some("play"), Status::Idle)],
+        vec![group("play")],
+    );
+    assert_eq!(
+        h.titles(),
+        vec!["@local", "#work", "alpha", "@nugget", "#play", "one"]
+    );
+}
+
+#[test]
+fn the_same_session_id_on_two_machines_is_busy_on_its_own() {
+    let mut h = H::new(three(), vec![]);
+    h.app.add_host("nugget");
+    h.host_status(
+        "nugget",
+        vec![sess("a", "getaway", None, Status::Running)],
+        vec![],
+    );
+    h.select_title("getaway");
+    let fx = h.key('x');
+    let reqs = requests(&fx);
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].host, nug());
+    assert_eq!(reqs[0].action, Action::Stop("a".into()));
+    let remote_req = reqs[0].req;
+    assert_eq!(
+        h.app.pending_of(&nug(), "a").map(String::as_str),
+        Some("stopping")
+    );
+    assert!(h.app.pending.is_empty(), "this machine's a is not busy");
+    assert!(!h.app.offers(Cmd::Stop), "busy");
+    // a second stop is refused while the first runs
+    assert!(runs(&h.key('x')).is_empty());
+    assert!(
+        h.app
+            .flash
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("getaway is busy")
+    );
+    // this machine's a is not: its own stop runs, on this machine
+    h.select_title("alpha");
+    assert!(h.app.offers(Cmd::Stop));
+    let fx = h.key('x');
+    let reqs = requests(&fx);
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        (&reqs[0].host, &reqs[0].action),
+        (&HostId::Local, &Action::Stop("a".into()))
+    );
+    let local_req = reqs[0].req;
+    assert_eq!(h.app.pending.get("a").map(String::as_str), Some("stopping"));
+    // the other machine's outcome frees only its session
+    h.done(remote_req, Err("not supported yet".into()));
+    assert!(h.app.pending_of(&nug(), "a").is_none());
+    assert_eq!(h.app.pending.get("a").map(String::as_str), Some("stopping"));
+    assert!(
+        h.app
+            .flash
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("stop getaway failed"),
+        "{:?}",
+        h.app.flash
+    );
+    h.done(local_req, Ok(ActionOk::default()));
+    assert!(h.app.pending.is_empty());
+}
+
+#[test]
+fn the_selection_survives_updates_of_another_machine() {
+    let mut h = H::new(three(), vec![]);
+    h.app.add_host("nugget");
+    h.host_status(
+        "nugget",
+        vec![sess("n1", "one", None, Status::Idle)],
+        vec![],
+    );
+    h.select_title("one");
+    // this machine's list grows above it: the selection follows
+    let mut more = three();
+    more.insert(0, sess("z", "aaa-new", None, Status::Idle));
+    h.status(more, vec![]);
+    assert_eq!(h.selected(), "one");
+    // a machine listed before it appears
+    assert!(h.app.add_host("box"));
+    assert_eq!(h.selected(), "one");
+    // its own machine's update with a session before it
+    h.host_status(
+        "nugget",
+        vec![
+            sess("n0", "zero", None, Status::Idle),
+            sess("n1", "one", None, Status::Idle),
+        ],
+        vec![],
+    );
+    assert_eq!(h.selected(), "one");
+    // a session of this machine stays selected while another one changes
+    h.select_title("beta");
+    h.host_status("nugget", vec![], vec![]);
+    assert_eq!(h.selected(), "beta");
+    h.host_status("box", vec![sess("b1", "boxed", None, Status::Idle)], vec![]);
+    assert_eq!(h.selected(), "beta");
+    // the selected session gone with its machine's pass: a row of its
+    // machine takes its place, not the next machine's (Enter there could
+    // connect it)
+    h.select_title("boxed");
+    h.host_status("box", vec![], vec![]);
+    assert_eq!(h.selected(), "@box");
+}
+
+#[test]
+fn the_first_pass_of_any_machine_selects_the_first_session() {
+    let now = Now {
+        mono: Instant::now(),
+        wall_ms: WALL0,
+    };
+    let mut h = H {
+        app: App::new(settings(), (120, 40), now),
+        now,
+    };
+    h.app.add_host("nugget");
+    assert_eq!(h.titles(), vec!["@local", "@nugget"]);
+    h.host_status(
+        "nugget",
+        vec![sess("n1", "one", None, Status::Idle)],
+        vec![],
+    );
+    assert_eq!(h.selected(), "one");
+    // this machine's first pass keeps it
+    h.status(three(), vec![]);
+    assert_eq!(h.selected(), "one");
+    assert!(h.app.loaded);
+}
+
+#[test]
+fn machine_rows_fold_with_the_group_keys_in_memory() {
+    let mut h = H::new(
+        vec![sess("a", "alpha", Some("work"), Status::Idle)],
+        vec![group("work")],
+    );
+    h.app.add_host("nugget");
+    let mut herald = group("herald");
+    herald.collapsed = true; // that machine's own flag: not this view's
+    h.host_status(
+        "nugget",
+        vec![
+            sess("n1", "one", Some("herald"), Status::Idle),
+            sess("n2", "two", None, Status::Idle),
+        ],
+        vec![herald],
+    );
+    let all = vec![
+        "@local", "#work", "alpha", "@nugget", "#~", "two", "#herald", "one",
+    ];
+    assert_eq!(h.titles(), all);
+    h.select_title("@nugget");
+    assert!(h.app.offers(Cmd::Collapse) && !h.app.offers(Cmd::Expand));
+    assert!(!h.app.offers(Cmd::Delete) && !h.app.offers(Cmd::Rename));
+    let fx = h.key('h');
+    assert!(runs(&fx).is_empty(), "kept in memory: {fx:?}");
+    assert_eq!(h.titles(), vec!["@local", "#work", "alpha", "@nugget+"]);
+    assert_eq!(h.selected(), "@nugget");
+    assert!(runs(&h.key('h')).is_empty());
+    assert!(h.app.offers(Cmd::Expand));
+    // folded across that machine's passes
+    h.host_status(
+        "nugget",
+        vec![sess("n1", "one", Some("herald"), Status::Idle)],
+        vec![group("herald")],
+    );
+    assert_eq!(h.titles(), vec!["@local", "#work", "alpha", "@nugget+"]);
+    h.key('l');
+    assert_eq!(
+        h.titles(),
+        vec!["@local", "#work", "alpha", "@nugget", "#herald", "one"]
+    );
+    h.key(' ');
+    assert_eq!(h.titles(), vec!["@local", "#work", "alpha", "@nugget+"]);
+    assert!(runs(&h.code(KeyCode::Enter)).is_empty());
+    assert_eq!(h.selected(), "@nugget");
+    assert_eq!(h.titles().len(), 6);
+    // another machine's group folds in memory, this machine's is saved
+    h.select_title("one");
+    assert!(runs(&h.key('h')).is_empty());
+    assert_eq!(
+        h.titles(),
+        vec!["@local", "#work", "alpha", "@nugget", "+herald"]
+    );
+    h.select_title("alpha");
+    let fx = h.key('h');
+    let reqs = requests(&fx);
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].host, HostId::Local);
+    assert_eq!(
+        reqs[0].action,
+        Action::SetCollapsed {
+            group: "work".into(),
+            collapsed: true
+        }
+    );
+    // a machine row folds this machine too; its groups keep their state
+    h.select_title("@local");
+    assert!(runs(&h.key('h')).is_empty());
+    assert_eq!(h.titles(), vec!["@local+", "@nugget", "+herald"]);
+    h.key('l');
+    assert_eq!(h.titles(), vec!["@local", "+work", "@nugget", "+herald"]);
+    // the fold of a machine row is nothing while a filter is active
+    h.select_title("@nugget");
+    h.key('h');
+    h.code(KeyCode::Tab); // status filter: waiting (none)
+    h.code(KeyCode::BackTab);
+    h.key('/');
+    h.typ("one");
+    h.code(KeyCode::Enter);
+    assert_eq!(h.titles(), vec!["@nugget", "#herald", "one"]);
+    h.select_title("@nugget");
+    assert!(!h.app.offers(Cmd::Collapse));
+    h.key('h');
+    assert!(h.app.flash.as_ref().unwrap().text.contains("stay expanded"));
+    h.code(KeyCode::Esc);
+    assert_eq!(h.titles(), vec!["@local", "+work", "@nugget+"]);
+}
+
+#[test]
+fn a_session_without_a_group_header_folds_its_machine() {
+    let mut h = H::new(three(), vec![]);
+    h.app.add_host("nugget");
+    h.host_status(
+        "nugget",
+        vec![sess("n1", "one", None, Status::Idle)],
+        vec![],
+    );
+    h.select_title("one");
+    assert!(h.app.offers(Cmd::Collapse));
+    assert!(runs(&h.key('h')).is_empty());
+    assert_eq!(
+        h.titles(),
+        vec!["@local", "alpha", "beta", "gamma", "@nugget+"]
+    );
+    assert_eq!(h.selected(), "@nugget");
+    // with only this machine there is nothing to fold (as before)
+    let mut h = H::new(three(), vec![]);
+    assert!(!h.app.offers(Cmd::Collapse));
+    assert!(runs(&h.key('h')).is_empty());
+    assert_eq!(h.titles(), vec!["alpha", "beta", "gamma"]);
+}
+
+#[test]
+fn filters_work_across_machines() {
+    let mut h = H::new(vec![sess("a", "alpha", None, Status::Idle)], vec![]);
+    h.app.add_host("nugget");
+    h.host_status(
+        "nugget",
+        vec![
+            sess("n1", "needs-me", Some("herald"), Status::Waiting),
+            sess("n2", "quiet", Some("herald"), Status::Idle),
+        ],
+        vec![group("herald")],
+    );
+    h.code(KeyCode::Tab); // waiting
+    assert_eq!(h.titles(), vec!["@nugget", "#herald", "needs-me"]);
+    h.code(KeyCode::Tab); // running: nothing anywhere
+    assert!(h.app.rows.is_empty());
+    h.code(KeyCode::Tab); // idle: on both machines
+    assert_eq!(
+        h.titles(),
+        vec!["@local", "alpha", "@nugget", "#herald", "quiet"]
+    );
+    h.code(KeyCode::Esc);
+    h.key('/');
+    h.typ("quiet");
+    assert_eq!(h.titles(), vec!["@nugget", "#herald", "quiet"]);
+    assert_eq!(h.selected(), "quiet");
+    // fuzzy only when no machine has a substring match ("nme": needs-me)
+    h.code(KeyCode::Esc);
+    h.key('/');
+    h.typ("nme");
+    assert_eq!(h.titles(), vec!["@nugget", "#herald", "needs-me"]);
+    h.code(KeyCode::Esc);
+    assert_eq!(h.titles().len(), 6);
+}
+
+#[test]
+fn next_waiting_unfolds_another_machine_and_its_group() {
+    let mut h = H::new(vec![sess("a", "alpha", None, Status::Idle)], vec![]);
+    h.app.add_host("nugget");
+    h.host_status(
+        "nugget",
+        vec![
+            sess("n1", "needs-me", Some("herald"), Status::Waiting),
+            sess("n2", "quiet", None, Status::Idle),
+        ],
+        vec![group("herald")],
+    );
+    h.select_title("needs-me");
+    h.key('h'); // collapse herald (in memory)
+    h.select_title("@nugget");
+    h.key('h'); // fold the machine
+    assert_eq!(h.titles(), vec!["@local", "alpha", "@nugget+"]);
+    h.select_title("alpha");
+    assert!(h.app.offers(Cmd::NextWaiting));
+    let fx = h.key('w');
+    assert!(runs(&fx).is_empty(), "nothing saved for another machine");
+    assert_eq!(h.selected(), "needs-me");
+    assert_eq!(
+        h.titles(),
+        vec![
+            "@local", "alpha", "@nugget", "#~", "quiet", "#herald", "needs-me"
+        ]
+    );
+    // nothing waiting anywhere
+    h.host_status(
+        "nugget",
+        vec![sess("n2", "quiet", None, Status::Idle)],
+        vec![],
+    );
+    assert!(!h.app.offers(Cmd::NextWaiting));
+    h.key('w');
+    assert!(
+        h.app
+            .flash
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("no session is waiting")
+    );
+}
+
+#[test]
+fn attach_preview_and_actions_carry_the_machine_to_the_workers() {
+    let mut h = H::new(three(), vec![]);
+    h.app.add_host("nugget");
+    h.host_status(
+        "nugget",
+        vec![sess("a", "getaway", None, Status::Running)],
+        vec![],
+    );
+    h.select_title("getaway");
+    // a live pane there: attach, to that machine's session a
+    let fx = h.code(KeyCode::Enter);
+    assert_eq!(fx, vec![Effect::Attach(SessionKey::new(nug(), "a"))]);
+    // the preview captures that machine's pane
+    let fx = h.advance(200);
+    let caps = captures(&fx);
+    assert_eq!(caps.len(), 1, "{fx:?}");
+    assert_eq!(
+        (
+            &caps[0].host,
+            caps[0].id.as_str(),
+            caps[0].tmux_session.as_str()
+        ),
+        (&nug(), "a", "as-a")
+    );
+    let failed = PreviewError::Failed("not supported yet".into());
+    h.app.update(
+        Msg::preview(
+            nug(),
+            PreviewUpdate {
+                id: "a".into(),
+                result: Err(failed.clone()),
+                activity: caps[0].activity,
+                captured_at_ms: h.now.wall_ms,
+                lines: caps[0].lines,
+                recorded: false,
+            },
+        ),
+        h.now,
+    );
+    let key = SessionKey::new(nug(), "a");
+    assert_eq!(h.app.preview.cache[&key].error, Some(failed));
+    assert!(!h.app.preview.cache.contains_key(&SessionKey::local("a")));
+    assert_eq!(h.app.preview.target_key(), Some(key.clone()));
+    assert!(h.app.preview.in_flight.is_empty());
+    // the attach's end, for that machine's session
+    let fx = h.app.update(
+        Msg::attach_done(key.clone(), Err("not supported yet".into())),
+        h.now,
+    );
+    assert!(fx.contains(&Effect::RefreshStatus));
+    assert!(
+        h.app
+            .flash
+            .as_ref()
+            .unwrap()
+            .text
+            .contains("attach getaway failed"),
+        "{:?}",
+        h.app.flash
+    );
+    assert!(!h.app.preview.cache.contains_key(&key));
+    // delete asks, then runs there
+    h.key('d');
+    let Mode::Dialog(Dialog::Confirm(c)) = &h.app.mode else {
+        panic!("confirm expected")
+    };
+    assert_eq!(c.kind, ConfirmKind::Delete(key.clone()));
+    let fx = h.key('y');
+    let reqs = requests(&fx);
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(
+        (&reqs[0].host, &reqs[0].action),
+        (&nug(), &Action::Delete("a".into()))
+    );
+}
+
+#[test]
+fn start_and_attach_on_another_machine_attaches_there() {
+    let mut h = H::new(three(), vec![]);
+    h.app.add_host("nugget");
+    h.host_status(
+        "nugget",
+        vec![sess("c", "cold", None, Status::Stopped)],
+        vec![],
+    );
+    h.select_title("cold");
+    h.code(KeyCode::Enter);
+    let Mode::Dialog(Dialog::Confirm(c)) = &h.app.mode else {
+        panic!("confirm expected")
+    };
+    assert_eq!(
+        c.kind,
+        ConfirmKind::StartAttach(SessionKey::new(nug(), "c"))
+    );
+    let fx = h.key('y');
+    let reqs = requests(&fx);
+    assert_eq!(
+        (&reqs[0].host, &reqs[0].action),
+        (&nug(), &Action::StartThenAttach("c".into()))
+    );
+    let fx = h.done(
+        req_of(&fx),
+        Ok(ActionOk {
+            attach: Some("c".into()),
+            select: Some("c".into()),
+            ..ActionOk::default()
+        }),
+    );
+    // this machine's gamma is "c" too: the attach is the other machine's
+    assert!(fx.contains(&Effect::Attach(SessionKey::new(nug(), "c"))));
+    assert!(!fx.contains(&Effect::Attach(SessionKey::local("c"))));
+}
+
+#[test]
+fn dialogs_act_on_the_machine_of_the_selected_row() {
+    let mut h = H::new(
+        vec![sess("a", "alpha", Some("work"), Status::Idle)],
+        vec![group("work")],
+    );
+    h.app.add_host("nugget");
+    h.host_status(
+        "nugget",
+        vec![sess("n", "one", Some("work"), Status::Running)],
+        vec![group("work")],
+    );
+    // rename the other machine's group "work": this machine's stays
+    h.select_row(|r| matches!(r, Row::Group { host, .. } if *host == nug()));
+    h.key('R');
+    let Mode::Dialog(Dialog::RenameGroup(p)) = &h.app.mode else {
+        panic!("rename expected")
+    };
+    assert_eq!(p.host, nug());
+    h.code(KeyCode::End);
+    h.typ("2");
+    let fx = h.code(KeyCode::Enter);
+    let reqs = requests(&fx);
+    assert_eq!(
+        (&reqs[0].host, &reqs[0].action),
+        (
+            &nug(),
+            &Action::RenameGroup {
+                from: Some("work".into()),
+                to: "work2".into()
+            }
+        )
+    );
+    h.done(req_of(&fx), Ok(ActionOk::default()));
+    assert_eq!(
+        h.titles(),
+        vec!["@local", "#work", "alpha", "@nugget", "#work2", "one"]
+    );
+    assert_eq!(h.app.groups[0].name, "work", "this machine's group");
+    // move, rename, fork, new: all for that machine
+    h.select_title("one");
+    h.key('m');
+    let Mode::Dialog(Dialog::Move(p)) = &h.app.mode else {
+        panic!("move expected")
+    };
+    assert_eq!((&p.host, p.id.as_str()), (&nug(), "n"));
+    // completion offers that machine's groups only
+    h.code(KeyCode::Tab);
+    let Mode::Dialog(Dialog::Move(p)) = &h.app.mode else {
+        panic!("move expected")
+    };
+    assert_eq!(p.input.value(), "work2");
+    let fx = h.code(KeyCode::Enter);
+    assert_eq!(requests(&fx)[0].host, nug());
+    h.done(req_of(&fx), Ok(ActionOk::default()));
+    let fx = h.key('f');
+    assert_eq!(requests(&fx).len(), 0, "a shell cannot be forked");
+    h.key('n');
+    let Mode::Dialog(Dialog::New(f)) = &h.app.mode else {
+        panic!("new expected")
+    };
+    assert_eq!(f.host, nug());
+    // (its group was renamed there: the TUI's copy followed)
+    assert_eq!(f.group.value(), "work2");
+    let fx = h.code(KeyCode::Enter);
+    assert_eq!(requests(&fx)[0].host, nug());
+    // the group delete of the other machine: confirmed for it
+    h.done(req_of(&fx), Err("not supported yet".into()));
+    h.code(KeyCode::Esc);
+    h.select_row(|r| matches!(r, Row::Group { host, .. } if *host == nug()));
+    h.key('d');
+    let Mode::Dialog(Dialog::Confirm(c)) = &h.app.mode else {
+        panic!("confirm expected")
+    };
+    assert_eq!(c.kind, ConfirmKind::DeleteGroup(nug(), "work2".into()));
+    // a machine row: nothing to delete or rename
+    h.code(KeyCode::Esc);
+    h.select_title("@nugget");
+    h.key('d');
+    assert_eq!(h.app.mode, Mode::Normal);
+    h.key('R');
+    assert_eq!(h.app.mode, Mode::Normal);
+    // new on a machine row: for that machine, without this machine's cwd
+    h.key('n');
+    let Mode::Dialog(Dialog::New(f)) = &h.app.mode else {
+        panic!("new expected")
+    };
+    assert_eq!((&f.host, f.path.value()), (&nug(), ""));
+}
+
+#[test]
+fn a_removed_machine_takes_its_state_along() {
+    let mut h = H::new(three(), vec![]);
+    h.app.add_host("nugget");
+    h.host_status(
+        "nugget",
+        vec![sess("n", "one", None, Status::Stopped)],
+        vec![],
+    );
+    h.select_title("one");
+    h.code(KeyCode::Enter);
+    let fx = h.key('y');
+    let req = req_of(&fx);
+    assert!(h.app.pending_of(&nug(), "n").is_some());
+    assert!(h.app.remove_host(&nug()));
+    assert!(h.app.pending_of(&nug(), "n").is_none());
+    assert_eq!(h.titles(), vec!["alpha", "beta", "gamma"]);
+    assert_eq!(h.selected(), "gamma", "clamped");
+    // its late outcome selects and attaches nothing
+    let fx = h.done(
+        req,
+        Ok(ActionOk {
+            attach: Some("n".into()),
+            select: Some("n".into()),
+            ..ActionOk::default()
+        }),
+    );
+    assert!(!fx.iter().any(|e| matches!(e, Effect::Attach(_))), "{fx:?}");
+    // and its late pass, capture or attach end changes nothing
+    h.host_status(
+        "nugget",
+        vec![sess("n", "one", None, Status::Waiting)],
+        vec![],
+    );
+    h.app.update(
+        Msg::preview(
+            nug(),
+            PreviewUpdate {
+                id: "n".into(),
+                result: Ok(Vec::new()),
+                activity: 0,
+                captured_at_ms: h.now.wall_ms,
+                lines: 10,
+                recorded: false,
+            },
+        ),
+        h.now,
+    );
+    h.app
+        .update(Msg::attach_done(SessionKey::new(nug(), "n"), Ok(())), h.now);
+    assert_eq!(h.titles(), vec!["alpha", "beta", "gamma"]);
+    assert!(h.app.preview.cache.keys().all(|k| k.host.is_local()));
+}
+
+#[test]
+fn the_archived_toggle_covers_every_machine() {
+    let mut h = H::new(three(), vec![]);
+    h.app.add_host("nugget");
+    let mut old = sess("o", "old", None, Status::Stopped);
+    old.archived_at = Some(1);
+    h.host_status(
+        "nugget",
+        vec![old, sess("n", "one", None, Status::Idle)],
+        vec![],
+    );
+    assert_eq!(
+        h.titles(),
+        vec!["@local", "alpha", "beta", "gamma", "@nugget", "one"]
+    );
+    h.key('A');
+    assert_eq!(
+        h.titles(),
+        vec!["@local", "alpha", "beta", "gamma", "@nugget", "old", "one"]
+    );
+    assert!(h.app.flash.as_ref().unwrap().text.contains("(1)"));
+    // a machine made known later follows the toggle too
+    h.app.add_host("box");
+    let mut gone = sess("g", "gone", None, Status::Stopped);
+    gone.archived_at = Some(1);
+    h.host_status("box", vec![gone], vec![]);
+    assert!(h.titles().contains(&"gone".to_string()));
+}
+
+// ----- review findings of step 2A ------------------------------------------------
+
+/// Showing or hiding archived sessions keeps the selected session (the key
+/// is taken before the list is refiltered).
+#[test]
+fn the_archived_toggle_keeps_the_selected_session() {
+    let mut sessions = three();
+    sessions[0].archived_at = Some(WALL0 - 1000);
+    let mut h = H::new(sessions, vec![]);
+    assert_eq!(h.titles(), vec!["beta", "gamma"]);
+    h.select_title("gamma");
+    h.key('A');
+    assert_eq!(h.titles(), vec!["alpha", "beta", "gamma"]);
+    assert_eq!(h.selected(), "gamma");
+    h.key('A');
+    assert_eq!(h.selected(), "gamma");
+    // and from the second one
+    h.select_title("beta");
+    h.key('A');
+    assert_eq!(h.selected(), "beta");
+}
+
+/// A late preview reply of another session (here of a machine that went
+/// away) leaves the capture in flight alone: no second capture goes out.
+#[test]
+fn a_late_preview_reply_of_another_session_keeps_the_marker() {
+    let mut h = H::new(three(), vec![]);
+    h.app.add_host("nugget");
+    h.host_status(
+        "nugget",
+        vec![sess("n", "getaway", None, Status::Running)],
+        vec![],
+    );
+    h.select_title("getaway");
+    let fx = h.advance(200);
+    let c = captures(&fx);
+    assert_eq!(c.len(), 1, "{fx:?}");
+    assert_eq!(c[0].host, nug());
+    let (activity, lines) = (c[0].activity, c[0].lines);
+    assert!(h.app.remove_host(&nug()));
+    h.select_title("beta");
+    let fx = h.advance(200);
+    let c = captures(&fx);
+    assert_eq!(c.len(), 1, "{fx:?}");
+    assert_eq!(c[0].host, HostId::Local);
+    let local = SessionKey::local(c[0].id.clone());
+    assert_eq!(
+        h.app.preview.in_flight.get(&HostId::Local).map(|f| &f.0),
+        Some(&local)
+    );
+    // the removed machine's reply comes late
+    let fx = h.app.update(
+        Msg::preview(
+            nug(),
+            PreviewUpdate {
+                id: "n".into(),
+                result: Ok(crate::tui::ansi::parse("late")),
+                activity,
+                captured_at_ms: h.now.wall_ms,
+                lines,
+                recorded: false,
+            },
+        ),
+        h.now,
+    );
+    // (no second capture of the local session while its first is out)
+    assert!(captures(&fx).is_empty(), "{fx:?}");
+    assert_eq!(
+        h.app.preview.in_flight.get(&HostId::Local).map(|f| &f.0),
+        Some(&local)
+    );
+    let fx = h.advance(200);
+    assert!(captures(&fx).is_empty(), "{fx:?}");
+}
+
+/// The new-session dialog shortens a path with this machine's home only
+/// for this machine (`~` would be expanded by the other one).
+#[test]
+fn the_new_dialog_keeps_another_machines_path_as_it_is() {
+    let mut h = H::new(three(), vec![]);
+    assert_eq!(
+        h.app.settings.home.as_deref(),
+        Some(std::path::Path::new("/home/u"))
+    );
+    h.app.add_host("nugget");
+    let mut s = sess("n", "getaway", None, Status::Running);
+    s.path = "/home/u/proj".into();
+    h.host_status("nugget", vec![s], vec![]);
+    h.select_title("getaway");
+    h.key('n');
+    let Mode::Dialog(Dialog::New(form)) = &h.app.mode else {
+        panic!("no new dialog: {:?}", h.app.mode);
+    };
+    assert_eq!(form.host, nug());
+    assert_eq!(form.path.value(), "/home/u/proj");
+    // this machine's: shortened as before
+    h.code(KeyCode::Esc);
+    let mut s = sess("a", "alpha", None, Status::Idle);
+    s.path = "/home/u/proj".into();
+    h.status(vec![s], vec![]);
+    h.select_title("alpha");
+    h.key('n');
+    let Mode::Dialog(Dialog::New(form)) = &h.app.mode else {
+        panic!("no new dialog: {:?}", h.app.mode);
+    };
+    assert_eq!(form.path.value(), "~/proj");
+}
+
+// ----- machines of [hosts] (step 2B) ---------------------------------------------
+
+mod machines {
+    use super::*;
+    use crate::core::api::{GroupCount, GroupSelection, Snapshot};
+    use crate::core::hosts::{
+        Cached, ClockOffset, Failure, Fetched, HostCmd, HostEvent, HostEventKind, HostState,
+        Problem,
+    };
+
+    fn failed(problem: Problem, open: bool) -> HostState {
+        HostState::Failed(Failure {
+            problem,
+            detail: format!("{problem:?} in detail"),
+            connection_open: open,
+        })
+    }
+
+    /// Every state a machine can be in.
+    fn states() -> Vec<HostState> {
+        vec![
+            HostState::NotConnected,
+            HostState::Waiting,
+            HostState::Connecting,
+            HostState::Connected,
+            failed(Problem::Unreachable, false),
+            failed(Problem::LoginFailed, false),
+            failed(Problem::NeedsUpdate, true),
+            HostState::Lost,
+        ]
+    }
+
+    fn sends(fx: &[Effect]) -> Vec<(&str, &HostCmd)> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::Host(HostEffect::Send { host, cmd }) => Some((host.as_str(), cmd)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn views(fx: &[Effect]) -> Vec<(&str, &str)> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::Host(HostEffect::SaveView { key, value }) => {
+                    Some((key.as_str(), value.as_str()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn group_saves(fx: &[Effect]) -> Vec<(u64, &str, &GroupSelection)> {
+        fx.iter()
+            .filter_map(|e| match e {
+                Effect::Host(HostEffect::SaveGroups { req, host, groups }) => {
+                    Some((*req, host.as_str(), groups))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Its snapshot: these sessions and groups (counts in `all_groups`,
+    /// ungrouped as ""), plus `extra` groups there that are not chosen.
+    fn snap(sessions: &[Session], groups: &[Group], extra: &[&str]) -> Snapshot {
+        let mut all: Vec<GroupCount> = groups
+            .iter()
+            .map(|g| GroupCount {
+                name: g.name.clone(),
+                sessions: sessions
+                    .iter()
+                    .filter(|s| s.group.as_deref() == Some(g.name.as_str()))
+                    .count(),
+                archived: 0,
+            })
+            .collect();
+        let ungrouped = sessions.iter().filter(|s| s.group.is_none()).count();
+        if ungrouped > 0 {
+            all.push(GroupCount {
+                name: String::new(),
+                sessions: ungrouped,
+                archived: 0,
+            });
+        }
+        for e in extra {
+            all.push(GroupCount {
+                name: (*e).to_string(),
+                sessions: 2,
+                archived: 1,
+            });
+        }
+        Snapshot {
+            version: "9.9.9".into(),
+            all_groups: all,
+            groups: groups.to_vec(),
+            sessions: sessions.to_vec(),
+            panes: Some(snapshot(sessions, (WALL0 - 60_000) / 1000)),
+            ..Snapshot::default()
+        }
+    }
+
+    impl H {
+        /// Machine nugget of [hosts] with groups `groups` chosen.
+        fn machine(&mut self, groups: GroupSelection) {
+            assert!(self.app.add_remote("nugget", "me@nugget", groups, None));
+        }
+
+        fn ev(&mut self, kind: HostEventKind) -> Vec<Effect> {
+            self.app.update(
+                Msg::host_event(HostEvent {
+                    host: "nugget".into(),
+                    kind,
+                }),
+                self.now,
+            )
+        }
+
+        fn state(&mut self, s: HostState) -> Vec<Effect> {
+            self.ev(HostEventKind::State(s))
+        }
+
+        /// An answer for the groups chosen now.
+        fn fetched(&mut self, sessions: Vec<Session>, groups: Vec<Group>) -> Vec<Effect> {
+            self.fetched_with(sessions, groups, None, &[])
+        }
+
+        fn fetched_with(
+            &mut self,
+            sessions: Vec<Session>,
+            groups: Vec<Group>,
+            clock: Option<ClockOffset>,
+            extra: &[&str],
+        ) -> Vec<Effect> {
+            let f = Fetched {
+                snapshot: snap(&sessions, &groups, extra),
+                groups: self.link().groups.clone(),
+                call: Duration::from_millis(40),
+                rtt: Duration::from_millis(12),
+                clock,
+                received_ms: self.now.wall_ms,
+            };
+            self.ev(HostEventKind::Snapshot(Box::new(f)))
+        }
+
+        /// Connected with these sessions, the picker (if it opened) closed.
+        fn connected(&mut self, sessions: Vec<Session>, groups: Vec<Group>) {
+            self.state(HostState::Connected);
+            self.fetched(sessions, groups);
+            if matches!(self.app.mode, Mode::Dialog(Dialog::Groups(_))) {
+                self.code(KeyCode::Esc);
+            }
+        }
+
+        fn link(&self) -> &Link {
+            self.app.world(&nug()).unwrap().link.as_ref().unwrap()
+        }
+
+        fn world_nug(&self) -> &World {
+            self.app.world(&nug()).unwrap()
+        }
+
+        fn select_host(&mut self) {
+            self.select_row(|r| matches!(r, Row::Host { host, .. } if *host == nug()));
+        }
+
+        fn flash_text(&self) -> String {
+            self.app
+                .flash
+                .as_ref()
+                .map(|f| f.text.clone())
+                .unwrap_or_default()
+        }
+
+        fn picker(&self) -> &GroupPicker {
+            match &self.app.mode {
+                Mode::Dialog(Dialog::Groups(p)) => p,
+                m => panic!("no picker: {m:?}"),
+            }
+        }
+    }
+
+    fn work() -> (Vec<Session>, Vec<Group>) {
+        (
+            vec![
+                sess("n1", "getaway", Some("work"), Status::Running),
+                sess("n2", "builder", Some("work"), Status::Waiting),
+                sess("n3", "old", Some("work"), Status::Stopped),
+            ],
+            vec![group("work")],
+        )
+    }
+
+    fn all_work() -> GroupSelection {
+        GroupSelection::Groups(vec!["work".into()])
+    }
+
+    // ----- states ---------------------------------------------------------------
+
+    #[test]
+    fn a_machine_starts_not_connected_and_takes_every_state() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        assert_eq!(h.link().state, HostState::NotConnected);
+        assert_eq!(h.link().dest, "me@nugget");
+        assert!(!h.world_nug().live());
+        assert!(!h.world_nug().dimmed(), "nothing loaded");
+        assert_eq!(
+            h.titles(),
+            vec!["@local", "alpha", "beta", "gamma", "@nugget"]
+        );
+        for s in states() {
+            h.state(s.clone());
+            assert_eq!(h.link().state, s);
+            // (live only once connected and answered: nothing is fetched here)
+            assert!(!h.world_nug().live(), "{s:?}");
+            assert_eq!(
+                h.link().needs_connect(),
+                matches!(&s, HostState::NotConnected | HostState::Lost)
+                    || matches!(&s, HostState::Failed(f) if !f.connection_open),
+                "{s:?}"
+            );
+        }
+        // connected and answered: live
+        h.state(HostState::Connected);
+        assert!(!h.world_nug().live());
+        let (s, g) = work();
+        h.fetched(s, g);
+        assert!(h.world_nug().live());
+    }
+
+    #[test]
+    fn state_changes_say_what_happened() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        h.state(HostState::Connecting);
+        h.state(failed(Problem::LoginFailed, false));
+        let t = h.flash_text();
+        assert!(t.contains("login failed"), "{t}");
+        assert!(t.contains("agent-swarm host connect nugget"), "{t}");
+        h.state(HostState::Connecting);
+        h.state(failed(Problem::Unreachable, false));
+        assert!(
+            !h.flash_text().contains("host connect"),
+            "{}",
+            h.flash_text()
+        );
+        h.state(HostState::Connected);
+        assert!(h.flash_text().contains("nugget connected"));
+        h.state(HostState::Lost);
+        let t = h.flash_text();
+        assert!(t.contains("connection lost"), "{t}");
+        assert!(t.contains("nothing logs in again"), "{t}");
+    }
+
+    #[test]
+    fn a_failed_fetch_and_a_failed_disconnect_are_kept_for_the_preview() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        let (s, g) = work();
+        h.connected(s, g);
+        h.ev(HostEventKind::FetchFailed {
+            error: "no usable answer".into(),
+            consecutive: 2,
+        });
+        assert_eq!(h.link().fetch_error, Some(("no usable answer".into(), 2)));
+        // the next answer clears it
+        let (s, g) = work();
+        h.fetched(s, g);
+        assert_eq!(h.link().fetch_error, None);
+        h.ev(HostEventKind::DisconnectFailed("busy".into()));
+        assert_eq!(h.link().disconnect_error.as_deref(), Some("busy"));
+        assert!(h.flash_text().contains("disconnecting nugget failed: busy"));
+        h.ev(HostEventKind::WorkerDied("boom".into()));
+        assert_eq!(h.link().worker_died.as_deref(), Some("boom"));
+        assert!(h.flash_text().contains("restart agent-swarm"));
+        // no more connecting or picking for it
+        h.select_host();
+        assert!(sends(&h.key('C')).is_empty());
+        assert!(!h.app.offers(Cmd::Connect));
+        assert!(!h.app.offers(Cmd::HostGroups));
+    }
+
+    // ----- keys -----------------------------------------------------------------
+
+    #[test]
+    fn enter_on_a_machine_row_connects_it_when_it_has_no_connection_else_folds() {
+        for s in states() {
+            let mut h = H::new(three(), vec![]);
+            h.machine(all_work());
+            h.state(s.clone());
+            h.select_host();
+            let fx = h.code(KeyCode::Enter);
+            if h.link().needs_connect() {
+                assert_eq!(sends(&fx), vec![("nugget", &HostCmd::Connect)], "{s:?}");
+                assert!(!h.world_nug().folded, "{s:?}");
+                assert!(h.app.offers(Cmd::Attach), "{s:?}");
+            } else {
+                assert!(h.world_nug().folded, "{s:?}: {fx:?}");
+                assert_eq!(
+                    sends(&fx),
+                    vec![("nugget", &HostCmd::Folded(true))],
+                    "{s:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn connect_key_connects_or_disconnects_the_machine_of_any_row() {
+        for s in states() {
+            let mut h = H::new(three(), vec![]);
+            h.machine(GroupSelection::All);
+            let (ss, g) = work();
+            h.connected(ss, g);
+            h.state(s.clone());
+            let want: Vec<(&str, &HostCmd)> = match &s {
+                HostState::Connecting => vec![],
+                HostState::Connected | HostState::Waiting => {
+                    vec![("nugget", &HostCmd::Disconnect)]
+                }
+                HostState::Failed(f) if f.connection_open => {
+                    vec![("nugget", &HostCmd::Disconnect)]
+                }
+                _ => vec![("nugget", &HostCmd::Connect)],
+            };
+            // its row, a group row and a session row of it
+            h.select_host();
+            assert_eq!(sends(&h.key('C')), want, "{s:?} host row");
+            h.select_row(|r| matches!(r, Row::Group { host, .. } if *host == nug()));
+            assert_eq!(sends(&h.key('C')), want, "{s:?} group row");
+            h.select_title("getaway");
+            assert_eq!(sends(&h.key('C')), want, "{s:?} session row");
+            assert!(h.app.offers(Cmd::Connect));
+            // this machine's rows: nothing to connect
+            h.select_title("alpha");
+            assert!(sends(&h.key('C')).is_empty());
+            assert!(
+                h.flash_text().contains("needs no connection"),
+                "{}",
+                h.flash_text()
+            );
+            assert!(!h.app.offers(Cmd::Connect));
+            assert!(!h.app.offers(Cmd::HostGroups));
+        }
+    }
+
+    #[test]
+    fn without_machines_the_new_keys_do_nothing() {
+        let mut h = H::new(three(), vec![]);
+        assert!(h.key('C').is_empty());
+        assert!(h.key('p').is_empty());
+        assert!(h.app.flash.is_none());
+        assert_eq!(h.app.mode, Mode::Normal);
+        assert!(!h.app.offers(Cmd::Connect));
+        assert!(!h.app.offers(Cmd::HostGroups));
+        assert!(!h.app.action_listed(Cmd::Connect));
+        assert!(!h.app.action_listed(Cmd::HostGroups));
+        assert!(h.app.action_listed(Cmd::Quit));
+    }
+
+    #[test]
+    fn another_machines_session_attaches_only_while_connected_and_running() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        let (s, g) = work();
+        h.connected(s, g);
+        // running: attach, carrying its machine
+        h.select_title("getaway");
+        assert!(h.app.offers(Cmd::Attach));
+        assert_eq!(
+            h.code(KeyCode::Enter),
+            vec![Effect::Attach(SessionKey::new(nug(), "n1"))]
+        );
+        // stopped: start there, then attach (asks first)
+        h.select_title("old");
+        assert!(h.app.offers(Cmd::Attach));
+        assert!(h.code(KeyCode::Enter).is_empty());
+        let Mode::Dialog(Dialog::Confirm(c)) = &h.app.mode else {
+            panic!("confirm expected: {:?}", h.app.mode)
+        };
+        assert_eq!(
+            c.kind,
+            ConfirmKind::StartAttach(SessionKey::new(nug(), "n3"))
+        );
+        h.code(KeyCode::Esc);
+        // its other actions are offered while it is connected
+        h.select_title("getaway");
+        for c in [
+            Cmd::Stop,
+            Cmd::Restart,
+            Cmd::Delete,
+            Cmd::Rename,
+            Cmd::Move,
+            Cmd::New,
+            Cmd::NewChild,
+        ] {
+            assert!(h.app.offers(c), "{c:?}");
+        }
+        for c in [
+            Cmd::Attach,
+            Cmd::Connect,
+            Cmd::HostGroups,
+            Cmd::Collapse,
+            Cmd::Filter,
+        ] {
+            assert!(h.app.offers(c), "{c:?}");
+        }
+        let fx = h.key('s');
+        let r = requests(&fx);
+        assert!(!r.is_empty() && r.iter().all(|r| r.host == nug()), "{fx:?}");
+        // the connection goes: no attach, no action, says why
+        h.state(HostState::Lost);
+        h.select_title("getaway");
+        assert!(!h.app.offers(Cmd::Attach));
+        assert!(!h.app.offers(Cmd::Stop));
+        assert!(h.code(KeyCode::Enter).is_empty());
+        let t = h.flash_text();
+        assert!(t.contains("connection to nugget was lost"), "{t}");
+        assert!(t.contains("C connects"), "{t}");
+    }
+
+    #[test]
+    fn an_archived_session_there_says_to_unarchive_it_there() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(GroupSelection::All);
+        let mut s = sess("abcdef123456", "ancient", None, Status::Stopped);
+        s.archived_at = Some(WALL0 - 1000);
+        h.connected(vec![s], vec![]);
+        h.key('A');
+        h.select_title("ancient");
+        h.code(KeyCode::Enter);
+        let t = h.flash_text();
+        assert!(
+            t.contains("agent-swarm -H nugget session unarchive abcdef12"),
+            "{t}"
+        );
+        // this machine's: as before
+        let mut l = sess("aaaaaaaa1", "mine", None, Status::Stopped);
+        l.archived_at = Some(WALL0 - 1000);
+        h.status(vec![l], vec![]);
+        h.select_title("mine");
+        h.code(KeyCode::Enter);
+        let t = h.flash_text();
+        assert!(
+            t.contains("(agent-swarm session unarchive aaaaaaaa)"),
+            "{t}"
+        );
+    }
+
+    // ----- the group picker -------------------------------------------------------
+
+    #[test]
+    fn the_picker_opens_by_itself_once_after_the_first_connect_without_groups() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(GroupSelection::Nothing);
+        h.state(HostState::Connected);
+        h.fetched_with(vec![], vec![], None, &["work", "play"]);
+        let p = h.picker();
+        assert!(p.auto);
+        assert_eq!(p.host, nug());
+        let names: Vec<&str> = p.lines.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, vec!["work", "play"]);
+        assert!(!p.all && p.lines.iter().all(|l| !l.checked));
+        h.code(KeyCode::Esc);
+        assert_eq!(h.app.mode, Mode::Normal);
+        // not again: the next answer, a reconnect
+        h.fetched_with(vec![], vec![], None, &["work", "play"]);
+        h.state(HostState::Lost);
+        h.state(HostState::Connected);
+        h.fetched_with(vec![], vec![], None, &["work", "play"]);
+        assert_eq!(h.app.mode, Mode::Normal);
+        // with groups chosen it never opens
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        h.state(HostState::Connected);
+        h.fetched_with(vec![], vec![], None, &["play"]);
+        assert_eq!(h.app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn the_picker_waits_for_another_dialog_and_does_not_open_then() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(GroupSelection::Nothing);
+        h.key('/');
+        h.state(HostState::Connected);
+        h.fetched_with(vec![], vec![], None, &["work"]);
+        assert!(matches!(h.app.mode, Mode::Filter(_)));
+        assert!(!h.link().picker_opened);
+        h.code(KeyCode::Esc);
+        h.fetched_with(vec![], vec![], None, &["work"]);
+        assert!(h.picker().auto);
+    }
+
+    #[test]
+    fn the_picker_ticks_and_saves_groups() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        let (s, g) = work();
+        h.state(HostState::Connected);
+        h.fetched_with(s, g, None, &["play"]);
+        h.select_host();
+        h.key('p');
+        let p = h.picker().clone();
+        assert!(!p.auto);
+        assert_eq!(p.selection(), all_work());
+        assert!(p.ticked(1) && !p.ticked(2));
+        // tick "play" (line 2), save
+        h.code(KeyCode::Down);
+        h.code(KeyCode::Down);
+        h.key(' ');
+        let want = GroupSelection::Groups(vec!["work".into(), "play".into()]);
+        assert_eq!(h.picker().selection(), want);
+        let fx = h.code(KeyCode::Enter);
+        let saves = group_saves(&fx);
+        assert_eq!(saves.len(), 1, "{fx:?}");
+        assert_eq!((saves[0].1, saves[0].2), ("nugget", &want));
+        let req = saves[0].0;
+        assert!(h.picker().busy.is_some());
+        // keys while saving change nothing but are kept in the dialog
+        h.code(KeyCode::Up);
+        let fx = h.key(' ');
+        assert!(group_saves(&fx).is_empty(), "{fx:?}");
+        assert_eq!(h.picker().selection(), want, "Space while saving");
+        let fx = h.code(KeyCode::Enter);
+        assert!(group_saves(&fx).is_empty(), "a second save: {fx:?}");
+        assert_eq!(h.picker().selection(), want);
+        assert_eq!(h.picker().busy, Some(req));
+        assert!(
+            sends(&h.app.update(
+                Msg::HostGroupsSaved {
+                    req,
+                    host: "nugget".into(),
+                    groups: want.clone(),
+                    result: Ok("~/.config/agent-swarm/config.toml".into()),
+                },
+                h.now
+            ))
+            .contains(&("nugget", &HostCmd::SetGroups(want.clone())))
+        );
+        assert_eq!(h.app.mode, Mode::Normal);
+        assert_eq!(h.link().groups, want);
+        assert!(h.flash_text().contains("saved"), "{}", h.flash_text());
+    }
+
+    #[test]
+    fn all_groups_ticks_everything_and_unticking_keeps_what_was_shown() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(GroupSelection::Nothing);
+        h.state(HostState::Connected);
+        h.fetched_with(vec![], vec![], None, &["a", "b"]);
+        h.key(' ');
+        assert_eq!(h.picker().selection(), GroupSelection::All);
+        assert!(h.picker().ticked(1) && h.picker().ticked(2));
+        // unticking one leaves the others
+        h.code(KeyCode::Down);
+        h.key(' ');
+        assert_eq!(
+            h.picker().selection(),
+            GroupSelection::Groups(vec!["b".into()])
+        );
+        // all on and off again: every group stays ticked
+        h.code(KeyCode::Home);
+        h.key(' ');
+        h.key(' ');
+        assert_eq!(
+            h.picker().selection(),
+            GroupSelection::Groups(vec!["a".into(), "b".into()])
+        );
+        // nothing at all
+        h.code(KeyCode::Down);
+        h.key(' ');
+        h.code(KeyCode::Down);
+        h.key(' ');
+        assert_eq!(h.picker().selection(), GroupSelection::Groups(vec![]));
+        // past the ends
+        for _ in 0..5 {
+            h.code(KeyCode::Down);
+        }
+        assert_eq!(h.picker().selected, 2);
+        h.key('g');
+        assert_eq!(h.picker().selected, 0);
+        h.key('G');
+        assert_eq!(h.picker().selected, 2);
+    }
+
+    #[test]
+    fn a_chosen_group_missing_there_is_listed_and_can_be_unticked() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(GroupSelection::Groups(vec!["work".into(), "gone".into()]));
+        let (s, g) = work();
+        h.connected(s, g);
+        assert_eq!(h.link().missing_groups(), vec!["gone".to_string()]);
+        h.select_host();
+        h.key('p');
+        let p = h.picker();
+        let gone = p.lines.iter().find(|l| l.name == "gone").unwrap();
+        assert!(gone.checked && !gone.exists);
+    }
+
+    #[test]
+    fn the_ungrouped_sessions_chosen_without_any_now_are_a_line_that_exists() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(GroupSelection::Groups(vec!["".into(), "work".into()]));
+        let (s, g) = work();
+        h.connected(s, g);
+        assert!(h.link().missing_groups().is_empty());
+        h.select_host();
+        h.key('p');
+        let p = h.picker();
+        let ungrouped: Vec<&PickerLine> = p.lines.iter().filter(|l| l.name.is_empty()).collect();
+        assert_eq!(ungrouped.len(), 1, "{:?}", p.lines);
+        let u = ungrouped[0];
+        assert!(u.exists && u.checked, "{u:?}");
+        assert_eq!((u.sessions, u.archived), (0, 0));
+        // untouched: nothing to save
+        assert!(group_saves(&h.code(KeyCode::Enter)).is_empty());
+        // unticking "all" keeps it ticked as a group there
+        h.key('p');
+        h.key(' ');
+        h.key(' ');
+        assert!(
+            h.picker().lines.iter().all(|l| l.checked),
+            "{:?}",
+            h.picker().lines
+        );
+    }
+
+    #[test]
+    fn esc_cancels_the_picker_and_an_unchanged_one_just_closes() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        let (s, g) = work();
+        h.connected(s, g);
+        h.select_host();
+        h.key('p');
+        h.key(' ');
+        assert!(h.code(KeyCode::Esc).is_empty());
+        assert_eq!(h.app.mode, Mode::Normal);
+        assert_eq!(h.link().groups, all_work());
+        h.key('p');
+        assert!(h.code(KeyCode::Enter).is_empty());
+        assert_eq!(h.app.mode, Mode::Normal);
+    }
+
+    /// What decides whether the picker opens by itself again and what is
+    /// shown and saved for the machine.
+    fn picker_state(h: &H) -> (GroupSelection, bool, Mode, GroupSelection) {
+        (
+            h.link().groups.clone(),
+            h.link().picker_opened,
+            h.app.mode.clone(),
+            h.app.groups_base(&nug()),
+        )
+    }
+
+    /// Nothing chosen for nugget, connected, its first answer with groups
+    /// "work" and "play": the picker open by itself.
+    fn auto_picker() -> H {
+        let mut h = H::new(three(), vec![]);
+        h.machine(GroupSelection::Nothing);
+        h.state(HostState::Connected);
+        h.fetched_with(vec![], vec![], None, &["work", "play"]);
+        assert!(h.picker().auto);
+        h
+    }
+
+    #[test]
+    fn enter_on_the_picker_that_opened_by_itself_untouched_saves_nothing() {
+        let mut h = auto_picker();
+        let fx = h.code(KeyCode::Enter);
+        assert!(group_saves(&fx).is_empty(), "{fx:?}");
+        assert_eq!(h.app.mode, Mode::Normal);
+        assert_eq!(h.link().groups, GroupSelection::Nothing);
+        assert!(!h.flash_text().contains("saved"), "{}", h.flash_text());
+        // moving the cursor is no edit
+        let mut h = auto_picker();
+        h.code(KeyCode::Down);
+        h.code(KeyCode::End);
+        assert!(group_saves(&h.code(KeyCode::Enter)).is_empty());
+        assert_eq!(h.link().groups, GroupSelection::Nothing);
+    }
+
+    #[test]
+    fn esc_and_an_untouched_enter_leave_the_same_state_behind() {
+        let mut esc = auto_picker();
+        esc.code(KeyCode::Esc);
+        let mut enter = auto_picker();
+        enter.code(KeyCode::Enter);
+        assert_eq!(picker_state(&esc), picker_state(&enter));
+        // and neither opens it again by itself
+        for h in [&mut esc, &mut enter] {
+            h.fetched_with(vec![], vec![], None, &["work", "play"]);
+            assert_eq!(h.app.mode, Mode::Normal);
+        }
+    }
+
+    #[test]
+    fn an_untouched_enter_on_a_list_or_on_all_closes_without_a_save() {
+        for chosen in [
+            all_work(),
+            GroupSelection::All,
+            GroupSelection::Groups(vec![]),
+        ] {
+            let mut h = H::new(three(), vec![]);
+            h.machine(chosen.clone());
+            let (s, g) = work();
+            h.connected(s, g);
+            h.select_host();
+            h.key('p');
+            let fx = h.code(KeyCode::Enter);
+            assert!(group_saves(&fx).is_empty(), "{chosen:?}: {fx:?}");
+            assert_eq!(h.app.mode, Mode::Normal, "{chosen:?}");
+            assert_eq!(h.link().groups, chosen);
+        }
+    }
+
+    #[test]
+    fn ticking_and_unticking_again_is_an_edit_and_saves() {
+        // nothing chosen yet: a line ticked and unticked chooses no group
+        let mut h = auto_picker();
+        h.code(KeyCode::Down);
+        h.key(' ');
+        h.key(' ');
+        let fx = h.code(KeyCode::Enter);
+        let saves = group_saves(&fx);
+        assert_eq!(saves.len(), 1, "{fx:?}");
+        assert_eq!(saves[0].2, &GroupSelection::Groups(vec![]));
+        // "all" on and off again too
+        let mut h = auto_picker();
+        h.key(' ');
+        h.key(' ');
+        let fx = h.code(KeyCode::Enter);
+        let saves = group_saves(&fx);
+        assert_eq!(saves.len(), 1, "{fx:?}");
+        assert_eq!(
+            saves[0].2,
+            &GroupSelection::Groups(vec!["work".into(), "play".into()])
+        );
+    }
+
+    #[test]
+    fn a_failing_save_is_shown_in_the_picker_and_changes_nothing() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        let (s, g) = work();
+        h.connected(s, g);
+        h.select_host();
+        h.key('p');
+        h.key(' ');
+        let fx = h.code(KeyCode::Enter);
+        let req = group_saves(&fx)[0].0;
+        let fx = h.app.update(
+            Msg::HostGroupsSaved {
+                req,
+                host: "nugget".into(),
+                groups: GroupSelection::All,
+                result: Err("config.toml: read-only".into()),
+            },
+            h.now,
+        );
+        assert!(sends(&fx).is_empty(), "{fx:?}");
+        let p = h.picker();
+        assert!(p.busy.is_none());
+        assert!(p.error.as_deref().unwrap().contains("read-only"));
+        assert_eq!(h.link().groups, all_work());
+        // a late answer after the picker closed: a flash
+        h.code(KeyCode::Esc);
+        h.app.update(
+            Msg::HostGroupsSaved {
+                req: 999,
+                host: "nugget".into(),
+                groups: GroupSelection::All,
+                result: Err("nope".into()),
+            },
+            h.now,
+        );
+        assert!(h.flash_text().contains("nope"));
+        assert_eq!(h.link().groups, all_work());
+    }
+
+    #[test]
+    fn the_picker_key_needs_the_machines_groups_known() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        h.select_host();
+        assert!(!h.app.offers(Cmd::HostGroups));
+        h.key('p');
+        assert_eq!(h.app.mode, Mode::Normal);
+        assert!(
+            h.flash_text().contains("not known yet"),
+            "{}",
+            h.flash_text()
+        );
+    }
+
+    #[test]
+    fn groups_saved_while_connected_drop_the_rows_no_longer_chosen() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(GroupSelection::All);
+        let mut s = work().0;
+        s.push(sess("p1", "player", Some("play"), Status::Idle));
+        h.connected(s, vec![group("work"), group("play")]);
+        assert!(h.titles().contains(&"player".to_string()));
+        let fx = h.app.update(
+            Msg::HostGroupsSaved {
+                req: 1,
+                host: "nugget".into(),
+                groups: all_work(),
+                result: Ok("x".into()),
+            },
+            h.now,
+        );
+        assert!(sends(&fx).contains(&("nugget", &HostCmd::SetGroups(all_work()))));
+        assert!(!h.titles().contains(&"player".to_string()));
+        assert!(h.titles().contains(&"getaway".to_string()));
+        // an answer still for the old groups: its facts only
+        let mut s = work().0;
+        s.push(sess("p1", "player", Some("play"), Status::Idle));
+        let f = Fetched {
+            snapshot: snap(&s, &[group("work"), group("play")], &[]),
+            groups: GroupSelection::All,
+            call: Duration::from_millis(1),
+            rtt: Duration::from_millis(77),
+            clock: None,
+            received_ms: h.now.wall_ms,
+        };
+        h.ev(HostEventKind::Snapshot(Box::new(f)));
+        assert!(!h.titles().contains(&"player".to_string()));
+        assert_eq!(h.link().rtt, Some(Duration::from_millis(77)));
+    }
+
+    // ----- folds ------------------------------------------------------------------
+
+    #[test]
+    fn folds_of_a_machine_are_stored_under_its_own_key() {
+        let mut h = H::new(
+            vec![sess("a", "alpha", Some("work"), Status::Idle)],
+            vec![group("work")],
+        );
+        h.machine(all_work());
+        let (s, g) = work();
+        h.connected(s, g);
+        // its group "work"
+        h.select_row(|r| matches!(r, Row::Group { host, .. } if *host == nug()));
+        let fx = h.code(KeyCode::Enter);
+        assert_eq!(
+            views(&fx),
+            vec![(
+                "tui.host.nugget",
+                r#"{"collapsed":["work"],"folded":false}"#
+            )]
+        );
+        assert!(runs(&fx).is_empty(), "nothing for this machine: {fx:?}");
+        assert!(h.world_nug().collapsed.contains(&Some("work".into())));
+        assert!(!h.app.local.collapsed.contains(&Some("work".into())));
+        // this machine's "work": its database, not the meta key
+        h.select_row(|r| matches!(r, Row::Group { host, .. } if host.is_local()));
+        let fx = h.code(KeyCode::Enter);
+        assert!(views(&fx).is_empty(), "{fx:?}");
+        assert!(
+            runs(&fx)
+                .iter()
+                .any(|a| matches!(a, Action::SetCollapsed { .. }))
+        );
+        // the machine's row
+        h.select_host();
+        let fx = h.code(KeyCode::Enter);
+        assert_eq!(
+            views(&fx),
+            vec![("tui.host.nugget", r#"{"collapsed":["work"],"folded":true}"#)]
+        );
+        assert!(sends(&fx).contains(&("nugget", &HostCmd::Folded(true))));
+        let fx = h.code(KeyCode::Enter);
+        assert!(sends(&fx).contains(&("nugget", &HostCmd::Folded(false))));
+    }
+
+    #[test]
+    fn stored_folds_are_restored_and_never_shared_with_a_group_here() {
+        let mut h = H::new(
+            vec![sess("a", "alpha", Some("work"), Status::Idle)],
+            vec![group("work")],
+        );
+        assert!(h.app.add_remote(
+            "nugget",
+            "nugget",
+            all_work(),
+            Some(r#"{"folded":false,"collapsed":["work",null]}"#)
+        ));
+        let (s, g) = work();
+        h.connected(s, g);
+        assert!(h.world_nug().collapsed.contains(&Some("work".into())));
+        assert!(h.world_nug().collapsed.contains(&None));
+        assert!(!h.app.local.collapsed.contains(&Some("work".into())));
+        assert!(h.titles().contains(&"+work".to_string()));
+        assert!(h.titles().contains(&"alpha".to_string()));
+        // folded
+        assert!(h.app.add_remote(
+            "uplink",
+            "uplink",
+            GroupSelection::All,
+            Some(r#"{"folded":true}"#)
+        ));
+        assert!(h.app.world(&HostId::remote("uplink")).unwrap().folded);
+        // unreadable: nothing
+        for bad in ["", "{", "[]", r#"{"folded":"yes","collapsed":7}"#] {
+            let (f, c) = parse_view(bad);
+            assert!(!f && c.is_empty(), "{bad:?}");
+        }
+    }
+
+    // ----- cached rows, counts, clock ---------------------------------------------------
+
+    #[test]
+    fn a_cache_shows_dimmed_rows_that_are_not_counted() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        let (s, g) = work();
+        let c = Cached {
+            snapshot: snap(&s, &g, &[]),
+            saved_ms: WALL0 - 240_000,
+            age: Duration::from_secs(240),
+            clock: None,
+        };
+        h.ev(HostEventKind::Cached(Box::new(c.clone())));
+        assert!(h.world_nug().dimmed());
+        assert_eq!(h.link().data_ms, Some(WALL0 - 240_000));
+        assert!(h.titles().contains(&"getaway".to_string()));
+        assert_eq!(h.app.counted_sessions().count(), 3, "this machine's only");
+        assert_eq!(h.app.listed_sessions().count(), 6);
+        // next waiting skips it
+        assert!(!h.app.offers(Cmd::NextWaiting));
+        // the picker can be opened from what the cache knows
+        h.select_host();
+        assert!(h.app.offers(Cmd::HostGroups));
+        // connected: still the cache until the first answer
+        h.state(HostState::Connected);
+        assert!(h.world_nug().dimmed());
+        assert_eq!(h.app.counted_sessions().count(), 3);
+        assert!(!h.app.offers(Cmd::NextWaiting));
+        // answered: counted
+        h.fetched(s, g);
+        assert!(!h.world_nug().dimmed());
+        assert_eq!(h.app.counted_sessions().count(), 6);
+        assert!(h.app.offers(Cmd::NextWaiting));
+        // a cache when something is shown is ignored
+        h.state(HostState::Lost);
+        let mut c = c;
+        c.saved_ms = WALL0 - 999_000;
+        h.ev(HostEventKind::Cached(Box::new(c)));
+        assert_eq!(h.link().data_ms, Some(WALL0));
+    }
+
+    #[test]
+    fn groups_saved_while_not_connected_drop_the_cached_rows() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        let (s, g) = work();
+        h.ev(HostEventKind::Cached(Box::new(Cached {
+            snapshot: snap(&s, &g, &["play"]),
+            saved_ms: WALL0 - 1000,
+            age: Duration::from_secs(1),
+            clock: None,
+        })));
+        assert!(h.titles().contains(&"getaway".to_string()));
+        let fx = h.app.update(
+            Msg::HostGroupsSaved {
+                req: 3,
+                host: "nugget".into(),
+                groups: GroupSelection::All,
+                result: Ok("x".into()),
+            },
+            h.now,
+        );
+        assert!(sends(&fx).contains(&("nugget", &HostCmd::SetGroups(GroupSelection::All))));
+        assert!(!h.titles().contains(&"getaway".to_string()));
+        assert!(!h.world_nug().loaded);
+        assert_eq!(h.link().data_ms, None);
+    }
+
+    #[test]
+    fn ages_there_use_its_clock_when_the_offset_is_applied() {
+        for (ms, applied_s) in [
+            (600_000i64, 600i64),
+            (-600_000, -600),
+            (1_500, 0),
+            (-1_500, 0),
+        ] {
+            let mut h = H::new(three(), vec![]);
+            h.machine(all_work());
+            h.state(HostState::Connected);
+            let (s, g) = work();
+            h.fetched_with(s, g, Some(ClockOffset::from_ms(ms)), &[]);
+            assert_eq!(h.link().clock_s(), applied_s, "{ms}");
+            assert_eq!(h.app.now_for(&nug()), WALL0 + applied_s * 1000, "{ms}");
+            assert_eq!(h.app.now_for(&HostId::Local), WALL0);
+        }
+        // none measured
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        assert_eq!(h.app.now_for(&nug()), WALL0);
+    }
+
+    #[test]
+    fn the_filter_matches_the_machine_name_and_next_waiting_skips_unconnected_ones() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        let (s, g) = work();
+        h.connected(s, g);
+        h.key('/');
+        h.typ("nugget");
+        h.code(KeyCode::Enter);
+        let t = h.titles();
+        assert!(t.contains(&"getaway".to_string()), "{t:?}");
+        assert!(!t.contains(&"alpha".to_string()), "{t:?}");
+        // "local" is this machine's name
+        h.key('/');
+        for _ in 0..6 {
+            h.code(KeyCode::Backspace);
+        }
+        h.typ("local");
+        h.code(KeyCode::Enter);
+        let t = h.titles();
+        assert!(t.contains(&"alpha".to_string()), "{t:?}");
+        assert!(!t.contains(&"getaway".to_string()), "{t:?}");
+        h.key('/');
+        for _ in 0..5 {
+            h.code(KeyCode::Backspace);
+        }
+        h.code(KeyCode::Enter);
+        // its waiting session: found while connected, skipped when not
+        h.select_title("alpha");
+        h.key('w');
+        assert_eq!(h.selected(), "builder");
+        h.state(HostState::Lost);
+        h.select_title("alpha");
+        h.key('w');
+        assert_eq!(h.selected(), "alpha");
+        assert!(!h.app.offers(Cmd::NextWaiting));
+    }
+
+    #[test]
+    fn a_machine_that_is_gone_or_unknown_takes_no_reports() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        let (s, g) = work();
+        h.connected(s, g);
+        assert!(h.app.remove_host(&nug()));
+        let before = h.titles();
+        h.state(HostState::Lost);
+        let (s, g) = work();
+        h.fetched_with_groups_gone(s, g);
+        h.ev(HostEventKind::WorkerDied("x".into()));
+        assert_eq!(h.titles(), before);
+        assert!(h.app.world(&nug()).is_none());
+        // a machine made known without a link (none of [hosts]) too
+        h.app.add_host("nugget");
+        h.state(HostState::Connected);
+        assert!(h.world_nug().link.is_none());
+        assert!(
+            h.app
+                .update(
+                    Msg::HostGroupsSaved {
+                        req: 1,
+                        host: "ghost".into(),
+                        groups: GroupSelection::All,
+                        result: Ok("x".into())
+                    },
+                    h.now
+                )
+                .is_empty()
+        );
+    }
+
+    impl H {
+        fn fetched_with_groups_gone(&mut self, s: Vec<Session>, g: Vec<Group>) {
+            let f = Fetched {
+                snapshot: snap(&s, &g, &[]),
+                groups: all_work(),
+                call: Duration::ZERO,
+                rtt: Duration::ZERO,
+                clock: None,
+                received_ms: 0,
+            };
+            self.ev(HostEventKind::Snapshot(Box::new(f)));
+        }
+    }
+
+    #[test]
+    fn a_failed_pass_there_keeps_its_rows_and_shows_the_error() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        let (s, g) = work();
+        h.connected(s, g);
+        let f = Fetched {
+            snapshot: Snapshot {
+                error: Some("database locked".into()),
+                ..Snapshot::default()
+            },
+            groups: all_work(),
+            call: Duration::ZERO,
+            rtt: Duration::ZERO,
+            clock: None,
+            received_ms: WALL0,
+        };
+        h.ev(HostEventKind::Snapshot(Box::new(f)));
+        assert!(h.titles().contains(&"getaway".to_string()));
+        assert_eq!(h.world_nug().pass_error.as_deref(), Some("database locked"));
+    }
+
+    // ----- previews -----------------------------------------------------------------
+
+    #[test]
+    fn another_machines_preview_is_asked_at_most_once_a_second_and_never_unconnected() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        let (s, g) = work();
+        // cached: never asked
+        h.ev(HostEventKind::Cached(Box::new(Cached {
+            snapshot: snap(&s, &g, &[]),
+            saved_ms: WALL0,
+            age: Duration::ZERO,
+            clock: None,
+        })));
+        h.select_title("getaway");
+        for _ in 0..5 {
+            assert!(captures(&h.advance(500)).is_empty());
+        }
+        // connected and answered: asked at once
+        let mut fx = h.state(HostState::Connected);
+        // (its pane is busy there: refreshed as long as it is)
+        let mut sn = snap(&s, &g, &[]);
+        sn.panes = Some(snapshot(&s, WALL0 / 1000 + 3600));
+        let f = Fetched {
+            snapshot: sn,
+            groups: all_work(),
+            call: Duration::ZERO,
+            rtt: Duration::ZERO,
+            clock: None,
+            received_ms: WALL0,
+        };
+        fx.extend(h.ev(HostEventKind::Snapshot(Box::new(f))));
+        let c = captures(&fx);
+        assert_eq!(c.len(), 1, "{fx:?}");
+        assert_eq!(c[0].host, nug());
+        let (activity, lines) = (c[0].activity, c[0].lines);
+        // its answer, at once: active, so refreshed, but not within 1 s
+        let fx = h.app.update(
+            Msg::preview(
+                nug(),
+                PreviewUpdate {
+                    id: "n1".into(),
+                    result: Ok(crate::tui::ansi::parse("out")),
+                    activity: h.now.wall_ms / 1000,
+                    captured_at_ms: h.now.wall_ms,
+                    lines,
+                    recorded: false,
+                },
+            ),
+            h.now,
+        );
+        let _ = activity;
+        assert!(captures(&fx).is_empty());
+        let mut asked = Vec::new();
+        for i in 0..40 {
+            let fx = h.advance(50);
+            if !captures(&fx).is_empty() {
+                asked.push(i);
+                let c = captures(&fx)[0].clone();
+                h.app.update(
+                    Msg::preview(
+                        nug(),
+                        PreviewUpdate {
+                            id: c.id,
+                            result: Ok(crate::tui::ansi::parse("out")),
+                            activity: h.now.wall_ms / 1000,
+                            captured_at_ms: h.now.wall_ms,
+                            lines: c.lines,
+                            recorded: false,
+                        },
+                    ),
+                    h.now,
+                );
+            }
+        }
+        assert!(!asked.is_empty());
+        for w in asked.windows(2) {
+            assert!(w[1] - w[0] >= 20, "{asked:?}");
+        }
+        // the connection goes: no more
+        h.state(HostState::Lost);
+        for _ in 0..10 {
+            assert!(captures(&h.advance(500)).is_empty());
+        }
+    }
+
+    // ----- review fixes: liveness, selection, previews --------------------------------
+
+    impl H {
+        /// An answer for the groups chosen now with this snapshot and clock.
+        fn fetched_snap(&mut self, snapshot: Snapshot, clock: Option<ClockOffset>) -> Vec<Effect> {
+            let f = Fetched {
+                snapshot,
+                groups: self.link().groups.clone(),
+                call: Duration::from_millis(40),
+                rtt: Duration::from_millis(12),
+                clock,
+                received_ms: self.now.wall_ms,
+            };
+            self.ev(HostEventKind::Snapshot(Box::new(f)))
+        }
+
+        fn cached_work(&mut self) {
+            let (s, g) = work();
+            self.ev(HostEventKind::Cached(Box::new(Cached {
+                snapshot: snap(&s, &g, &[]),
+                saved_ms: WALL0 - 240_000,
+                age: Duration::from_secs(240),
+                clock: None,
+            })));
+        }
+
+        fn preview_of(&mut self, c: &CaptureRequest, result: Result<&str, PreviewError>) {
+            let p = PreviewUpdate {
+                id: c.id.clone(),
+                result: result.map(crate::tui::ansi::parse),
+                activity: c.activity,
+                captured_at_ms: self.now.wall_ms,
+                lines: c.lines,
+                recorded: false,
+            };
+            self.app.update(Msg::preview(c.host.clone(), p), self.now);
+        }
+    }
+
+    /// What is shown of nugget is what was known before: dimmed, not
+    /// counted, not offered, never attached or previewed.
+    fn assert_not_live(h: &mut H, what: &str) {
+        assert!(!h.world_nug().live(), "{what}");
+        assert!(h.world_nug().dimmed(), "{what}");
+        assert_eq!(h.app.counted_sessions().count(), 3, "{what}");
+        assert!(!h.app.offers(Cmd::NextWaiting), "{what}");
+        h.select_title("getaway");
+        assert!(!h.app.offers(Cmd::Attach), "{what}");
+        let fx = h.code(KeyCode::Enter);
+        assert!(fx.is_empty(), "{what}: {fx:?}");
+        let t = h.flash_text();
+        assert!(!t.is_empty(), "{what}: Enter says why not");
+        for _ in 0..4 {
+            assert!(captures(&h.advance(500)).is_empty(), "{what}");
+        }
+    }
+
+    fn assert_live(h: &mut H, what: &str) {
+        assert!(h.world_nug().live(), "{what}");
+        assert!(!h.world_nug().dimmed(), "{what}");
+        assert_eq!(h.app.counted_sessions().count(), 6, "{what}");
+        assert!(h.app.offers(Cmd::NextWaiting), "{what}");
+        h.select_title("getaway");
+        assert!(h.app.offers(Cmd::Attach), "{what}");
+        assert_eq!(
+            h.code(KeyCode::Enter),
+            vec![Effect::Attach(SessionKey::new(nug(), "n1"))],
+            "{what}"
+        );
+    }
+
+    #[test]
+    fn cached_rows_stay_dimmed_until_the_first_answer_after_each_connect() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        h.cached_work();
+        assert_not_live(&mut h, "cache, not connected");
+        // connected, nothing fetched yet: still what the cache knows
+        h.state(HostState::Connected);
+        assert_not_live(&mut h, "connected, cache only");
+        let t = h.flash_text();
+        assert!(t.contains("waiting for its first answer"), "{t}");
+        assert!(!t.contains("C connects"), "C would disconnect: {t}");
+        let (s, g) = work();
+        h.fetched(s, g);
+        assert_live(&mut h, "answered");
+        // lost and connected again: the last answer is old again
+        h.state(HostState::Lost);
+        assert_not_live(&mut h, "lost");
+        h.state(HostState::Connected);
+        assert_not_live(&mut h, "reconnected");
+        let (s, g) = work();
+        h.fetched(s, g);
+        assert_live(&mut h, "answered again");
+    }
+
+    #[test]
+    fn a_fresh_answer_equal_to_the_cache_makes_the_rows_live_and_previews_them() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        h.cached_work();
+        h.select_title("getaway");
+        h.state(HostState::Connected);
+        assert!(captures(&h.advance(500)).is_empty());
+        // (the same sessions and panes as the cache: nothing else changes)
+        let (s, g) = work();
+        let mut fx = h.fetched(s, g);
+        fx.extend(h.advance(200));
+        assert!(h.world_nug().live());
+        let c = captures(&fx);
+        assert_eq!(c.len(), 1, "{fx:?}");
+        assert_eq!(c[0].host, nug());
+    }
+
+    #[test]
+    fn a_dead_worker_leaves_its_rows_dimmed_and_not_counted() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        let (s, g) = work();
+        h.connected(s, g);
+        assert!(h.world_nug().live());
+        h.ev(HostEventKind::WorkerDied("boom".into()));
+        assert_not_live(&mut h, "worker died");
+        let t = h.flash_text();
+        assert!(t.contains("no longer watched"), "{t}");
+    }
+
+    #[test]
+    fn this_machines_first_pass_selects_its_first_session_after_a_cache() {
+        for view in [None, Some(r#"{"folded":true}"#)] {
+            let now = Now {
+                mono: Instant::now(),
+                wall_ms: WALL0,
+            };
+            let mut h = H {
+                app: App::new(settings(), (120, 40), now),
+                now,
+            };
+            assert!(h.app.add_remote("nugget", "me@nugget", all_work(), view));
+            h.cached_work();
+            h.status(three(), vec![]);
+            assert_eq!(h.selected(), "alpha", "{view:?}: {:?}", h.titles());
+            // later passes keep the selection
+            h.select_title("beta");
+            h.status(three(), vec![]);
+            assert_eq!(h.selected(), "beta", "{view:?}");
+        }
+    }
+
+    #[test]
+    fn a_failed_preview_of_an_ended_session_there_is_asked_again() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        h.state(HostState::Connected);
+        let (s, g) = work();
+        let mut sn = snap(&s, &g, &[]);
+        let d = death_of(&s[2], crate::core::death::Cause::ExitCode, "exited");
+        sn.deaths = [(s[2].id.clone(), d)].into_iter().collect();
+        h.fetched_snap(sn, None);
+        h.select_title("old");
+        let fx = h.advance(200);
+        let c = captures(&fx);
+        assert_eq!(c.len(), 1, "{fx:?}");
+        let c = c[0].clone();
+        // a timeout: asked again (not more than once a second)
+        h.preview_of(&c, Err(PreviewError::Failed("ssh run timed out".into())));
+        assert!(captures(&h.advance(500)).is_empty());
+        let fx = h.advance(600);
+        assert_eq!(captures(&fx).len(), 1, "retried: {fx:?}");
+        // "not running" (no lines were recorded): final
+        h.preview_of(&c, Err(PreviewError::NotRunning));
+        for _ in 0..8 {
+            assert!(captures(&h.advance(500)).is_empty());
+        }
+        // its recorded lines: final too
+        h.select_title("getaway");
+        let fx = h.advance(200);
+        let c = captures(&fx)[0].clone();
+        h.preview_of(&c, Ok("running"));
+        h.app.preview.cache.clear();
+        h.app.preview.remote_asked.clear();
+        h.select_title("old");
+        let fx = h.advance(200);
+        let c = captures(&fx)[0].clone();
+        h.preview_of(&c, Ok("the end"));
+        assert!(h.app.preview.cache[&SessionKey::new(nug(), "n3")].recorded);
+        for _ in 0..8 {
+            assert!(captures(&h.advance(500)).is_empty());
+        }
+    }
+
+    #[test]
+    fn a_quiet_pane_there_is_not_captured_again_with_its_clock_ahead() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        h.state(HostState::Connected);
+        let (s, g) = work();
+        // its clock is 600 s ahead; the pane was last active 300 s ago there
+        let mut sn = snap(&s, &g, &[]);
+        sn.panes = Some(snapshot(&s, (WALL0 + 600_000 - 300_000) / 1000));
+        h.fetched_snap(sn, Some(ClockOffset::from_ms(600_000)));
+        assert_eq!(h.link().clock_s(), 600);
+        h.select_title("getaway");
+        let fx = h.advance(200);
+        let c = captures(&fx);
+        assert_eq!(c.len(), 1, "{fx:?}");
+        let c = c[0].clone();
+        h.preview_of(&c, Ok("quiet"));
+        for _ in 0..10 {
+            let fx = h.advance(500);
+            assert!(captures(&fx).is_empty(), "captured again: {fx:?}");
+        }
+        // kept in its clock
+        let e = &h.app.preview.cache[&SessionKey::new(nug(), "n1")];
+        assert_eq!(e.captured_at_ms, WALL0 + 200 + 600_000);
+    }
+
+    #[test]
+    fn ages_and_recent_panes_there_follow_its_clock() {
+        for offset_s in [600i64, -600] {
+            let mut h = H::new(vec![], vec![]);
+            h.machine(all_work());
+            h.state(HostState::Connected);
+            let (s, g) = work();
+            let there = WALL0 + offset_s * 1000;
+            // last active 90 s ago there: "1m" until 120 s
+            let mut sn = snap(&s, &g, &[]);
+            sn.panes = Some(snapshot(&s, (there - 90_000) / 1000));
+            h.fetched_snap(sn, Some(ClockOffset::from_ms(offset_s * 1000)));
+            assert_eq!(h.link().clock_s(), offset_s);
+            let gw = h.app.world(&nug()).unwrap().session("n1").unwrap().clone();
+            assert_eq!(
+                crate::core::util::format_age(
+                    h.app.activity_ms(&nug(), &gw),
+                    h.app.now_for(&nug())
+                ),
+                "1m",
+                "{offset_s}"
+            );
+            assert_eq!(h.app.next_age_change(), Some(WALL0 + 30_000), "{offset_s}");
+            // recent there (2 s ago): refreshed even with a fresh capture
+            h.select_title("getaway");
+            let mut sn = snap(&s, &g, &[]);
+            sn.panes = Some(snapshot(&s, (there - 2_000) / 1000));
+            h.fetched_snap(sn, Some(ClockOffset::from_ms(offset_s * 1000)));
+            let key = SessionKey::new(nug(), "n1");
+            let fx = h.advance(200);
+            let c = captures(&fx)[0].clone();
+            h.preview_of(&c, Ok("busy"));
+            assert!(h.app.preview_needs_capture(&key), "{offset_s}: recent");
+            // quiet there (300 s ago) and captured since: not refreshed
+            let mut sn = snap(&s, &g, &[]);
+            sn.panes = Some(snapshot(&s, (there - 300_000) / 1000));
+            h.fetched_snap(sn, Some(ClockOffset::from_ms(offset_s * 1000)));
+            let fx = h.advance(1_100);
+            let c = captures(&fx)[0].clone();
+            h.preview_of(&c, Ok("quiet"));
+            assert!(!h.app.preview_needs_capture(&key), "{offset_s}: quiet");
+        }
+    }
+
+    #[test]
+    fn a_hung_capture_there_does_not_hold_up_this_machines_previews() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        let (s, g) = work();
+        h.connected(s, g);
+        h.select_title("getaway");
+        let fx = h.advance(200);
+        assert_eq!(captures(&fx).len(), 1, "{fx:?}");
+        assert_eq!(captures(&fx)[0].host, nug());
+        // (no answer from nugget) this machine's session is captured
+        h.select_title("alpha");
+        let fx = h.advance(150);
+        let c = captures(&fx);
+        assert_eq!(c.len(), 1, "{fx:?}");
+        assert_eq!(c[0].host, HostId::Local);
+        assert_eq!(c[0].id, "a");
+        // and nugget's is not asked twice while its first is out
+        h.select_title("getaway");
+        for _ in 0..4 {
+            let fx = h.advance(500);
+            assert!(
+                captures(&fx).iter().all(|c| c.host != nug()),
+                "a second capture there: {fx:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enter_after_the_last_session_of_a_machine_went_never_connects() {
+        let mut h = H::new(
+            vec![
+                sess("a", "alpha", None, Status::Idle),
+                sess("b", "beta", None, Status::Idle),
+            ],
+            vec![],
+        );
+        h.machine(all_work());
+        assert_eq!(h.titles(), vec!["@local", "alpha", "beta", "@nugget"]);
+        h.select_title("beta");
+        // beta ends and is deleted
+        h.status(vec![sess("a", "alpha", None, Status::Idle)], vec![]);
+        assert_eq!(h.selected(), "alpha");
+        let fx = h.code(KeyCode::Enter);
+        assert!(
+            !sends(&fx).iter().any(|(_, c)| **c == HostCmd::Connect),
+            "{fx:?}"
+        );
+        // the same for nugget's last session (this machine's row is above)
+        let mut h = H::new(three(), vec![]);
+        h.machine(GroupSelection::All);
+        assert!(h.app.add_remote("zulu", "zulu", GroupSelection::All, None));
+        let (s, g) = work();
+        h.connected(s.clone(), g.clone());
+        h.select_title("old");
+        h.fetched(s[..2].to_vec(), g);
+        assert_eq!(h.selected(), "builder", "{:?}", h.titles());
+    }
+
+    #[test]
+    fn the_picker_keeps_and_sends_the_names_as_the_file_holds_them() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        let (s, g) = work();
+        h.state(HostState::Connected);
+        // (a hostile machine: names with outer spaces, twice)
+        h.fetched_with(s, g, None, &[" play ", "play"]);
+        h.select_host();
+        h.key('p');
+        h.code(KeyCode::Down);
+        h.code(KeyCode::Down);
+        h.key(' ');
+        h.code(KeyCode::Down);
+        h.key(' ');
+        let fx = h.code(KeyCode::Enter);
+        let want = GroupSelection::Groups(vec!["work".into(), "play".into()]);
+        let saves = group_saves(&fx);
+        assert_eq!(saves.len(), 1, "{fx:?}");
+        assert_eq!(saves[0].2, &want);
+        let req = saves[0].0;
+        let fx = h.app.update(
+            Msg::HostGroupsSaved {
+                req,
+                host: "nugget".into(),
+                groups: saves[0].2.clone(),
+                result: Ok("x".into()),
+            },
+            h.now,
+        );
+        assert!(sends(&fx).contains(&("nugget", &HostCmd::SetGroups(want.clone()))));
+        assert_eq!(h.link().groups, want);
+    }
+
+    #[test]
+    fn an_attach_there_asks_for_a_fresh_answer_whatever_its_end() {
+        let mut h = H::new(three(), vec![]);
+        h.machine(all_work());
+        let (s, g) = work();
+        h.connected(s, g);
+        for result in [Ok(()), Err("it is not running".to_string())] {
+            let fx = h.app.update(
+                Msg::attach_done(SessionKey::new(nug(), "n1"), result.clone()),
+                h.now,
+            );
+            assert!(
+                sends(&fx).contains(&("nugget", &HostCmd::Refresh)),
+                "{result:?}: {fx:?}"
+            );
+        }
+        // this machine's: no machine is asked
+        let fx = h
+            .app
+            .update(Msg::attach_done(SessionKey::local("a"), Ok(())), h.now);
+        assert!(sends(&fx).is_empty(), "{fx:?}");
+    }
+
+    // ----- the picker at its edges ------------------------------------------------
+
+    /// Nugget connected with `groups` chosen, these groups there (no
+    /// sessions shown), the picker opened with `p`.
+    fn picker_on(groups: GroupSelection, there: &[&str]) -> H {
+        let mut h = H::new(three(), vec![]);
+        h.machine(groups);
+        h.state(HostState::Connected);
+        h.fetched_with(vec![], vec![], None, there);
+        if matches!(h.app.mode, Mode::Dialog(Dialog::Groups(_))) {
+            h.code(KeyCode::Esc);
+        }
+        h.select_host();
+        h.key('p');
+        h.picker();
+        h
+    }
+
+    fn saved_by_enter(h: &mut H) -> Option<GroupSelection> {
+        let fx = h.code(KeyCode::Enter);
+        let s = group_saves(&fx);
+        assert!(s.len() <= 1, "{fx:?}");
+        s.first().map(|(_, _, g)| (*g).clone())
+    }
+
+    #[test]
+    fn a_picker_without_groups_has_only_the_all_line() {
+        let mut h = picker_on(GroupSelection::Groups(vec![]), &[]);
+        assert!(h.picker().lines.is_empty());
+        for k in [KeyCode::Down, KeyCode::End, KeyCode::Up] {
+            h.code(k);
+            assert_eq!(h.picker().selected, 0, "{k:?}");
+        }
+        assert!(!h.picker().ticked(0) && !h.picker().ticked(1));
+        h.key(' ');
+        assert_eq!(saved_by_enter(&mut h), Some(GroupSelection::All));
+        // all on and off again: no group at all, as before: nothing to save
+        let mut h = picker_on(GroupSelection::Groups(vec![]), &[]);
+        h.key(' ');
+        h.key(' ');
+        assert_eq!(h.picker().selection(), GroupSelection::Groups(vec![]));
+        assert_eq!(saved_by_enter(&mut h), None);
+        assert_eq!(h.app.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn all_unticked_then_a_failed_save_keeps_every_group_ticked_for_the_next_enter() {
+        let mut h = picker_on(GroupSelection::All, &["a", "b"]);
+        h.key(' ');
+        let ab = GroupSelection::Groups(vec!["a".into(), "b".into()]);
+        let fx = h.code(KeyCode::Enter);
+        let (req, _, groups) = group_saves(&fx)[0];
+        assert_eq!(groups, &ab);
+        h.app.update(
+            Msg::HostGroupsSaved {
+                req,
+                host: "nugget".into(),
+                groups: ab.clone(),
+                result: Err("read-only".into()),
+            },
+            h.now,
+        );
+        // on the saved "all" again: off, what was shown (every group) ticked
+        let p = h.picker();
+        assert!(p.error.as_deref().unwrap().contains("read-only"));
+        assert!(!p.all && p.lines.iter().all(|l| l.checked), "{p:?}");
+        assert_eq!(h.link().groups, GroupSelection::All);
+        assert_eq!(saved_by_enter(&mut h), Some(ab));
+    }
+
+    #[test]
+    fn a_picker_with_one_group_ticks_and_unticks_it() {
+        let mut h = picker_on(GroupSelection::Groups(vec![]), &["solo"]);
+        h.code(KeyCode::Down);
+        h.code(KeyCode::Down);
+        assert_eq!(h.picker().selected, 1);
+        h.key(' ');
+        assert_eq!(saved_by_enter(&mut h), Some(all_solo()));
+        let mut h = picker_on(all_solo(), &["solo"]);
+        h.code(KeyCode::End);
+        h.key(' ');
+        assert_eq!(saved_by_enter(&mut h), Some(GroupSelection::Groups(vec![])));
+    }
+
+    fn all_solo() -> GroupSelection {
+        GroupSelection::Groups(vec!["solo".into()])
+    }
+
+    #[test]
+    fn a_picker_with_more_groups_than_fit_moves_to_both_ends() {
+        let names: Vec<String> = (0..60).map(|i| format!("g{i:02}")).collect();
+        let there: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut h = picker_on(GroupSelection::Groups(vec![]), &there);
+        assert_eq!(h.picker().lines.len(), 60);
+        h.code(KeyCode::End);
+        assert_eq!(h.picker().selected, 60);
+        h.code(KeyCode::Down);
+        h.ctrl('n');
+        assert_eq!(h.picker().selected, 60);
+        h.key(' ');
+        assert_eq!(
+            saved_by_enter(&mut h),
+            Some(GroupSelection::Groups(vec!["g59".into()]))
+        );
+        let mut h = picker_on(GroupSelection::Groups(vec![]), &there);
+        h.ctrl('p');
+        h.code(KeyCode::Up);
+        assert_eq!(h.picker().selected, 0);
+        for _ in 0..30 {
+            h.key('j');
+        }
+        h.key('k');
+        assert_eq!(h.picker().selected, 29);
+        h.key('g');
+        assert_eq!(h.picker().selected, 0);
+    }
+
+    #[test]
+    fn every_group_ticked_one_by_one_is_a_list_and_none_ticked_is_an_empty_one() {
+        let mut h = picker_on(GroupSelection::Groups(vec![]), &["a", "b", "c"]);
+        for _ in 0..3 {
+            h.code(KeyCode::Down);
+            h.key(' ');
+        }
+        assert!((0..=3).all(|i| i == 0 || h.picker().ticked(i)));
+        assert!(!h.picker().all);
+        // (not "all groups, also new ones": a new group stays hidden)
+        let abc = GroupSelection::Groups(vec!["a".into(), "b".into(), "c".into()]);
+        assert_eq!(saved_by_enter(&mut h), Some(abc.clone()));
+        let mut h = picker_on(abc, &["a", "b", "c"]);
+        for _ in 0..3 {
+            h.code(KeyCode::Down);
+            h.key(' ');
+        }
+        assert!((0..=3).all(|i| !h.picker().ticked(i)));
+        assert_eq!(saved_by_enter(&mut h), Some(GroupSelection::Groups(vec![])));
+    }
+
+    #[test]
+    fn the_open_picker_keeps_its_lines_when_the_groups_there_change() {
+        let mut h = picker_on(all_work(), &["work", "play"]);
+        h.code(KeyCode::End);
+        h.key(' ');
+        // an answer meanwhile: "play" went, "zeta" came
+        h.fetched_with(vec![], vec![], None, &["work", "zeta"]);
+        let names: Vec<&str> = h.picker().lines.iter().map(|l| l.name.as_str()).collect();
+        assert_eq!(names, vec!["work", "play"]);
+        // what the user ticked is saved; the group that went is then shown
+        // as missing, so it can be unticked
+        let want = GroupSelection::Groups(vec!["work".into(), "play".into()]);
+        let fx = h.code(KeyCode::Enter);
+        let req = group_saves(&fx)[0].0;
+        assert_eq!(group_saves(&fx)[0].2, &want);
+        h.app.update(
+            Msg::HostGroupsSaved {
+                req,
+                host: "nugget".into(),
+                groups: want.clone(),
+                result: Ok("config.toml".into()),
+            },
+            h.now,
+        );
+        assert_eq!(h.link().missing_groups(), vec!["play".to_string()]);
+        h.key('p');
+        let play = h.picker().lines.iter().find(|l| l.name == "play").unwrap();
+        assert!(play.checked && !play.exists);
+        assert!(
+            h.picker()
+                .lines
+                .iter()
+                .any(|l| l.name == "zeta" && !l.checked)
+        );
+    }
+
+    // ----- names at their edges -------------------------------------------------
+
+    #[test]
+    fn machine_names_at_their_edges() {
+        let mut h = H::new(three(), vec![]);
+        // empty, or this machine's name in any case: refused, nothing changes
+        for bad in ["", "local", "LOCAL", "Local"] {
+            assert!(
+                !h.app.add_remote(bad, "x", GroupSelection::All, None),
+                "{bad:?}"
+            );
+        }
+        assert!(!h.app.hosts_shown());
+        assert_eq!(h.titles(), vec!["alpha", "beta", "gamma"]);
+        let long = "m".repeat(32);
+        let wide = "数据机-ü";
+        for name in [long.as_str(), wide] {
+            assert!(h.app.add_remote(name, name, GroupSelection::All, None));
+            assert!(
+                !h.app
+                    .add_remote(name, "again", GroupSelection::Nothing, None)
+            );
+        }
+        // this machine first, then by name (bytes: the wide one last)
+        let hosts: Vec<String> = h
+            .app
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                Row::Host { host, .. } => Some(host.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            hosts,
+            vec!["local".to_string(), long.clone(), wide.to_string()]
+        );
+        for name in [long.as_str(), wide] {
+            let host = HostId::remote(name);
+            h.select_row(|r| matches!(r, Row::Host { host: x, .. } if *x == host));
+            let fx = h.key('C');
+            assert!(
+                sends(&fx).contains(&(name, &HostCmd::Connect)),
+                "{name}: {fx:?}"
+            );
+            assert_eq!(h.flash_text(), format!("connecting {name}…"));
+            assert_eq!(command_on(&host, "ls"), format!("agent-swarm -H {name} ls"));
+            assert_eq!(view_key(name), format!("tui.host.{name}"));
+            // its stored folds come back under its own name
+            let fx = h.key('h');
+            let v = views(&fx);
+            assert_eq!(v.len(), 1, "{fx:?}");
+            assert_eq!(v[0].0, view_key(name));
+            assert!(parse_view(v[0].1).0);
+        }
+        assert!(h.app.remove_host(&HostId::remote(wide)));
+        assert!(h.app.remove_host(&HostId::remote(long.as_str())));
+        assert!(!h.app.hosts_shown());
+        assert_eq!(h.titles(), vec!["alpha", "beta", "gamma"]);
+    }
+
+    // ----- the selection at its edges --------------------------------------------
+
+    #[test]
+    fn the_selection_with_no_rows_or_one_row_stays_in_bounds() {
+        let mut h = H::new(vec![], vec![]);
+        assert!(h.app.rows.is_empty());
+        for k in ['j', 'k', 'G', 'g', 'h', 'l', ' ', 'x', 'd', 'p', 'C'] {
+            let fx = h.key(k);
+            assert!(runs(&fx).is_empty(), "{k}: {fx:?}");
+            assert_eq!((h.app.selected, h.app.scroll), (0, 0), "{k}");
+            h.app.mode = Mode::Normal;
+        }
+        assert!(runs(&h.code(KeyCode::Enter)).is_empty());
+        // one machine row only (nothing there yet, nothing here)
+        h.machine(GroupSelection::All);
+        assert_eq!(h.titles(), vec!["@local", "@nugget"]);
+        h.key('G');
+        assert_eq!(h.selected(), "@nugget");
+        h.key('j');
+        assert_eq!(h.selected(), "@nugget");
+        // one session there, the machine row of this one folded away
+        h.state(HostState::Connected);
+        h.fetched(vec![sess("n1", "only", None, Status::Idle)], vec![]);
+        h.key('G');
+        assert_eq!(h.selected(), "only");
+        h.key('j');
+        assert_eq!(h.selected(), "only");
+        // it goes: the selection moves up onto its machine
+        h.fetched(vec![], vec![]);
+        assert_eq!(h.selected(), "@nugget");
+        assert!(h.app.selected < h.app.rows.len());
+    }
+
+    #[test]
+    fn the_last_row_removed_and_a_folded_machine_keep_the_selection_on_it() {
+        let mut h = H::sized(three(), vec![], (100, 12));
+        h.machine(all_work());
+        let (s, g) = work();
+        h.connected(s.clone(), g.clone());
+        h.key('G');
+        assert_eq!(h.selected(), "old");
+        // the last row goes: the one before it
+        h.fetched(s[..2].to_vec(), g.clone());
+        assert_eq!(h.selected(), "builder");
+        let len = h.app.rows.len();
+        assert_eq!(h.app.selected, len - 1);
+        assert!(h.app.scroll <= h.app.selected);
+        // a session there selected: h folds its group onto its header and
+        // goes no further; the machine row folded from there takes the
+        // selection along
+        h.select_row(|r| matches!(r, Row::Session { host, .. } if *host == nug()));
+        h.key('h');
+        assert_eq!(h.selected(), "[work]");
+        h.key('h');
+        assert_eq!(h.selected(), "[work]");
+        assert_eq!(h.titles()[4..], ["@nugget", "+work"]);
+        h.key('l');
+        h.key('G');
+        assert_eq!(h.selected(), "builder");
+        h.select_host();
+        h.key('h');
+        assert_eq!(h.titles().last().unwrap(), "@nugget+");
+        assert_eq!(h.selected(), "@nugget");
+        assert_eq!(h.app.selected, h.app.rows.len() - 1);
+        assert!(h.app.scroll <= h.app.selected);
+        // the machine removed while its row is selected: this machine's last row
+        h.select_host();
+        assert!(h.app.remove_host(&nug()));
+        assert_eq!(h.titles(), vec!["alpha", "beta", "gamma"]);
+        assert_eq!(h.selected(), "gamma");
+        assert!(h.app.scroll <= h.app.selected);
+    }
+}
+
+// ----- actions on other machines (phase 3) ---------------------------------
+
+mod phase3;
+
+// ----- generated sequences --------------------------------------------------
+
+mod sequences;

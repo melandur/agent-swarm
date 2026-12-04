@@ -346,4 +346,85 @@ mod tests {
         let l = parse(&long);
         assert_eq!(plain(&l[0]).chars().count(), MAX_LINE_CHARS);
     }
+
+    /// The text may come from another machine: whatever it holds, one line
+    /// comes out per line that went in, no control character reaches a
+    /// span (a terminal would act on it), and no line outgrows its limit.
+    /// Generated from the pieces escape sequences are made of (fixed seeds).
+    #[test]
+    fn any_mix_of_escape_pieces_gives_bounded_lines_without_controls() {
+        const PIECES: &[&str] = &[
+            "\u{1b}",
+            "[",
+            "]",
+            "P",
+            "X",
+            "^",
+            "_",
+            "(",
+            "#",
+            "%",
+            " ",
+            "/",
+            ";",
+            ":",
+            "?",
+            ">",
+            "0",
+            "1",
+            "38",
+            "48",
+            "5",
+            "2",
+            "999",
+            "99999999999999999999",
+            "m",
+            "K",
+            "H",
+            "~",
+            "\u{7}",
+            "\\",
+            "\n",
+            "\r",
+            "\t",
+            "\u{8}",
+            "\u{0}",
+            "\u{7f}",
+            "\u{9b}",
+            "\u{9d}",
+            "\u{85}",
+            "a",
+            "é",
+            "日",
+            "e\u{301}",
+            "\u{202e}",
+            "\u{2028}",
+            "\u{feff}",
+        ];
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for round in 0..2000 {
+            let len = (next() % 60) as usize;
+            let mut text = String::new();
+            for _ in 0..len {
+                text.push_str(PIECES[(next() % PIECES.len() as u64) as usize]);
+            }
+            if round % 50 == 0 {
+                // a long line among them
+                text.push_str(&"\t日".repeat(700));
+            }
+            let lines = parse(&text);
+            assert_eq!(lines.len(), text.split('\n').count(), "{text:?}");
+            for l in &lines {
+                let p = plain(l);
+                assert!(!p.chars().any(char::is_control), "{text:?} gave {p:?}");
+                assert!(p.chars().count() <= MAX_LINE_CHARS, "{text:?}");
+            }
+        }
+    }
 }

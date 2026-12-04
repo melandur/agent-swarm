@@ -571,6 +571,7 @@ impl Swarm {
         c.env("AGENT_SWARM_CONFIG_DIR", self.base.join("config"))
             .env("AGENT_SWARM_DATA_DIR", &self.data)
             .env("AGENT_SWARM_CACHE_DIR", self.base.join("cache"))
+            .env("AGENT_SWARM_RUNTIME_DIR", self.base.join("run"))
             .env("AGENT_SWARM_SOCKET", &self.socket)
             .env("HOME", &self.home)
             .env("PATH", &self.path)
@@ -2777,6 +2778,36 @@ fn claude_launch_flags_files_hooks_and_resume_selection_end_to_end() {
     assert!(!rt.exists());
 }
 
+/// `AGENT_SWARM_RUNTIME_DIR` (SSH control sockets) reaches a session like
+/// the other directory overrides, also when the tmux server was started by
+/// a process that did not have it (a session's environment is the
+/// server's, plus what the launch passes).
+#[test]
+fn the_runtime_dir_override_reaches_sessions_whoever_started_the_server() {
+    let mut sw = Swarm::new(SwarmOpts {
+        shell: Some("command = \"@FAKE@\""),
+        ..SwarmOpts::default()
+    });
+    sw.unset_env.push("AGENT_SWARM_RUNTIME_DIR".into());
+    let first = sw.add("first", &["-c", "shell"]);
+    sw.run(&["session", "start", "first"]);
+    let d = sw.wait_dump(&first);
+    assert_eq!(d.env.get("AGENT_SWARM_RUNTIME_DIR"), None);
+    sw.unset_env.clear();
+    let second = sw.add("second", &["-c", "shell"]);
+    sw.run(&["session", "start", "second"]);
+    let d = sw.wait_dump(&second);
+    assert_eq!(
+        d.env.get("AGENT_SWARM_RUNTIME_DIR").map(PathBuf::from),
+        Some(sw.base.join("run"))
+    );
+    // like the others
+    assert_eq!(
+        PathBuf::from(&d.env["AGENT_SWARM_CACHE_DIR"]),
+        sw.base.join("cache")
+    );
+}
+
 #[test]
 fn every_tool_and_account_launches_with_the_right_argv_env_and_server_options() {
     let sw = Swarm::new(SwarmOpts {
@@ -2841,6 +2872,7 @@ env = { TOOL_VAR = "t", SHARED = "from-tool" }
             PathBuf::from(&env["AGENT_SWARM_CACHE_DIR"]),
             sw.base.join("cache")
         );
+
         let want_dir = (title == "c-work").then(|| sw.home.join(".claude-work"));
         assert_eq!(
             env.get("CLAUDE_CONFIG_DIR").map(PathBuf::from),

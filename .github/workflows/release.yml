@@ -1,0 +1,187 @@
+# Static release binaries of agent-swarm for other machines
+# (`agent-swarm host install --from <dir>`; docs/multi-machine.md 8.3).
+#
+# * A pushed tag `v<version>` (the version in Cargo.toml): builds
+#   agent-swarm-x86_64-unknown-linux-musl and
+#   agent-swarm-aarch64-unknown-linux-musl, writes SHA256SUMS and creates a
+#   GitHub release for that tag with all three. When that release exists
+#   already (a rerun, a tag pushed again), the release job fails and
+#   uploads nothing: published files are never replaced, so earlier
+#   downloads keep matching the published checksums. Delete the release
+#   first, or release a new version.
+# * A manual run (workflow_dispatch), also one started on a tag: the same
+#   files, kept as a workflow artifact; never a release.
+#
+# Each target is built natively on a runner of its own architecture, with
+# musl-gcc from Ubuntu's musl-tools as the C compiler (rusqlite compiles
+# SQLite in: `bundled`). Only GitHub's own actions are used; rustup and gh
+# are preinstalled on the runners.
+
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+# Nothing by default; each job asks for what it needs.
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: build ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+            file_arch: x86-64
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            file_arch: aarch64
+    env:
+      TARGET: ${{ matrix.target }}
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: The tag is the version in Cargo.toml
+        if: github.ref_type == 'tag'
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 \
+            | jq -r '.packages[] | select(.name == "agent-swarm") | .version')
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::tag $TAG does not match Cargo.toml version $version (expected v$version)"
+            exit 1
+          fi
+
+      - name: C compiler for musl
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends musl-tools file
+          musl-gcc --version | head -n 1
+
+      - name: Rust target
+        run: |
+          rustup toolchain install stable --profile minimal --target "$TARGET"
+          rustup default stable
+          rustc --version
+
+      - name: Build
+        env:
+          # the C compiler the cc crate uses for SQLite (bundled)
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
+          # Ubuntu's arm64 gcc calls libgcc's outline atomics by default;
+          # inline ones need nothing from libgcc
+          CFLAGS_aarch64_unknown_linux_musl: -mno-outline-atomics
+        run: cargo build --release --locked --target "$TARGET"
+
+      - name: Check that it is static and for ${{ matrix.target }}
+        env:
+          FILE_ARCH: ${{ matrix.file_arch }}
+        run: |
+          bin="target/$TARGET/release/agent-swarm"
+          info=$(file -b "$bin")
+          echo "$info"
+          echo "$info" | grep -Eq 'static(-pie)? linked' \
+            || { echo "::error::$bin is not statically linked: $info"; exit 1; }
+          echo "$info" | grep -q "$FILE_ARCH" \
+            || { echo "::error::$bin is not for $FILE_ARCH: $info"; exit 1; }
+          # ldd must not find any shared library (it exits 1 for a static
+          # program: "not a dynamic executable")
+          deps=$(ldd "$bin" 2>&1 || true)
+          echo "ldd: $deps"
+          if printf '%s\n' "$deps" | grep -q '=>'; then
+            echo "::error::$bin needs shared libraries"
+            exit 1
+          fi
+          # it runs here (the runner is that architecture)
+          "$bin" version --json
+
+      - name: Name it
+        run: |
+          mkdir dist
+          cp "target/$TARGET/release/agent-swarm" "dist/agent-swarm-$TARGET"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: agent-swarm-${{ matrix.target }}
+          path: dist/agent-swarm-${{ matrix.target }}
+          if-no-files-found: error
+          retention-days: 7
+
+  package:
+    name: SHA256SUMS
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: agent-swarm-*
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: |
+          chmod 755 agent-swarm-*
+          ls -l
+          test -f agent-swarm-x86_64-unknown-linux-musl
+          test -f agent-swarm-aarch64-unknown-linux-musl
+          sha256sum agent-swarm-x86_64-unknown-linux-musl \
+            agent-swarm-aarch64-unknown-linux-musl > SHA256SUMS
+          cat SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: GitHub release
+    # only for a pushed tag: a manual run started on a tag has ref_type
+    # `tag` too, and must not release
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: release
+          path: dist
+
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          sha256sum -c SHA256SUMS
+          files="agent-swarm-x86_64-unknown-linux-musl agent-swarm-aarch64-unknown-linux-musl SHA256SUMS"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            # a rerun, or the tag pushed again: never replace published
+            # files (downloads made before would no longer match)
+            echo "::error::a release $TAG exists already; nothing was uploaded. Delete that release (gh release delete $TAG) and rerun, or release a new version."
+            exit 1
+          fi
+          gh release create "$TAG" $files --verify-tag --title "agent-swarm $TAG" \
+            --notes "Static builds for Linux (musl). Install one on another machine with \`agent-swarm host install <name> --from <directory with these files>\`; check them with \`sha256sum -c SHA256SUMS\`."

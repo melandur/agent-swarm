@@ -1055,7 +1055,8 @@ fn json_output_of_every_command_has_a_stable_shape() {
     assert!(out["lines"].as_array().unwrap().len() <= 3);
 
     let ack = env.json(&["session", "ack", "one"]);
-    assert_eq!(keys_of(&ack), set(&["acknowledged"]));
+    assert_eq!(keys_of(&ack), set(&["acknowledged", "session", "title"]));
+    assert_eq!(ack["title"], "one");
     assert_eq!(ack["acknowledged"], false);
 
     let kids = env.json(&["session", "children", "one"]);
@@ -1141,7 +1142,13 @@ fn json_output_of_every_command_has_a_stable_shape() {
     );
     assert!(o.status.success());
     let forked = env.json(&["session", "fork", kid, "--no-start"]);
-    assert_eq!(keys_of(&forked), set(SESSION_KEYS));
+    assert_eq!(
+        keys_of(&forked),
+        session_keys_plus(&["source", "start_error"])
+    );
+    assert_eq!(forked["source"]["id"], kid);
+    assert_eq!(forked["source"]["title"], "kid");
+    assert_eq!(forked["start_error"], Value::Null);
     assert_eq!(forked["title"], "kid-fork");
     assert_eq!(forked["fork_from"], "0a1b2c3d-1111-4222-8333-444455556666");
     assert_eq!(forked["parent_id"], Value::Null);
@@ -1149,8 +1156,9 @@ fn json_output_of_every_command_has_a_stable_shape() {
     let launched = env.json(&["launch", &work, "-t", "fly"]);
     assert_eq!(
         keys_of(&launched),
-        set(&["session", "message_sent", "note"])
+        set(&["session", "message_sent", "note", "start_error"])
     );
+    assert_eq!(launched["start_error"], Value::Null);
     assert_eq!(keys_of(&launched["session"]), set(SESSION_KEYS));
     assert_eq!(launched["message_sent"], false);
     assert_eq!(launched["note"], Value::Null);
@@ -1244,7 +1252,8 @@ fn json_output_of_every_command_has_a_stable_shape() {
     assert!(!fly["reason"].as_str().unwrap().is_empty());
 
     let rm = env.json(&["rm", "fly"]);
-    assert_eq!(keys_of(&rm), set(&["removed"]));
+    assert_eq!(keys_of(&rm), set(&["removed", "title"]));
+    assert_eq!(rm["title"], "fly");
 
     // last: config init (replaces this test's config with the template;
     // AGENT_SWARM_SOCKET still keeps everything on the private socket)
@@ -2968,8 +2977,8 @@ mod tui_model {
     pub use agent_swarm::core::recover::RecoverSummary;
     pub use agent_swarm::core::tmux::{PaneInfo, TmuxSnapshot};
     pub use agent_swarm::tui::app::{
-        Action, ActionOk, ActionOutcome, App, Dialog, Effect, Mode, Msg, Now, PreviewUpdate,
-        Settings, StatusUpdate,
+        Action, ActionFailed, ActionOk, ActionOutcome, App, Dialog, Effect, Mode, Msg, Now,
+        PreviewUpdate, Settings, StatusUpdate,
     };
     pub use agent_swarm::tui::keys::Cmd;
     pub use agent_swarm::tui::rows::{self, Row};
@@ -3479,8 +3488,11 @@ mod reducer_props {
                         }
                         self.outstanding.push((r.req, r.action.clone()));
                     }
-                    Effect::Attach(id) => {
-                        prop_assert!(self.known.contains(id), "attach to unknown {id}")
+                    Effect::Attach(k) => {
+                        prop_assert!(self.known.contains(&k.id), "attach to unknown {}", k.id)
+                    }
+                    Effect::Host(h) => {
+                        prop_assert!(false, "a machine effect without machines: {h:?}")
                     }
                     Effect::Capture(c) => {
                         prop_assert!(self.known.contains(&c.id), "capture of unknown {}", c.id);
@@ -3599,7 +3611,9 @@ mod reducer_props {
                             attach: None,
                         })
                     } else {
-                        Err("boom: session 'x' is already running\nsecond line".into())
+                        Err(ActionFailed::not_done(
+                            "boom: session 'x' is already running\nsecond line",
+                        ))
                     };
                     self.send(Msg::ActionDone(ActionOutcome { req, result }))
                 }
@@ -3932,7 +3946,7 @@ fn a_failed_group_delete_keeps_the_collapsed_state_consistent() {
     app.update(
         Msg::ActionDone(ActionOutcome {
             req,
-            result: Err("database is locked".into()),
+            result: Err(ActionFailed::not_done("database is locked")),
         }),
         now,
     );

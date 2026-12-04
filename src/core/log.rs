@@ -169,12 +169,13 @@ impl Log for FileLogger {
             return;
         }
         let ts = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S%.3f%:z");
+        let message = record.args().to_string();
         let line = format!(
             "{ts} {:<5} [{}] {}: {}\n",
             record.level(),
             std::process::id(),
-            record.target(),
-            record.args()
+            one_line(record.target()),
+            one_line(&message)
         );
         self.write_line(&line);
     }
@@ -186,6 +187,27 @@ impl Log for FileLogger {
             }
         }
     }
+}
+
+/// `s` as one line of the log: line breaks and every other control
+/// character (and the Unicode line and paragraph separators) written out
+/// (`\n`, `\u{1b}`), so that text from elsewhere (another machine's error
+/// output) can neither add lines nor send escape sequences to a terminal
+/// that shows the log.
+fn one_line(s: &str) -> std::borrow::Cow<'_, str> {
+    let escape = |c: char| c.is_control() || c == '\u{2028}' || c == '\u{2029}';
+    if !s.chars().any(escape) {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if escape(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Install the global logger. Safe to call more than once (later calls are
@@ -266,6 +288,45 @@ mod tests {
         assert_eq!(read("a.log.5"), None);
     }
 
+    /// H12: text from another machine cannot add lines to the log: a
+    /// record is one line, its control characters written out.
+    #[test]
+    fn a_record_is_one_line_without_control_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("one.log");
+        let lg = FileLogger::new(p.clone(), LevelFilter::Info, 1 << 20, 1);
+        let remote = "a\nb\u{1b}[2J\r\tc\u{85}d\u{2028}e";
+        lg.log(
+            &Record::builder()
+                .level(log::Level::Warn)
+                .target("t")
+                .args(format_args!("ssh failed: {remote}"))
+                .build(),
+        );
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert_eq!(text.matches('\n').count(), 1, "{text:?}");
+        assert!(text.ends_with('\n'));
+        let body = &text[..text.len() - 1];
+        assert!(
+            !body
+                .chars()
+                .any(|c| c.is_control() || c == '\u{2028}' || c == '\u{2029}'),
+            "{text:?}"
+        );
+        assert!(
+            body.ends_with("ssh failed: a\\nb\\u{1b}[2J\\r\\tc\\u{85}d\\u{2028}e"),
+            "{text:?}"
+        );
+        // a plain record is written as it is
+        let rec = Record::builder()
+            .level(log::Level::Warn)
+            .args(format_args!("plain 'text' \\ ü"))
+            .build();
+        lg.log(&rec);
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.ends_with(": plain 'text' \\ ü\n"), "{text:?}");
+    }
+
     #[test]
     fn lazy_open() {
         let dir = tempfile::tempdir().unwrap();
@@ -283,5 +344,71 @@ mod tests {
             .build();
         lg.log(&rec);
         assert!(std::fs::read_to_string(&p).unwrap().contains("WARN"));
+    }
+
+    /// `one_line` at its edges: nothing to escape is borrowed as it is (an
+    /// empty message too), every C0 and C1 control, DEL and both Unicode
+    /// separators are written out, printable text around them (also
+    /// non-ASCII, a backslash) stays.
+    #[test]
+    fn one_line_escapes_every_control_and_separator_and_nothing_else() {
+        use std::borrow::Cow;
+        assert!(matches!(one_line(""), Cow::Borrowed("")));
+        assert!(matches!(
+            one_line("plain ü \\ \u{a0}"),
+            Cow::Borrowed("plain ü \\ \u{a0}")
+        ));
+        let controls: Vec<char> = (0u32..0x20)
+            .chain(0x7f..0xa0)
+            .filter_map(char::from_u32)
+            .chain(['\u{2028}', '\u{2029}'])
+            .collect();
+        for c in controls {
+            let s = format!("a{c}b");
+            let out = one_line(&s);
+            assert!(!out.contains(c), "{c:?}: {out:?}");
+            assert_eq!(out, format!("a{}b", c.escape_default()), "{c:?}");
+            assert_eq!(out.lines().count(), 1, "{c:?}");
+        }
+        // only the escaped characters change, wherever they are
+        assert_eq!(one_line("\n"), "\\n");
+        assert_eq!(one_line("\u{2029}x\u{2029}"), "\\u{2029}x\\u{2029}");
+    }
+
+    /// A very long message with line breaks is one line of the log, all
+    /// of it; an empty one and a target with a line break are one line too.
+    #[test]
+    fn long_and_empty_messages_and_odd_targets_are_one_line_each() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("long.log");
+        let lg = FileLogger::new(p.clone(), LevelFilter::Info, 1 << 24, 1);
+        let long = "x\n".repeat(100_000);
+        lg.log(
+            &Record::builder()
+                .level(log::Level::Warn)
+                .target("t")
+                .args(format_args!("{long}"))
+                .build(),
+        );
+        lg.log(
+            &Record::builder()
+                .level(log::Level::Warn)
+                .target("t")
+                .args(format_args!(""))
+                .build(),
+        );
+        lg.log(
+            &Record::builder()
+                .level(log::Level::Warn)
+                .target("bad\ntarget")
+                .args(format_args!("m"))
+                .build(),
+        );
+        let text = std::fs::read_to_string(&p).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{}", &text[..200]);
+        assert!(lines[0].ends_with(&"x\\n".repeat(100_000)));
+        assert!(lines[1].ends_with(" t: "), "{:?}", lines[1]);
+        assert!(lines[2].ends_with(" bad\\ntarget: m"), "{:?}", lines[2]);
     }
 }

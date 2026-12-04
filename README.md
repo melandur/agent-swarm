@@ -15,8 +15,10 @@ status pass**.
 > notifications, [sounds and desktop notifications](#notifications-and-sounds), `send` between sessions, [forks](#forking), plus the robustness work that makes
 > it a daily driver: [death records](#death-records) (why every session
 > ended), [`recover`](#recovering-after-a-reboot-or-server-exit) after a
-> reboot or server exit, and a tmux server in
-> [its own systemd scope](#protecting-the-tmux-server).
+> reboot or server exit, a tmux server in
+> [its own systemd scope](#protecting-the-tmux-server), and commands run
+> on [other machines](#other-machines) over SSH (`-H <host>`; the TUI
+> does not show them yet).
 > Coming from agent-deck? See [Migrating from agent-deck](#migrating-from-agent-deck).
 
 ## Design principles
@@ -91,6 +93,46 @@ binary, restart running Claude sessions.
 
 Shell completions: `agent-swarm completion bash|zsh|fish > <file>`.
 
+### Static builds for other machines
+
+A static (musl) build runs on any Linux of that machine type, whatever
+its C library; a normal build needs the same glibc (or newer) as where it
+was built. `host install --from` takes either.
+
+Release tags build them for you: pushing a tag `v<version>` (the version
+in `Cargo.toml`; the workflow refuses another) runs
+`.github/workflows/release.yml`, which builds
+`agent-swarm-x86_64-unknown-linux-musl` and
+`agent-swarm-aarch64-unknown-linux-musl`, checks that each is static,
+writes `SHA256SUMS` and attaches the three files to a GitHub release for
+that tag. A release that exists already is never changed: when the
+workflow runs again for that tag it fails and uploads nothing (delete the
+release first, or release a new version), so files downloaded earlier
+always match its `SHA256SUMS`. Running the workflow by hand (Actions →
+release → Run workflow), also on a tag, builds the same files and keeps
+them as a workflow artifact (`release`, 30 days); it never makes a
+release. Download them into one directory and
+check them with `sha256sum -c SHA256SUMS`; then `agent-swarm host update
+--all --from <that directory>`.
+
+By hand, on the machine type you build for (SQLite is compiled in, so it
+needs a C compiler for musl: `musl-gcc` from `musl-tools` on Debian and
+Ubuntu, `musl` on Arch):
+
+```sh
+rustup target add x86_64-unknown-linux-musl          # or aarch64-unknown-linux-musl on an arm64 machine
+CC_x86_64_unknown_linux_musl=musl-gcc \
+  cargo build --release --locked --target x86_64-unknown-linux-musl
+file target/x86_64-unknown-linux-musl/release/agent-swarm   # "static-pie linked" (or "statically linked")
+mkdir -p dist && cp target/x86_64-unknown-linux-musl/release/agent-swarm dist/agent-swarm-x86_64-unknown-linux-musl
+agent-swarm host install nugget --from dist/
+```
+
+On arm64 with Ubuntu's gcc, add `CFLAGS_aarch64_unknown_linux_musl=-mno-outline-atomics`
+(as the workflow does). Building for the other machine type needs a cross
+compiler for musl (not covered here); build on such a machine or use the
+release.
+
 ## Quick start
 
 ```sh
@@ -115,7 +157,9 @@ agent-swarm recover --dry-run                           # after a reboot: what w
 | Database | `$XDG_DATA_HOME/agent-swarm/agent-swarm.db` (`~/.local/share/...`) | `AGENT_SWARM_DATA_DIR` |
 | Per-session files | `<data>/runtime/<session-id>/` (`identity.md`, `claude-settings-<gen>.json`) | |
 | Generated tmux config | `<data>/tmux.conf` | |
+| Config lock (held while the config file is rewritten) | `<data>/config.lock` | |
 | Log | `$XDG_CACHE_HOME/agent-swarm/logs/agent-swarm.log` (`~/.cache/...`) | `AGENT_SWARM_CACHE_DIR` |
+| Runtime dir (SSH control sockets `ssh/<host>.sock`) | `$XDG_RUNTIME_DIR/agent-swarm`; without `XDG_RUNTIME_DIR`: `/tmp/agent-swarm-<uid>` | `AGENT_SWARM_RUNTIME_DIR` |
 
 Other environment variables:
 
@@ -128,12 +172,26 @@ Other environment variables:
 A relative `AGENT_SWARM_*_DIR` is taken relative to the current directory
 and made absolute (hooks and sessions run elsewhere). A directory variable
 (`AGENT_SWARM_*_DIR`, `XDG_*_HOME`, `HOME`) that is not valid UTF-8 is an
-error, never converted (that would silently use another directory). An
+error, never converted (that would silently use another directory). A
+`XDG_RUNTIME_DIR` that is not valid UTF-8 is not used: the runtime dir is
+then `/tmp/agent-swarm-<uid>`, as without it. An
 invalid `AGENT_SWARM_SOCKET` (`default`, empty, odd characters) is ignored
 with a warning in the log. The data directory
 (when agent-swarm creates it), `runtime/` and the log directory are private
-(0700); the database, runtime files, `tmux.conf` and logs are 0600: they hold
-pane output, inbox bodies and session paths.
+(0700); the database, runtime files, `tmux.conf`, `config.lock` and logs are 0600: they hold
+pane output, inbox bodies and session paths. The runtime dir and its `ssh/`
+are created 0700 only when an SSH connection is opened; one that already
+exists must be owned by you and closed to others (0700), or everything
+that would use a shared connection refuses it (not only a connect) and
+says what to do; so is a symbolic link in its place that belongs to
+someone else. A
+control socket path must fit a Unix socket address with ssh's temporary
+suffix (at most 90 bytes), and must not contain whitespace, `%`, `$`, quotes,
+backslashes or control characters (ssh would misread it); set
+`AGENT_SWARM_RUNTIME_DIR` to a shorter, plain directory if it does not.
+Sessions inherit `AGENT_SWARM_RUNTIME_DIR` like the other directory
+overrides, so an agent-swarm run in a session finds the same
+connections.
 
 ## Configuration
 
@@ -181,6 +239,20 @@ player = []                    # e.g. ["mpv", "--really-quiet"]; []: first found
 
 [tui]
 theme = "agent-deck"           # agent-deck | terminal: the TUI's colours
+
+[ssh]                          # how the machines of [hosts] are reached
+binary = "ssh"                 # a leading ~ is expanded
+args = []                      # before the destination: only -F, -o, -i, -p, -l, -4, -6, e.g. ["-F", "/path/ssh_config"]
+command_timeout_ms = 10000     # hard timeout of every background call
+connect_timeout_ms = 60000     # opening a connection (a key touch may be pending)
+idle_exit_s = 60               # an unused connection closes after this (2-3600)
+
+[hosts.nugget]                 # another machine running its own agent-swarm
+ssh = "nugget"                 # destination: an ssh alias or user@host (default: the name)
+bin = "agent-swarm"            # agent-swarm there: a name on its PATH, or a path (~ allowed)
+groups = ["herald", ""]        # its groups shown here ("" = its ungrouped sessions) or "all"
+connect = "manual"             # manual | auto: the TUI connects when it starts
+interval_ms = 2000             # poll interval while connected (min 500)
 
 [accounts.personal]
 claude_config_dir = "~/.claude"
@@ -241,6 +313,35 @@ Notes:
   error: `doctor` warns about it.
 * `[tui] theme`: see [Colours](#colours). A name that is no theme is not
   an error: `doctor` warns about it and the default (`agent-deck`) applies.
+* `[ssh]`, `[hosts.<name>]`: other machines, each running its own
+  agent-swarm, reached over SSH (OpenSSH). Without `[hosts]` nothing of
+  this is used. One shared connection per machine (OpenSSH connection
+  sharing, control socket `<runtime>/ssh/<name>.sock`); opening it may
+  need a key touch, everything after that reuses it, and it closes by
+  itself after `idle_exit_s` without use. Calls made without a person at a
+  terminal only ever use an open connection: they never log in. Host names
+  are letters, digits, `-` and `_`, at most 32 characters, not starting
+  with `-` (on a command line it would be read as an option); `local` (in
+  any case) is reserved for this machine. See [Other machines](#other-machines). A destination
+  that starts with `-` or contains whitespace or control characters is an
+  error, and so is a `bin` that starts with `-` (a file of that name is
+  given as `./-x`). `groups` has three states: absent (nothing chosen yet: nothing is
+  fetched), `"all"` (every group, also those created later), or a list of
+  group names. `[ssh] args` may only hold `-F <file>`, `-o <option>`,
+  `-i <file>`, `-p <port>`, `-l <user>`, `-4` and `-6` (a value attached
+  or as the next word); anything else is an error that names the word.
+  ssh's flags set options directly and would override agent-swarm's own
+  (`-J`, `-S`, `-M`, `-O`, `-q`, `-tt`, ...): use `-o Option=value`
+  instead (for a jump host `-o ProxyJump=...`) or your ssh config file.
+  agent-swarm's own `-o` options come first and ssh keeps the first value
+  of each option, so neither `[ssh] args` nor your ssh config can undo
+  them; among them are `LogLevel=INFO` where it reads ssh's messages (a
+  `LogLevel QUIET` in your config would hide them) and
+  `RemoteCommand=none` (a `RemoteCommand` for the host would clash with
+  every command). The other machine needs a POSIX-like login shell (sh,
+  bash, zsh, dash) or fish: every word of the remote command is quoted
+  in a way both read the same (single quotes, with `'` and `\` outside
+  them), and a leading `~/` in `bin` becomes `"$HOME"/`.
 * `[keys]`: see [Keys](#keys). Unlike the rest of the file, problems there
   (an unknown action, a key that does not parse, two actions on one key)
   are never errors: they are reported by `doctor` and in the TUI, which
@@ -265,7 +366,10 @@ characters, so `rm -f 3` cannot hit whichever id starts with `3`), their
 tmux session name, their title, or `group/title` (`/title` for an
 ungrouped session). In that order: id or tmux name; then an exact title
 or `group/title`; then an id prefix; then a title or `group/title`
-case-insensitively. A bare title works when exactly one session has it;
+case-insensitively. An argument that has the shape of a full id (a UUID)
+is looked up only as an id or a tmux name, never as a title; a session
+whose title is such a text is still reached as `group/title`. A bare
+title works when exactly one session has it;
 otherwise, like any ambiguous input, it is an error that lists the
 candidates as `group/title` with their short ids, and nothing is done.
 Titles and group names may contain `/`: every way of splitting the query
@@ -275,11 +379,13 @@ works. `list --json` has `id`, `title` and `group` for scripts.
 
 Running `agent-swarm` without a subcommand opens the [TUI](#the-tui);
 `agent-swarm -g <group>` opens it scoped to one group.
+`agent-swarm -H <host> <command> ...` runs the command on another machine
+(see [Other machines](#other-machines)).
 
 | Command | What it does |
 |---|---|
 | `add <path> [-t title] [-g group] [-c tool] [--account a] [--parent s \| --no-parent]` | Register a session (not started). The title defaults to the directory name (`name-2`, ... if taken in the group). The parent defaults to the current session (`$AGENT_SWARM_SESSION_ID`). |
-| `launch <path> [add options] [-m msg \| --message-file f] [--wait-secs 30]` | add + start. With a message (it may start with `-`, e.g. a markdown list): waits until the session is ready (claude: first hook event), then sends it. If it is not ready in time, the message is **not** sent and the exit code is 1. |
+| `launch <path> [add options] [-m msg \| --message-file f] [--wait-secs 30]` | add + start. With a message (it may start with `-`, e.g. a markdown list): waits until the session is ready (claude: first hook event), then sends it. If it is not ready in time, the message is **not** sent and the exit code is 1. When the session was added but its start failed, the exit code is 1 and the error is on stderr as before; with `--json` the session is printed all the same, with the error in `start_error`. |
 | `list` / `ls [-a\|--all \| --archived] [-g group] [--no-refresh]` | Runs one status pass, then prints the sessions. Archived sessions are hidden unless `--all` (everything) or `--archived` (only archived). The REASON column says why a stopped/error session is down (`clean exit`, `exit 1, fast`, `SIGKILL`, `server exit`, `reboot`, `by user`, ...); `--json` adds `reason` and `last_death`. Titles are aligned by display width (CJK titles line up). |
 | `status [--no-refresh]` | Counts by status (archived sessions excluded). |
 | `rm <s> [-f]` | Kill the tmux session, delete runtime files, delete the row. A running session needs `-f`. |
@@ -298,14 +404,24 @@ Running `agent-swarm` without a subcommand opens the [TUI](#the-tui);
 | `session archive <s> [--stop]` / `session unarchive <s>` | Archive: hidden from `list`/`status`, skipped by status passes, never recovered, cannot be started until unarchived. A running session needs `--stop`. Archiving runs a status pass first, so an end that happened before is recorded (and its dead pane reaped); like `start`, it refuses when tmux cannot be asked. |
 | `group list \| add <g> \| rm <g> \| rename <g> <new> \| move <s> [g]` | Groups. `rm` ungroups the group's sessions (refused if an ungrouped session already has one of their titles). `rename` (alias `mv`) keeps the group's sessions, order and folded state (refused if `<new>` is already a group; running agents see the new name in their `identity.md` from their next start); `rename "" <new>` moves all ungrouped sessions (archived ones too) into the new group `<new>`. `move` without a group ungroups; a move into a group that already has the title is refused. Names are trimmed everywhere (`add`, `rm`, `rename`, `move`, `list -g`, `recover -g`, the TUI's `-g`) and are at most 100 bytes. |
 | `inbox drain [s]` / `inbox peek [s]` | Child→parent events (default: the current session's inbox). `drain` deletes them. |
-| `recover [--dry-run] [-y\|--yes] [-g group] [-n\|--limit n] [--spacing 2s]` | Restart the sessions that were meant to be running but are not (after a reboot, a server exit, a crash). See [Recovering](#recovering-after-a-reboot-or-server-exit). Without `--yes` it shows the list and asks (and refuses when stdin is not a terminal). Exit 1 if a restart failed or died again. |
+| `recover [--dry-run] [-y\|--yes] [-g group]... [-n\|--limit n] [--spacing 2s]` | Restart the sessions that were meant to be running but are not (after a reboot, a server exit, a crash). See [Recovering](#recovering-after-a-reboot-or-server-exit). `-g` repeats: `-g work -g ""` is the group `work` and the ungrouped sessions (`""`, as everywhere); without `-g`, every group. `-g ""` used to match nothing; now it means the sessions without a group, so a script that passes an empty variable (`-g "$GROUP"`) now restarts those. Without `--yes` it shows the list and asks (and refuses when stdin is not a terminal). Exit 1 if a restart failed or died again. |
 | `gc [--dry-run]` | Remove orphaned runtime dirs, orphaned `as-*` tmux sessions on our socket, leftover paste buffers, and old event-log rows. A `<data>/runtime` that is a symlink is left alone. |
-| `doctor [--reset-perf]` | tmux and version, server, claude binary, config validity, problems in `[keys]` (warnings), DB integrity, orphans, how a new tmux server would be started (`launch_as`), which cgroup the running server is in and its `ManagedOOMPreference` (and the `user.oomd_*` xattr when `getfattr` is installed), panes sharing the server's cgroup, one timed **dry** status pass (reports pending changes, writes nothing), sessions waiting to be recovered, deaths in the last 24 h and 7 days grouped by cause, timing aggregates. Read-only: it opens the database read-only (an older schema is read as is, not migrated; an empty file reads as an empty store), never creates it, leaves no `-wal`/`-shm` files next to a cleanly closed store (its read-only connection cannot delete them; afterwards it opens the store once more, reads its header and closes it, which removes them the way SQLite's last connection does, unless another process has the store open) and never persists its own timings (only `--reset-perf` writes). A `[tmux] binary` that does not answer `-V` with `tmux <version>` (in time) fails the tmux check. Exit 1 if a check fails. |
+| `doctor [--reset-perf]` | tmux and version, server, claude binary, config validity, problems in `[keys]` (warnings), DB integrity, orphans, how a new tmux server would be started (`launch_as`), which cgroup the running server is in and its `ManagedOOMPreference` (and the `user.oomd_*` xattr when `getfattr` is installed), panes sharing the server's cgroup, one timed **dry** status pass (reports pending changes, writes nothing), sessions waiting to be recovered, deaths in the last 24 h and 7 days grouped by cause, with `[hosts]` configured: the ssh program and its version (`ssh -V`), the runtime directory (exists or can be created, private) and for each machine whether its control socket path fits, its connection (open, not connected, a dead socket file) and, over an open connection, the agent-swarm version there (never a login; problems here are warnings), timing aggregates. Read-only: it opens the database read-only (an older schema is read as is, not migrated; an empty file reads as an empty store), never creates it, leaves no `-wal`/`-shm` files next to a cleanly closed store (its read-only connection cannot delete them; afterwards it opens the store once more, reads its header and closes it, which removes them the way SQLite's last connection does, unless another process has the store open) and never persists its own timings (only `--reset-perf` writes). A `[tmux] binary` that does not answer `-V` with `tmux <version>` (in time) fails the tmux check. Exit 1 if a check fails. |
 | `import agent-deck [--from dir\|state.db] [--profile default] [--deck-config f] [--dry-run] [--include-archived] [--accounts-only] [--busy-timeout-ms 3000]` | Import agent-deck sessions. See [Migrating from agent-deck](#migrating-from-agent-deck). |
 | `config path \| show \| init [--force]` | Config helpers. |
 | `notify sounds` | The sound names `[notify] sound` takes: the bundled ones and your own files (`--json`). |
 | `notify play [sound]` | Play a sound (a name or a file; default: `[notify] sound`). |
 | `notify test [--event done\|input\|error]` | Show a notification as `[notify]` is set up (whatever `events` and `when_attached` say). Exit 1 if the sound or popup could not start. |
+| `-H <host> <command> ...` | Run any command (but `host`, `completion`, `hook`, `api`) on another machine, with its exit status; `-H` comes before the subcommand. See [Other machines](#other-machines). |
+| `host add <name> [--ssh dest] [--bin path] [--group g]... [--all-groups] [--connect auto\|manual]` | Add `[hosts.<name>]` to the config (no network). Refused when the name is taken, is `local` (reserved for this machine), is not letters, digits, `-` and `_` (at most 32) or starts with `-`, for a destination that starts with `-` or contains whitespace, and for a `bin` that starts with `-`. |
+| `host rm <name>` | Close its connection, remove its entry and its cached snapshot (`<cache>/hosts/<name>.json`). When the connection cannot be closed, the entry is kept (exit 1; without it no agent-swarm command could close that connection): try again, or, when the message says that the runtime dir or its `ssh/` is not private, fix that first. When the runtime dir cannot hold its control socket at all (the path is too long, or has a character ssh would misread), or is not private and holds no socket file of that machine, no connection can be open and the entry is removed. |
+| `host list` | The machines: destination, connected or not (asks the local control socket only), `connect`, the groups shown here. Over a connection that is already open it also asks that machine's agent-swarm for its version (normally at most 2 s; a connection that breaks during that call adds one more check of the connection; quiet when it does not answer) and says when it differs from this one (`--json`: `version`, present when it answered; `connected` is `null` when the local check failed). When the local check itself fails (`unknown`, `null`), the reason is said on stderr, each different reason once with the machines it holds for (a runtime directory that is not private: one line for all of them, with what to do); the table, the JSON and the exit status (0) stay the same. |
+| `host check [name]...` | Reach the machines (all without a name): round trip, agent-swarm version and snapshot format there, its clock when it differs by more than 2 s, its groups with counts (`*`: shown here), a chosen group it does not have, and what is wrong with a hint (no agent-swarm at `bin`: where it found one instead). Exit 1 if a check fails. `--json`. Text from the other machine is printed with control characters written out (`\u{1b}`), never acted on. |
+| `host connect <name>... \| --all [--no-hold]` | Open the shared connection(s), one at a time (each may ask for a key touch), print that they are open, and keep them in use until Ctrl-C (or SIGTERM, SIGHUP); then close the ones opened here and leave those that were open before. `--no-hold` returns at once; the connections then close by themselves after `[ssh] idle_exit_s` without use. A signal while it is still connecting leaves the machines not tried yet untried: they are named on stderr ("not tried") and listed as `skipped` in the `--json` object (`connected`, `failed`, `skipped`, `holding`). Exit 1 if one could not be opened, was not tried, a held one was lost (also when Ctrl-C ends it afterwards), or one opened here could not be closed at the end (said on stderr: `closing <name>: ...`), 0 otherwise. |
+| `host disconnect <name>... \| --all` | Close the connection(s) now; one that was not open is said so. Exit 1 if one could not be closed (the others are still tried). |
+| `host groups <name> [--group g]... [--all-groups] [--add g]... [--remove g]...` | Without options: that machine's groups with counts, which are shown here (`*`) and a chosen one it does not have (exit 1 when it cannot be asked; the selection is still printed). With options: change `[hosts.<name>] groups` (no network): `--group` and `--all-groups` replace it, `--add` and `--remove` change it (`--remove` from `"all"` is refused: list the groups with `--group`). `""` is its ungrouped sessions. |
+| `host install <name> [--from file\|dir]` | Put agent-swarm on that machine over its shared connection (see [Installing and updating](#installing-and-updating-agent-swarm-there)). One line with what happened; `--json`. Exit 1 if it failed. |
+| `host update <name>... \| --all [--from file\|dir]` | The same, one machine after the other, only where agent-swarm is installed; the others are skipped (and say `host install`). A machine that cannot be reached fails on its own; the others still run. Exit 1 if one failed. |
 | `version`, `completion <shell>` | |
 | `hook <event>` (hidden) | Claude Code hook entry point. See below. |
 
@@ -349,6 +465,489 @@ agent-swarm session fork api -t spike -g lab --no-start
   fork in the background (the selection moves to it); `F` opens a dialog
   like the new-session dialog, with the name and group prefilled and a
   Start choice. Both are offered only for a session that can be forked.
+
+## Other machines
+
+agent-swarm runs its commands on other machines over SSH (OpenSSH). Each
+machine runs **its own agent-swarm**, with its own database, tmux server
+and hooks, exactly as on one machine; this one only asks it, over **one
+shared SSH connection per machine**. Nothing about other machines is
+stored in this machine's database. The CLI reaches them with `-H` and
+the `host` commands; the TUI shows them and acts on their sessions as
+well (see [Other machines in the TUI](#other-machines-in-the-tui)).
+
+What the other machine needs: agent-swarm itself (`agent-swarm host
+install <name>` puts it there, see below; or built there, a name on its
+`PATH` or a path in `bin`), `sh`, and a POSIX-like login shell (sh, bash,
+zsh, dash) or fish. No daemon, nothing listening.
+
+```sh
+agent-swarm host add nugget                         # ssh destination "nugget": an alias from ~/.ssh/config
+agent-swarm host add uplink --ssh me@uplink --bin '~/.local/bin/agent-swarm'
+agent-swarm host check nugget                       # reachable? agent-swarm there? its groups
+agent-swarm host connect nugget                     # open the connection, keep it open until Ctrl-C
+# in another terminal:
+agent-swarm -H nugget list
+agent-swarm -H nugget launch '~/code/api' -t fix -m "fix the failing test"
+agent-swarm -H nugget session send herald/getaway "run the tests"
+agent-swarm -H nugget session attach getaway        # detach with that machine's detach key
+agent-swarm host groups nugget --group herald       # which of its groups are shown here
+```
+
+**Coming from a version without this.** Unknown keys are errors in the
+config, so an agent-swarm from before this feature cannot read a config
+that has `[hosts]` or `[ssh]`: every command of it fails (`unknown field`).
+Its hooks go on recording what the sessions do (they do not read the
+config), but its notifications stop. Install this version on this machine
+first, then add machines; before going back to an older one, remove both
+tables. A config file that another machine reads too (synced, or a link
+into a shared checkout) needs this version there as well. `config init`
+writes both tables commented out, so a fresh config still reads in an
+older version. The other machines' own configs do not change.
+
+**What changed for everybody**, also without another machine:
+
+* In the TUI, a start that finishes after you moved on no longer takes
+  the terminal, an action sent while another one runs says that it is
+  queued, and `v` while a recover runs says so instead of asking again
+  (see [Behaviour](#behaviour)).
+* A second SIGHUP after a first one no longer ends the TUI at once (a
+  terminal window that closes can send two): the quit the first one
+  started finishes. Any other second signal still exits at once.
+* `recover -g ""` restarts the sessions without a group (it matched
+  nothing before), and `-g` repeats.
+* An argument that has the shape of a full id (a UUID) is looked up only
+  as an id or a tmux name, never as a title.
+* `launch --json` and `session fork --json` print the session also when
+  its start failed, with `start_error` (the exit status is still 1).
+* `rm --json` prints the session's `title` next to `removed`, and
+  `session ack --json` its `session` (the id) and `title` next to
+  `acknowledged`.
+* `[keys]` knows two more actions, `connect` and `host_groups`. Without
+  `[hosts]` they have no key and are not listed.
+* Every call to the tmux server except the attach passes `-u` (`tmux -V`
+  asks no server and does not). Without a UTF-8 locale
+  (a cron job, an ssh login without `LANG`) tmux replaced the separators
+  agent-swarm asks for with `_`, and every session looked as if it were
+  not running.
+* A log line is always one line: control characters in a message (text
+  from a pane, or from another machine) are written escaped.
+* Saving a setting (`[keys]` from the keys screen, the notify settings)
+  takes a lock first, a `flock` on `<data>/config.lock` (a new file in
+  the data directory, created 0600 and left there; nothing is added next
+  to the config file); it waits at most 2 s for another agent-swarm that
+  is writing.
+
+### Running a command there: `-H`
+
+`-H <name>` (`--host`) comes **before** the subcommand, like `-g`.
+Everything from the subcommand on goes to that machine's agent-swarm
+unchanged, so every command works there and reports its own errors (its
+version decides which options exist). `--json`, `-g`, `--help` and
+`--version` given before the subcommand are passed along in front of it.
+After the subcommand, `-H` is an ordinary (unknown) argument: `agent-swarm
+list -H nugget` is a usage error here.
+
+* **Paths belong to the other machine.** Your shell expands an unquoted
+  `~` before agent-swarm sees it, so write `'~/code/api'` (quoted); the
+  agent-swarm there expands it with its own home.
+* **`--message-file <file>`** of `launch` and `session send` names a file
+  **here**: it is read here (a file that cannot be read is an error here,
+  before anything is sent) and sent on stdin as `--message-file -`.
+  `--message-file -` passes this command's stdin through.
+* **stdin** goes to the other machine only when the command there reads
+  it: `--message-file -` (and a terminal, see below). ssh reads its stdin
+  whether or not the remote command does, so otherwise ssh gets none, and
+  `... | while read s; do agent-swarm -H nugget session stop "$s"; done`
+  handles every line. A command line this version does not understand (a
+  newer agent-swarm there) gets stdin when a word is `-` or ends in `=-`.
+* **A terminal** (`ssh -tt`) is given to `session attach` and to a
+  `recover` that will ask (no `--yes`, no `--dry-run`), when stdin and
+  stdout here are terminals. Everything else runs without one, so its
+  output stays clean and binary-safe (`-H nugget list --json | jq`).
+* **`TERM`**: an attach falls back to `TERM=xterm-256color` there when
+  that machine has no terminfo entry for yours (Ghostty's
+  `xterm-ghostty`, say) or no `infocmp`.
+* A text sent with `session send` arrives without the
+  `[agent-swarm from:<id>]` prefix (the command does not run inside a
+  session there).
+* **Ctrl-C** ends only the ssh here. A command that runs there without a
+  terminal (`recover` with `--yes` or `--dry-run`, every other command
+  with `--json`, `launch` waiting for a session) gets no signal: it runs
+  on until it next writes, and a `recover --yes --json`, which writes
+  only at its end, restarts every session it was going to. To stop it,
+  stop it there (`-H <name> session stop ...` for what it started). With
+  a terminal Ctrl-C reaches the command there: `session attach`, and a
+  `recover` without `--yes` and `--dry-run` (it asks, also with `--json`)
+  while both input and output here are a terminal.
+* Refused here (exit 2): `host`, `completion`, `hook`, `api`, and no
+  subcommand at all (the TUI).
+* The remote command runs as `sh -c '"$@"; exit $?' agent-swarm <bin>
+  <arguments...>` (an attach first checks `TERM`), every word quoted.
+
+Exit status:
+
+| Status | Meaning |
+|---|---|
+| the remote command's | it ran; stdout and stderr are its own |
+| 128 + N | the remote command was ended by signal N (as a shell reports it) |
+| 255 | the machine could not be reached: no open connection and no terminal, or ssh's own failure (login refused, unknown host key, network) |
+| 2 | refused here (see above), or this machine's own usage error before `-H` was found |
+| 1 | an error here: no such host, the config does not load, the message file cannot be read |
+
+### The shared connection
+
+One connection per machine (OpenSSH connection sharing), its control
+socket `<runtime>/ssh/<name>.sock` (see [Files](#files)). Opening it may
+ask for a password or a key touch; everything after that reuses it
+without asking. A connection nothing uses closes by itself after
+`[ssh] idle_exit_s` (60 s).
+
+* `host connect` opens it and, unless `--no-hold`, keeps it in use (a
+  cheap `ssh -O check` at least every third of `idle_exit_s`, at most
+  every 5 s) until Ctrl-C, SIGTERM or SIGHUP. It then closes the
+  connections it opened (first, before it prints anything: a closed
+  terminal or a gone reader of its output cannot keep one open) and
+  leaves those that were open before. A connection lost meanwhile is
+  reported (and makes the exit status 1); when none is left it exits 1.
+  A check that fails without saying the connection is gone (it was
+  killed, it timed out) is reported once, and the connection is still
+  held and closed at the end. A check killed by a signal (Ctrl-C at the
+  terminal reaches it too) is run once more.
+* At a terminal (stdin and stderr are terminals), `host check` and
+  `host groups` open the connection themselves when it is not open (one
+  key touch for everything the command does) and leave it open: it
+  closes by itself after `idle_exit_s` without use, like one after
+  `host connect --no-hold`. They say so on stderr (not with `--json`):
+  `opened the connection to nugget; it closes by itself after 60 s
+  without use (close it now with `agent-swarm host disconnect nugget`)`.
+  (Closing it at once would cut off whatever started using it meanwhile,
+  an attach in another terminal, say.) A `-H` command logs in directly
+  for that one command (no sharing: the next one asks again). Not at a terminal (scripts, cron,
+  agents), nothing ever logs in: these commands use an open connection
+  or fail with "not connected" (exit 255 for `-H`, 1 for `host check`
+  and `host groups`).
+* **Who can use an open connection:** every program running as you on
+  this machine, including the agents in your sessions, can run commands
+  as you on that machine without logging in for as long as it is open.
+  Other users cannot: the runtime directory and its `ssh/` are yours and
+  closed to others (0700), and a directory that is not is refused. Close
+  it with `host disconnect` when you are done, or use `--no-hold` and let
+  it expire.
+* `[ssh] args` (e.g. `["-F", "/path/ssh_config"]`) are passed to every
+  ssh call; agent-swarm's own options that keep background calls from
+  logging in come first and cannot be overridden by them (only `-F`,
+  `-o`, `-i`, `-p`, `-l`, `-4` and `-6` are allowed there, and no `-o`
+  that changes how a call runs: `ForkAfterAuthentication`, `StdinNull`,
+  `SessionType`, `LocalForward`, `RemoteForward`, `DynamicForward`).
+  Write a `-o` option plainly, `Name=value` or `Name value`: a name of
+  letters and digits, with nothing but spaces or tabs before it (so
+  `"-o User=me"` as one word is fine); other forms are refused.
+* **Your ssh config's port forwards** (`LocalForward`, `RemoteForward`,
+  `DynamicForward`) are not set up by agent-swarm's connections (they
+  pass `-o ClearAllForwardings=yes`): the shared connection never takes a
+  forwarded port from your own `ssh nugget`. Your own ssh sessions still
+  set them up.
+* **No escape character** in a terminal (attach, a `recover` that asks):
+  a line that starts with `~` reaches the session there (ssh's default
+  would end the attach at `~.` after Enter). Detach with that machine's
+  detach key.
+* Two connects of one machine at the same time (two terminals, the TUI
+  and a script) open one connection: a lock on
+  `<runtime>/ssh/<name>.lock` (a kernel lock, released when its holder
+  ends, however it ends) makes the second wait and then use the first's.
+  Only one login runs at a time for all your agent-swarm processes
+  (`<runtime>/connect.lock`); `host connect` says when it waits for
+  another one (a key touch in another terminal or in the TUI), and Ctrl-C
+  ends that wait. `host disconnect` returns when the connection is
+  closed.
+* A remote command's output is kept up to 32 MiB per stream; more stops
+  the call with an error.
+* A connect at a terminal that reaches `[ssh] connect_timeout_ms` (a
+  password or passphrase prompt left unanswered) asks ssh to end first
+  (SIGTERM; it turns the terminal's echo back on) and kills it a second
+  later.
+* An error of the local check of the connection (no ssh program, a check
+  that timed out) is reported as it is: not as "not connected", and at a
+  terminal it does not start a second login next to an open connection.
+
+### Which groups are shown here
+
+`[hosts.<name>] groups` picks which of that machine's groups this machine
+shows: absent (not chosen yet), `"all"` (also groups created later), or a
+list (`""` is its ungrouped sessions). `host check` and `host groups`
+show it; the TUI shows only those groups.
+
+### Other machines in the TUI
+
+Every machine of `[hosts]` gets its own row in the list, under this
+machine's sessions (this machine's row is `local`). Without `[hosts]`, or
+with `-g <group>`, the TUI looks as before, and works as before apart from
+four changes that came with this work and hold for everybody (see
+[Behaviour](#behaviour)): a start that finishes after you moved on does
+not attach by itself, an action sent while another runs says that it
+waits, `v` while a recover runs says so, and a second SIGHUP after a
+first one does not cut the quit short.
+
+The row says how the machine is:
+
+| Row text | Meaning |
+| --- | --- |
+| `not connected · ⏎ connects` | No connection; nothing is opened by itself (unless `connect = "auto"`). |
+| `waiting to connect` | Another machine's connect goes first. |
+| `connecting… touch your key` | The connection is being opened; a security key may ask for a touch. |
+| `connected · 12 ms` | Open; the round trip of the last answer. |
+| `⚠ connection lost · ⏎ reconnects` | It was open and went away. Nothing logs in again by itself. |
+| `⚠ unreachable`, `⚠ login failed`, `⚠ unknown host key`, `⚠ agent-swarm not found`, `⚠ needs update`, `⚠ timed out`, `⚠ ssh not found`, `⚠ no free session`, `⚠ error` | Opening or using the connection failed; the preview has the full reason. `· ⏎ retries` follows when no connection is open. |
+| `⚠ not watched` | The thread that watches it stopped; restart agent-swarm. |
+
+Keys (rebindable in `[keys]`, listed on `?` while machines are configured):
+
+* `⏎` on a machine row connects it when it has no connection; otherwise it
+  folds the row.
+* `C` (`connect`) connects or disconnects the machine of the selected row.
+* `p` (`host_groups`) chooses which groups of that machine are shown here.
+  `Space` ticks a group (or "all groups, also new ones"), `⏎` saves to
+  `[hosts.<name>] groups` what you ticked or unticked (with nothing
+  changed it only closes, as `Esc` does), `Esc` cancels. The picker opens
+  by itself after the first connect of a machine whose groups were never
+  chosen; closed without a change, that machine stays "not chosen" (none
+  of its sessions are shown) and the picker does not open by itself again
+  before the next start: `p` opens it.
+* `⏎` on a running session of another machine attaches to it over the
+  shared connection (detach as usual to come back); the other keys act on
+  its sessions too (see below).
+
+Connecting from the TUI never asks you to type: a key touch works, but a
+password, a passphrase or a new host key does not. When the preview of a
+machine row says so, run `agent-swarm host connect <name>` in a terminal
+once; the TUI uses the connection from then on.
+
+Until a machine is connected and has answered, the TUI shows what it knew
+before (from the last answer, or the cache of the last run) dimmed, with
+its age (`as of 4m ago`). Those rows are not counted in the header. The
+preview of a session there shows the last captured output, refreshed at
+most once a second while its rows are live. Times of a machine whose
+clock is off by more than two seconds are shown by its own clock.
+
+Folding a machine row or one of its groups is remembered across starts
+(in this machine's database), separately from this machine's groups of the
+same name. Quitting the TUI leaves open connections open; they close by
+themselves after `[ssh] idle_exit_s`.
+
+### Acting on another machine's sessions
+
+While a machine's rows are live (it is connected and has answered since),
+they offer the same keys as this machine's: start (`s`), stop (`x`),
+restart (`r`), acknowledge (`a`), rename (`R`), move (`m`), delete (`d`),
+fork (`f`, `F`), new session (`n`) and new child (`c`), and on its group
+rows rename and delete group. Each runs the matching `agent-swarm` command
+on that machine over the shared connection; nothing logs in. A failure
+shows that machine's own message. After every action the TUI asks that
+machine afresh, so the list shows what is true there. A failure that says
+the action may still have been carried out there (the connection lost
+during the call, for example) closes the dialog of a new session or a
+fork, so that Enter does not make a second one, and says it on the status
+line; the groups shown follow as far as that hides nothing (see below: a
+rename keeps both names; a delete keeps the group's name and, if the group
+had sessions, also shows that machine's ungrouped sessions).
+
+While they are not live (the machine is not connected, is connecting, its
+connection was lost or failed, or it has not answered yet), they offer
+only connect (`C`), its groups (`p`) and folding. A key pressed anyway
+says why and sends nothing. The same holds for a dialog that is open when
+the connection goes (the question whether to disconnect included):
+confirming it says so and sends nothing.
+
+`⏎` on a stopped session of a machine whose rows are live asks to start it
+there and then attaches to it, as for this machine's sessions. If by the
+time it has started you are typing in a dialog or the filter, or have
+selected another row, it does not attach but says `'<name>' on nugget
+started; Enter attaches`; if the machine's rows are no longer live by
+then, it says why instead of `Enter attaches`. Confirmations and dialogs
+about another machine's session or group name the machine (`Delete
+'getaway' on nugget? ...`). An archived session there still has to be
+unarchived on that machine (`agent-swarm -H <name> session unarchive
+<id>`).
+
+Actions on one machine never wait for another: each machine has its own
+action worker, so a machine that hangs holds up nothing else. Actions on
+the same machine run one after the other: one sent while another runs
+there says `queued on nugget behind <that action>`. Disconnecting (`C`)
+while an action on that machine runs asks first (default no): closing
+the connection cuts the action off, and it may or may not have been
+carried out there. Quitting does not wait for a hanging action beyond a
+few seconds.
+
+#### New sessions
+
+With other machines configured the new-session dialog (`n`) has a
+Machine field first: `local (this machine)` or a machine whose rows are
+live (`←`/`→` changes it). It starts on the machine of the selected row. A
+child (`c`) is always made on its parent's machine (the field shows
+`<name> (the parent's)` and cannot change). The tools and accounts offered
+are that machine's own (as configured there; `claude` and `shell` when it
+did not say). The path is a path on that machine, typed as text: it is
+neither completed nor checked here, and `~` is left for that machine to
+expand. Changing the machine replaces the proposed path and group with
+the new machine's, unless you edited them.
+
+Without other machines the dialog is unchanged.
+
+#### The groups shown follow
+
+Only the groups chosen with `p` are shown of another machine. So that
+what you just did does not vanish from the list:
+
+* a new session, a fork or a move into a group that is not shown adds
+  that group to the machine's groups;
+* renaming a shown group renames it there too;
+* deleting a shown group removes its name; its sessions become
+  ungrouped, so the ungrouped sessions are shown from then on if the
+  group had any;
+* with "all groups, also new ones" nothing changes.
+
+The change is saved to `[hosts.<name>] groups` like a choice made with
+`p`, and a choice made with `p` keeps such a change made while the picker
+was open (it saves only what you ticked and unticked there). If saving
+fails the TUI says so; the action itself is done. Quitting while such an
+action still runs or waits its turn saves the group it adds (for a
+rename, both names; for a delete of a group with sessions, also the
+ungrouped sessions), so that its result is shown at the next start; if
+it was never carried out, the name stays selected and the machine's
+details show it as missing. A running TUI does not read the config file
+again: its next save of a machine's groups (with `p`, after such an
+action, or at quit) replaces the whole list and drops a change made
+meanwhile elsewhere (with `agent-swarm host groups` or in another TUI).
+
+#### Recover
+
+The recover banner counts the sessions to recover on this machine and on
+every machine whose rows are live, and says where: `⚠ 5 sessions to
+recover (3 here, 2 on nugget) — press v to recover`. `v` recovers on each
+machine that has some and no recover running yet (when all have one: `a
+recover is already running`), exactly those the confirmation listed; on
+another machine only within its groups shown here. A machine listed whose
+rows are no longer live when you confirm is left out, and the status line
+says so. Progress and results name the machine (`recover here: ...`,
+`recover on nugget: ...`). Without other machines the banner and `v` are
+as before, except that `v` while a recover runs says `a recover is
+already running` instead of asking again.
+
+### Installing and updating agent-swarm there
+
+```sh
+agent-swarm host install nugget                    # this program, when nugget is the same kind of machine
+agent-swarm host install falcon --from ~/Downloads/agent-swarm-v0.2.0/   # the release files
+agent-swarm host update --all --from ~/Downloads/agent-swarm-v0.2.0/
+```
+
+```
+nugget: installed agent-swarm 0.2.0 at ~/.local/bin/agent-swarm (was 0.1.0)
+falcon: already the same file at ~/.local/bin/agent-swarm (agent-swarm 0.2.0); nothing sent
+uplink: skipped: agent-swarm is not installed there (nothing at ~/.local/bin/agent-swarm); install it with `agent-swarm host install uplink`
+```
+
+`host install` uses the connection like `host check`: an open one; at a
+terminal without one it opens it (one key touch) and leaves it open; in a
+script without one it fails with "not connected" and never logs in.
+
+* **Which file.** `--from <file>` sends that file. `--from <directory>`
+  sends the file in it named for that machine,
+  `agent-swarm-x86_64-unknown-linux-musl` or
+  `agent-swarm-aarch64-unknown-linux-musl` (what a release has), so one
+  directory serves machines of both kinds. Without `--from` it sends this
+  program, but only when that machine has the same kernel and machine
+  type (`uname -s`, `uname -m`); otherwise the error names the file it
+  needs. A program for another machine type (by its ELF header) is
+  refused before anything is sent when that machine is Linux on x86_64 or
+  aarch64; for any other kind of machine the run check there decides,
+  after the file was sent (a file that does not run is removed again).
+* **Where it goes.** `[hosts.<name>] bin` with a `/`: that path (`~/` is
+  the home there; the directory must exist). A bare name: where that
+  machine's shell finds it, else `~/.local/bin/<bin>` there (the directory
+  is created).
+* **A link or a wrapper there is refused.** A symbolic link at that place
+  (into a build directory, a Nix store) or a script (a file that starts
+  with `#!`, such as a wrapper that sets `AGENT_SWARM_*` and then runs the
+  real binary) is not replaced: nothing is changed, and the error names
+  it and says what it is (for a link, where it points). Point `bin` at the
+  binary itself, or replace the file by hand. With `host update --all` that
+  machine counts as failed; the others still run.
+* **The same file** (POSIX `cksum`: checksum and size) is not sent again,
+  but the rest still happens: a file that is not executable is made
+  executable (the line says "made it executable"), and the check through
+  `bin` below runs as after an install (a bare `bin` is still set). So
+  running the command again after an install that was interrupted, or
+  whose setting of `bin` failed, finishes it.
+* **How.** The file is written next to the target under a name of this
+  run's own, `<target>.agent-swarm-new.<pid>-<random>` (up to ten minutes
+  for the transfer), so two installs to one machine at the same time
+  never write or rename each other's file; a file or link that has that
+  name already is never written through. Its checksum there is compared
+  with this one's, and only then is it made executable and run with
+  `version --json`. Only when it answers as agent-swarm is it renamed
+  over the target (atomically). Leftovers of earlier runs for that target
+  older than a day are removed first (only in that directory).
+* **When it fails** (a cut-off transfer, a lost connection, a build that
+  does not run there, a rename that fails), the new file is removed again
+  and the old one stays; the error says that the old file is unchanged
+  and whether a new file was removed, is left (and where), was never
+  there, or that nothing was sent (the connection was gone before the
+  transfer began). When the call that renames fails (a time limit, a lost
+  connection), it looks afterwards: a target that is the new file counts
+  as installed (a new file of this run still lying there is removed); a
+  new file still there is removed, and the old one counts as unchanged
+  only when that removal itself took the file away; when it found
+  nothing or the file went from under it (the rename there finished
+  after the look, also between the removal's own look and its `rm`), or
+  it cannot look, the error says that it is not known whether the target
+  was replaced. It points to
+  a static build with `--from` only when the file is not a program for
+  that machine (an exec format error, a missing loader such as a glibc
+  build on a musl machine, an answer that is not agent-swarm's). A file
+  that may not be executed there (exit 126, "Permission denied" in
+  capitals or not: a `noexec` file system, permissions) says so (the
+  check runs the file
+  through `sh` in the C locale, so this works whatever the login shell
+  and language there); a check that could not be
+  made (a time limit, a lost connection) says that and why.
+* **The version it replaces** is asked from the file there in a step of
+  its own: the program is killed after 2 s, and the call ends after at
+  most 4 s; a file that does not answer just means "not known" and never
+  stops the install. The line then says what is known of the file it
+  replaced: "replaced a file that was not executable; its version was not
+  asked", "replaced a file that gave no version" (nothing in time) or
+  "replaced a file that did not answer as agent-swarm" (it printed
+  something else); `--json` has `previous_version: null` for all of them.
+  (A program that leaves a child behind holding its
+  output makes that step take the full 4 s, and the child keeps running
+  there until it ends.)
+* **Afterwards** agent-swarm must answer through `bin`, the way `-H` runs
+  it. When `bin` is a bare name and that machine's shell does not find it
+  (its `PATH` for commands over ssh lacks `~/.local/bin`, as many login
+  setups do), `bin` is set to the path it was installed at
+  (`~/.local/bin/agent-swarm`), and the command says so.
+* Running sessions there are not touched: they keep the program they were
+  started with. Restart them (`agent-swarm -H <name> session restart <s>`)
+  to use the new one; a TUI running there keeps the old one until it is
+  restarted.
+* `--json` prints one object per machine: `host`, `outcome` (`installed`,
+  `same`, `skipped`, `failed`), `path`, `placed` (`configured`, `found`,
+  `default`), `platform`, `source`, `bytes`, `version`, `replaced`,
+  `previous_version`, `made_executable`, `bin_set`, `error`, `ok`.
+
+`host list`, `host check` and `doctor` say "it runs agent-swarm X, this
+machine Y" when the versions differ.
+
+### Not there yet
+
+Agents do not talk across machines: parent and child sessions are always
+on one machine, and only you run commands on other machines. A session
+is not moved or forked to another machine. The other machines are asked
+every `interval_ms`; they never report by themselves (no push channel),
+and nothing there calls back into this machine. Sessions of other
+machines make no sounds or popups here.
 
 ## How status works
 
@@ -798,7 +1397,7 @@ unbound action disappears everywhere. The defaults:
 | `half_page_down` / `half_page_up` | `ctrl+d` / `ctrl+u` | half a page |
 | `collapse` / `expand` / `toggle_group` | `h` `left` / `l` `right` / `space` | fold groups (remembered in the database) |
 | `attach` | `enter` | attach (detach with `[tmux] detach_key`, default `C-q`); on a stopped session it offers to start it first; on a group it folds |
-| `new` | `n` | new session (dialog: name, path, group, tool, account, start now; the name is optional and defaults to the directory's) |
+| `new` | `n` | new session (dialog: name, path, group, tool, account, start now; the name is optional and defaults to the directory's; with other machines a Machine field comes first, see [New sessions](#new-sessions)) |
 | `new_child` | `c` | new session as a **child** of the selected one |
 | `fork` | `f` | [fork](#forking) the selected session with the defaults and start the fork |
 | `fork_options` | `F` | fork with options (dialog: name, group, start now) |
@@ -814,6 +1413,8 @@ unbound action disappears everywhere. The defaults:
 | `next_status` / `prev_status` | `tab` / `shift+tab` | cycle the status filter |
 | `clear_filters` | `esc` | clear the filters |
 | `keys` | `?` | the keybinding screen (below) |
+| `connect` | `C` | connect or disconnect the machine of the selected row (only while `[hosts]` has machines; see [Other machines in the TUI](#other-machines-in-the-tui)) |
+| `host_groups` | `p` | choose which groups of that machine are shown here (only while `[hosts]` has machines) |
 | `notify` | `N` | the notification screen: sounds and the desktop popup (see [Notifications and sounds](#notifications-and-sounds)) |
 | `quit` | `q` | quit |
 | `filter_down` / `filter_up` | `down` `tab` `ctrl+n` / `up` `shift+tab` `ctrl+p` | while typing a filter: move |
@@ -822,9 +1423,11 @@ unbound action disappears everywhere. The defaults:
 `ctrl+c` always quits, from every screen and dialog, and cannot be bound.
 Dialogs, text fields and the keybinding screen have fixed keys (`Enter`,
 `Esc`, `Tab`, arrows, `y`/`n`), so they always work. Every question (start
-and attach, recover, delete session, delete group) takes `y` or `Enter` for
-yes and `n` or `Esc` for no, as its bottom row says (`[Y]es   [n]o`): yes is
-the default for all of them, deletes included. Other keys leave it open.
+and attach, recover, delete session, delete group) takes `y` for yes and
+`n`, `q` or `Esc` for no; `Enter` takes the default, which its bottom row
+shows in capitals. Yes is the default for all of them (`[Y]es   [n]o`),
+deletes included, except the question before disconnecting a machine
+while an action runs there (`[y]es   [N]o`). Other keys leave it open.
 
 **Rebinding in the config.** A `[keys]` table in `config.toml` sets keys by
 action name, `action = "key"` or `action = ["key1", "key2"]`:
@@ -910,17 +1513,32 @@ still applies until the TUI exits and the error is shown.
   a status pass every `[status] interval_ms`, preview captures (debounced
   100 ms after the selection settles, refreshed every 500 ms while the pane
   produces output), and actions (start, stop, recover, ...) run one at a
-  time. The screen is redrawn only when something visible changed. (Saving
+  time on each machine. The screen is redrawn only when something visible changed. (Saving
   `[keys]` is the one small file write the UI thread does.)
 * **Recover banner.** When sessions that were meant to be running are down,
   the chips line (or the footer) shows "⚠ N sessions were running before
   the last server exit — press v to recover" (or "... meant to be running
   but died ..." when no server exit was involved), and the preview of such
-  a session says "was running (v recovers)". Nothing restarts until you
+  a session says "was running (v recovers)". With sessions to recover on
+  other machines it says where: "⚠ 5 sessions to recover (3 here, 2 on
+  nugget) — press v to recover" (see [Recover](#recover)). Nothing restarts until you
   press `v` and confirm. Opening the TUI never starts anything by itself.
+* **A start that finishes late does not take the terminal.** `⏎` on a
+  stopped session asks, starts it and attaches. If by the time it has
+  started you are typing in a dialog or the filter, or have selected
+  another row, it does not attach but says `'<name>' started; Enter
+  attaches`: keys typed meanwhile would otherwise go to the agent.
+* **Actions wait their turn.** An action sent while another one runs says
+  `queued behind <that action>` and runs after it.
+* **One recover at a time.** `v` while a recover runs says `a recover is
+  already running` and asks nothing.
 * **Signals.** SIGTERM, SIGHUP and SIGINT quit the TUI cleanly: raw mode
   off, main screen back, cursor shown; the exit status is 128 + the signal.
-  A second signal restores the terminal and exits at once.
+  A second signal restores the terminal and exits at once, except a
+  SIGHUP after a SIGHUP: closing a terminal window can deliver two within
+  a few milliseconds, and the quit the first one started still saves what
+  it must (the groups that actions still in flight on other machines
+  would show) before the program ends.
 * **Colours:** agent-deck's by default, see [Colours](#colours).
 * A panic restores the terminal before the message is printed; a crashed
   worker thread is reported in the UI instead of killing it.
@@ -1053,7 +1671,7 @@ sessions are `stopped`/`error` but still meant to be running.
 ```sh
 agent-swarm recover --dry-run          # what would be restarted, and how each one ended
 agent-swarm recover                    # shows the list, asks, restarts them
-agent-swarm recover --yes -g work --limit 5 --spacing 3s
+agent-swarm recover --yes -g work -g "" --limit 5 --spacing 3s   # the group work and the ungrouped sessions
 ```
 
 * Sequential, one attempt per session per invocation, `--spacing` (default
@@ -1069,7 +1687,9 @@ agent-swarm recover --yes -g work --limit 5 --spacing 3s
   starting is left stopped and reported ("died within 15 s of starting twice
   in a row"). `session start` still works if you want to try again.
 * Nothing ever runs this automatically: plain `agent-swarm` (TUI) only shows
-  the banner.
+  the banner. In the TUI, `v` recovers on this machine and on every other
+  machine shown with sessions to recover, there within its groups shown
+  here (see [Recover](#recover)).
 
 Optional, not installed by agent-swarm: a user unit that recovers on login.
 It runs `recover` once per login; with the rules above it cannot loop.
@@ -1331,6 +1951,53 @@ refuses to resume a conversation another process holds (it names the pid).
   each pass of the other one starts a new epoch, so items posted in between
   may not be typed (they stay in the inbox). Restart the TUI after changing
   the setting.
+* A program that gives its shell a pseudo-terminal (some agent tools do)
+  counts as a person at a terminal: a `-H` command, `host check`, `host
+  groups`, `host install` or `host update` run from it without an open
+  connection starts a login, and a hardware key then asks for a touch. Nothing logs in without that
+  touch (or whatever else your login asks for).
+* Every attach (and every other command) through a shared connection
+  holds one session of it, and the ssh server there allows only so many
+  at a time (`MaxSessions`, 10 unless changed in its `sshd_config`).
+  When they are used up, a further command is refused ("refused another
+  session on the shared connection"; `host check` reports the machine
+  reachable, with that problem): end an attach to it, or raise
+  `MaxSessions` there.
+* A host that your own ssh config sets up for tunnels only
+  (`SessionType none`, `StdinNull yes` or `ForkAfterAuthentication yes`
+  for it) cannot be used as a machine: commands then do not run there,
+  get no stdin, or go to the background. agent-swarm does not override
+  these on the command line, because ssh older than 8.7 does not know
+  them and would refuse every call. Use another `Host` alias for it.
+* `host add`, `host rm`, `host groups`, `host install` (when it sets
+  `bin`) and the TUI rewrite the config file (only what changed,
+  atomically) under a lock (a `flock` on `<data>/config.lock`, a file of
+  its own in the data directory, created 0600 and never through a
+  symbolic link; it waits at most 2 s, then writes anyway; a lock file
+  that cannot be created or opened means no lock), so changes to
+  different settings are not lost. The lock belongs to the data
+  directory: two agent-swarm that write one config file with different
+  `AGENT_SWARM_DATA_DIR` are not ordered. A machine's `groups` are replaced
+  whole: a running TUI does not read the config file again, so its next
+  save of a machine's groups (`p`, groups following an action, or at
+  quit) drops a change made meanwhile with `host groups` or in another
+  TUI. Two `host groups --add` at the same moment can likewise lose one.
+* `host install` / `host update` remove their new file
+  (`<target>.agent-swarm-new.<pid>-<random>`) on every failure they see;
+  a run killed at the wrong moment can leave it there, and so can a
+  connection lost before the removal (the error then says where). What
+  is left is then the whole new file, never a part of it: a transfer cut
+  off on either side removes its file there (the checksum is compared
+  there before anything is answered). It is
+  never run by anything; the next install to that target removes such
+  files once they are older than a day.
+* The release workflow builds the aarch64 file on GitHub's
+  `ubuntu-24.04-arm` runner; where that runner is not available to the
+  repository, that job waits for a runner and the release is not made.
+* An attach with `-H` runs tmux there under that machine's locale for
+  your SSH login. Without a UTF-8 `LANG` there (OpenSSH sends yours only
+  with `SendEnv LANG` and the server's `AcceptEnv`), tmux draws non-ASCII
+  characters as `_`.
 * Death tails and `session output` of long wrapped lines: when the last
   lines span more rows than asked for, the pane is captured a second time
   with enough rows (estimated, at most the whole history); a pane whose
@@ -1380,6 +2047,63 @@ launch the real `claude`: a fake script plays Claude and runs the hook
 commands from the `--settings` file the way Claude does, and a guard `claude`
 placed first on `PATH` fails loudly if anything tries to run the real one.
 
+Other machines are tested without a network and without your SSH setup.
+`tests/ssh_fake.rs` (the SSH layer and the snapshot API) and
+`tests/host_fake.rs` (the `host` commands and `-H` end to end) use a fake
+`ssh` (`[ssh] binary`): a script that takes ssh's argument forms, keeps
+"connection open" as a file, and runs the remote command in a second
+private installation that plays the other machine. `tests/ssh_server.rs`
+and `tests/host_server.rs` run a private OpenSSH server (`sshd -i` as the
+test user, started for each connection by the client's `ProxyCommand`
+and served over its pipe: no daemon, no port, no TCP; its own host key,
+user key and `authorized_keys`) with a private client config passed with
+`-F` (so `~/.ssh` is never read): connection sharing, idle expiry, stale
+sockets, the guard against logins from background calls, concurrent
+connects, real error texts, a held `host connect` and an attach through
+a real terminal with `-tt` and an unknown `TERM`. They skip themselves
+(with a line on stderr) when `sshd`, `ssh` or `ssh-keygen` is missing or
+`sshd` rejects the configuration, and end every connection (both ends)
+when they end. A test process that is killed cannot do that: a watcher
+then ends the server side and the shared connection ends too, but a
+command still running there without a terminal ends by itself, or when it
+next writes. The one test that makes ssh connect over TCP (to a closed
+loopback port, `ssh_server::a_closed_port_is_unreachable`) is ignored by
+default; run it by hand with `--ignored`. Set
+`AGENT_SWARM_TEST_REQUIRE_SSHD=1` to make such a skip a failure (so that
+a run that must cover them cannot pass without them):
+
+```sh
+AGENT_SWARM_TEST_REQUIRE_SSHD=1 cargo test
+```
+
+The server runs with `PermitUserRC no` and a `HOME` of its own; its
+sessions still start in your real home directory and run your login
+shell. The fixtures are
+in `tests/common/ssh.rs`; their runtime directories are short, directly
+under `/tmp` (control socket paths must fit a socket address).
+
+The rest of the other-machine tests, in the same way (the fake `ssh` and
+a second private installation, or the private server):
+`tests/hosts_fake.rs` (the machine watchers over the fake; no call
+outside a connect may log in), `tests/hosts_server.rs` (the watchers
+against the private OpenSSH server: keep-alives, a connection killed
+hard), `tests/hosts_cancel_log.rs` (a call that stopping the watchers
+cancels is not logged as a failure; a binary of its own for its logger),
+`tests/remote_actions.rs` (TUI actions carried out on another machine,
+checked against that installation's own `list --json`),
+`tests/host_upkeep.rs` (`host install` / `host update`, the versions
+shown, `doctor`'s section on machines; the installed agent-swarm of
+this machine must survive them), `tests/tui_hosts_e2e.rs` (the TUI with
+another machine, in a private tmux server) and
+`tests/tui_remote_actions_e2e.rs` (actions on another machine's
+sessions from the TUI; every ssh call is checked: one login, every other
+call guarded). The golden screens (`src/tui/view/tests/golden.rs`) draw
+every scene and compare it cell for cell with its dump in
+`src/tui/view/golden/`; with only this machine, every cell stays as it
+was before the TUI's state became one world per machine. For an intended
+change, rewrite them and review the diff:
+`AGENT_SWARM_UPDATE_GOLDEN=1 cargo test --lib golden`.
+
 ## Layout
 
 ```
@@ -1389,12 +2113,25 @@ src/core/            library: paths, config, db, model, tmux, status, launch,
                      identity, hook, gc, log, perf, manager (the public API),
                      death (why sessions ended), recover, systemd (scopes,
                      OOM preferences, journal), text (display widths),
-                     agent_deck (import), procscan (open conversations)
-src/cli/             clap front end (args, output, doctor)
-src/tui/             terminal UI: app (pure reducer), keys (the action table,
+                     agent_deck (import), procscan (open conversations),
+                     ssh (the SSH driver: shared connections, the guard,
+                     timeouts), api (the snapshot another machine reads),
+                     hosts (watching other machines: one worker thread per
+                     machine, independent of any user interface)
+src/cli/             clap front end (args, output, doctor, host: the host
+                     commands, host/install: host install and host update
+                     and the version there, remote: -H)
+src/tui/             terminal UI: app (pure reducer; app/hosts: the other
+                     machines' events, connecting, the group picker, their
+                     fold state; app/remote: actions on other machines,
+                     the groups following them, recover across machines),
+                     world (one world per machine: what the TUI knows of
+                     its sessions), remote_actions (a TUI action carried
+                     out on another machine), keys (the action table,
                      key syntax, [keys]), view (bars, preview, the
-                     keybinding screen), theme, rows, layout, runtime
-                     (terminal, threads, signals), ansi, input, text
+                     keybinding screen; golden: the golden screens),
+                     theme, rows, layout, runtime (terminal, threads,
+                     signals), ansi, input, text
 tests/               integration tests (+ an ignored status-pass benchmark)
 ```
 

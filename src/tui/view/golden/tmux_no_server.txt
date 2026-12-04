@@ -1,0 +1,43 @@
+# scene tmux_no_server (src/tui/view/tests/golden.rs)
+== 100x20
+  0 | agent-swarm  ◉ 1 waiting · ● 1 running · ○ 1 idle · ✕ 1 error · ■ 1 stopped        tmux: no server |
+  1 |  All 5   ◉ 1   ● 1   ○ 1   ✕ 1   ■ 1                                                               |
+  2 | SESSIONS 5 ────────────────────────────┬─ PREVIEW ─────────────────────────────────────────────────|
+  3 | ▾ (ungrouped) (1)                  ✕ 1 │ 日本語のタイトルはとても長いです本当…  ✕ error    claude  |
+  4 | └─ ✕ 日本語のタイトルはとても…  claude │                                                           |
+  5 | ▾ work (3)                     ◉ 1 ● 1 │ Status        ✕ error · 1m ago                            |
+  6 | ├─ ● api                        claude │ Path          …日本語のタイトルはとても長いです本当に長い |
+  7 | │  └─ ◉ api-tests               claude │ Group         (ungrouped)                                 |
+  8 | └─ ○ a really long session tit… claude │ Output ────────────────────────────────────────────────── |
+  9 | ▾ personal (1)                         │  ✕  Ended with an error                                   |
+ 10 | └─ ■ docs                       claude │                                                           |
+ 11 |                                        │                                                           |
+ 12 |                                        │                                                           |
+ 13 |                                        │                                                           |
+ 14 |                                        │                                                           |
+ 15 |                                        │                                                           |
+ 16 |                                        │                                                           |
+ 17 |                                        │                                                           |
+ 18 |────────────────────────────────────────┴───────────────────────────────────────────────────────────|
+ 19 |  ⏎  start+attach   s  start   n  new  │   /  filter   ⇥  status              │   ?  keys   q  quit |
+-- styles
+  0 1-11 Blue/-+BOLD  14-16 Yellow/-  25-27 DarkGray/-  28-30 Green/-  39-41 DarkGray/-  50-52 DarkGray/-  53-55 Red/-  62-67 DarkGray/-
+  1 1-7 -/-+BOLD+REVERSED  10-13 Yellow/-  16-19 Green/-  28-31 Red/-  34-37 DarkGray/-
+  2 1-8 Blue/-+BOLD  12-42 DarkGray/-  43-49 Blue/-+BOLD  51-99 DarkGray/-
+  3 1-2 Blue/-+BOLD  3-13 Blue/-+BOLD+ITALIC  36-38 Red/-  40 DarkGray/-  42 Blue/-+BOLD  44 Blue/-+BOLD  46 Blue/-+BOLD  48 Blue/-+BOLD  50 Blue/-+BOLD  52 Blue/-+BOLD  54 Blue/-+BOLD  56 Blue/-+BOLD  58 Blue/-+BOLD  60 Blue/-+BOLD  62 Blue/-+BOLD  64 Blue/-+BOLD  66 Blue/-+BOLD  68 Blue/-+BOLD  70 Blue/-+BOLD  72 Blue/-+BOLD  74 Blue/-+BOLD  76 Blue/-+BOLD  78 Blue/-+BOLD  81 Red/-  91-98 Magenta/-+REVERSED
+  4 1-3 DarkGray/-  4 Red/-+BOLD  6 -/-+BOLD+REVERSED  8 -/-+BOLD+REVERSED  10 -/-+BOLD+REVERSED  12 -/-+BOLD+REVERSED  14 -/-+BOLD+REVERSED  16 -/-+BOLD+REVERSED  18 -/-+BOLD+REVERSED  20 -/-+BOLD+REVERSED  22 -/-+BOLD+REVERSED  24 -/-+BOLD+REVERSED  26 -/-+BOLD+REVERSED  28 -/-+BOLD+REVERSED  30 -/-+BOLD+REVERSED  31-39 -/-+REVERSED  40 DarkGray/-
+  5 1-6 Blue/-+BOLD  32-34 Yellow/-  36-38 Green/-  40 DarkGray/-  56 Red/-+BOLD  57-62 -/-+BOLD  63-65 DarkGray/-  66-71 -/-+DIM
+  6 1-3 DarkGray/-  4 Green/-  6-8 -/-+BOLD  33-38 Magenta/-  40 DarkGray/-
+  7 1-6 DarkGray/-  7 Yellow/-+BOLD  9-17 -/-+BOLD  33-38 Magenta/-  40 DarkGray/-  56-66 -/-+DIM+ITALIC
+  8 1-3 DarkGray/-  33-38 Magenta/-  40 DarkGray/-  42-47 -/-+BOLD  49-98 DarkGray/-
+  9 1-10 Blue/-+BOLD  40 DarkGray/-  43 Red/-+BOLD  46-64 -/-+BOLD
+ 10 1-4 DarkGray/-  33-38 Magenta/-  40 DarkGray/-
+ 11 40 DarkGray/-
+ 12 40 DarkGray/-
+ 13 40 DarkGray/-
+ 14 40 DarkGray/-
+ 15 40 DarkGray/-
+ 16 40 DarkGray/-
+ 17 40 DarkGray/-
+ 18 0-99 DarkGray/-
+ 19 1-3 Blue/-+BOLD+REVERSED  19-21 Blue/-+BOLD+REVERSED  30-32 Blue/-+BOLD+REVERSED  37-41 DarkGray/-  42-44 Blue/-+BOLD+REVERSED  54-56 Blue/-+BOLD+REVERSED  76-80 DarkGray/-  81-83 Blue/-+BOLD+REVERSED  84-88 -/-+DIM  91-93 Blue/-+BOLD+REVERSED  94-98 -/-+DIM

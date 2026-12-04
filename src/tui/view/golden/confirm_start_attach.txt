@@ -1,0 +1,93 @@
+# scene confirm_start_attach (src/tui/view/tests/golden.rs)
+== 100x30
+  0 | agent-swarm  ◉ 1 waiting · ● 1 running · ○ 1 idle · ✕ 1 error · ■ 1 stopped        tmux ✓ · v##### |
+  1 |  All 5   ◉ 1   ● 1   ○ 1   ✕ 1   ■ 1                                                               |
+  2 | SESSIONS 5 ────────────────────────────┬─ PREVIEW ─────────────────────────────────────────────────|
+  3 | ▾ (ungrouped) (1)                  ✕ 1 │ docs  ■ stopped                        claude   personal  |
+  4 | └─ ✕ 日本語のタイトルはとても…  claude │                                                           |
+  5 | ▾ work (3)                     ◉ 1 ● 1 │ Status        ■ stopped · 1m ago                          |
+  6 | ├─ ● api                        claude │ Path          /work/docs                                  |
+  7 | │  └─ ◉ api-tests               claude │ Group         personal                                    |
+  8 | └─ ○ a really long session tit… claude │ Tool          claude                                      |
+  9 | ▾ personal (1)                         │ Account       default                                     |
+ 10 | └─ ■ docs                       claude │ Session       a5 · tmux as-a5                             |
+ 11 |                   ┏ Start session ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓────────────────── |
+ 12 |                   ┃                                                            ┃                   |
+ 13 |                   ┃ 'docs' is stopped. Start it and attach?                    ┃                   |
+ 14 |                   ┃                                                            ┃                   |
+ 15 |                   ┃ [Y]es   [n]o                                               ┃                   |
+ 16 |                   ┃                                                            ┃                   |
+ 17 |                   ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                   |
+ 18 |                                        │                                                           |
+ 19 |                                        │                                                           |
+ 20 |                                        │                                                           |
+ 21 |                                        │                                                           |
+ 22 |                                        │                                                           |
+ 23 |                                        │                                                           |
+ 24 |                                        │                                                           |
+ 25 |                                        │                                                           |
+ 26 |                                        │                                                           |
+ 27 |                                        │                                                           |
+ 28 |────────────────────────────────────────┴───────────────────────────────────────────────────────────|
+ 29 |  ⏎  start+attach   s  start   n  new  │   /  filter   ⇥  status              │   ?  keys   q  quit |
+-- styles
+  0 0-99 -/-+DIM
+  1 0-99 -/-+DIM
+  2 0-99 -/-+DIM
+  3 0-99 -/-+DIM
+  4 0-6 -/-+DIM  8 -/-+DIM  10 -/-+DIM  12 -/-+DIM  14 -/-+DIM  16 -/-+DIM  18 -/-+DIM  20 -/-+DIM  22 -/-+DIM  24 -/-+DIM  26 -/-+DIM  28 -/-+DIM  30-99 -/-+DIM
+  5 0-99 -/-+DIM
+  6 0-99 -/-+DIM
+  7 0-99 -/-+DIM
+  8 0-99 -/-+DIM
+  9 0-99 -/-+DIM
+ 10 0-99 -/-+DIM
+ 11 0-18 -/-+DIM  19 Yellow/-  20-34 Yellow/-+BOLD  35-80 Yellow/-  81-99 -/-+DIM
+ 12 0-18 -/-+DIM  19 Yellow/-  80 Yellow/-  81-99 -/-+DIM
+ 13 0-18 -/-+DIM  19 Yellow/-  80 Yellow/-  81-99 -/-+DIM
+ 14 0-18 -/-+DIM  19 Yellow/-  80 Yellow/-  81-99 -/-+DIM
+ 15 0-18 -/-+DIM  19 Yellow/-  21-25 Blue/-+BOLD  29-32 Blue/-+BOLD  80 Yellow/-  81-99 -/-+DIM
+ 16 0-18 -/-+DIM  19 Yellow/-  80 Yellow/-  81-99 -/-+DIM
+ 17 0-18 -/-+DIM  19-80 Yellow/-  81-99 -/-+DIM
+ 18 0-99 -/-+DIM
+ 19 0-99 -/-+DIM
+ 20 0-99 -/-+DIM
+ 21 0-99 -/-+DIM
+ 22 0-99 -/-+DIM
+ 23 0-99 -/-+DIM
+ 24 0-99 -/-+DIM
+ 25 0-99 -/-+DIM
+ 26 0-99 -/-+DIM
+ 27 0-99 -/-+DIM
+ 28 0-99 -/-+DIM
+ 29 0-99 -/-+DIM
+== 50x14
+  0 | agent-swarm  ◉ 1 ● 1 ○ 1 ✕ 1 ■ 1          tmux ✓ |
+  1 | SESSIONS 5 ───────────────────────────────────── |
+  2 | ▾ (ungrouped) (1)                            ✕ 1 |
+  3 |┏ Start session ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓|
+  4 |┃                                                ┃|
+  5 |┃ 'docs' is stopped. Start it and attach?        ┃|
+  6 |┃                                                ┃|
+  7 |┃ [Y]es   [n]o                                   ┃|
+  8 |┃                                                ┃|
+  9 |┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛|
+ 10 |                                                  |
+ 11 |                                                  |
+ 12 |──────────────────────────────────────────────────|
+ 13 |  ⏎  start+attach   n  new  │   ?  keys   q  quit |
+-- styles
+  0 0-49 -/-+DIM
+  1 0-49 -/-+DIM
+  2 0-49 -/-+DIM
+  3 0 Yellow/-  1-15 Yellow/-+BOLD  16-49 Yellow/-
+  4 0 Yellow/-  49 Yellow/-
+  5 0 Yellow/-  49 Yellow/-
+  6 0 Yellow/-  49 Yellow/-
+  7 0 Yellow/-  2-6 Blue/-+BOLD  10-13 Blue/-+BOLD  49 Yellow/-
+  8 0 Yellow/-  49 Yellow/-
+  9 0-49 Yellow/-
+ 10 0-49 -/-+DIM
+ 11 0-49 -/-+DIM
+ 12 0-49 -/-+DIM
+ 13 0-49 -/-+DIM

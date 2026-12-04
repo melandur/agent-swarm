@@ -1,0 +1,133 @@
+# scene preview_stopped (src/tui/view/tests/golden.rs)
+== 120x40
+  0 | ● ● ○ agent-swarm  ◉ 1 waiting · ● 1 running · ○ 1 idle · ✕ 1 error · ■ 1 stopped         pass 1.0ms · tmux ✓ · v##### |
+  1 |  All 5   ◉ 1   ● 1   ○ 1   ✕ 1   ■ 1          ⚠ 1 session was running before the last server exit — press v to recover |
+  2 | SESSIONS 5 ────────────────────────────────────┬─ PREVIEW ─────────────────────────────────────────────────────────────|
+  3 | ▾ (ungrouped) (1)                          ✕ 1 │ docs  ■ stopped                                    claude   personal  |
+  4 | └─ ✕ 日本語のタイトルはとても長いです…  claude │                                                                       |
+  5 | ▾ work (3)                             ◉ 1 ● 1 │ Status        ■ stopped · 1m ago · ⚠ was running (v recovers)         |
+  6 | ├─ ● api                                claude │ Last exit     tmux server exited · 1m ago                             |
+  7 | │  └─ ◉ api-tests  turn complete        claude │ Path          /work/docs                                              |
+  8 | └─ ○ a really long session title that … claude │ Group         personal                                                |
+  9 | ▾ personal (1)                                 │ Tool          claude                                                  |
+ 10 | └─ ■ docs  server exit                  claude │ Account       default                                                 |
+ 11 |                                                │ Session       a5 · tmux as-a5                                         |
+ 12 |                                                │ Conversation  3f2a9c1e-0000-4000-8000-000000000000 · resumes on start |
+ 13 |                                                │ Activity      created 20833d ago · active 1m ago                      |
+ 14 |                                                │ Family        –                                                       |
+ 15 |                                                │                                                                       |
+ 16 |                                                │ Output ───────────────────────────────── last output before it ended  |
+ 17 |                                                │ final words                                                           |
+ 18 |                                                │ bye                                                                   |
+ 19 |                                                │                                                                       |
+ 20 |                                                │                                                                       |
+ 21 |                                                │                                                                       |
+ 22 |                                                │                                                                       |
+ 23 |                                                │                                                                       |
+ 24 |                                                │                                                                       |
+ 25 |                                                │                                                                       |
+ 26 |                                                │                                                                       |
+ 27 |                                                │                                                                       |
+ 28 |                                                │                                                                       |
+ 29 |                                                │                                                                       |
+ 30 |                                                │                                                                       |
+ 31 |                                                │                                                                       |
+ 32 |                                                │                                                                       |
+ 33 |                                                │                                                                       |
+ 34 |                                                │                                                                       |
+ 35 |                                                │                                                                       |
+ 36 |                                                │                                                                       |
+ 37 |                                                │                                                                       |
+ 38 |────────────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────|
+ 39 |  ⏎  start+attach   s  start   n  new   d  delete  │   /  filter   ⇥  status   w  waiting         │   ?  keys   q  quit |
+-- styles
+  0 1 Green/-  3 Yellow/-  7-17 Blue/-+BOLD  20-22 Yellow/-  31-33 DarkGray/-  34-36 Green/-  45-47 DarkGray/-  56-58 DarkGray/-  59-61 Red/-  68-73 DarkGray/-  91-100 -/-+DIM  101-103 DarkGray/-  109 Green/-  110-112 DarkGray/-  113-118 -/-+DIM
+  1 1-7 -/-+BOLD+REVERSED  10-13 Yellow/-  16-19 Green/-  28-31 Red/-  34-37 DarkGray/-  47-48 Yellow/-+BOLD  49-118 -/-+BOLD
+  2 1-8 Blue/-+BOLD  12-50 DarkGray/-  51-57 Blue/-+BOLD  59-119 DarkGray/-
+  3 1-2 Blue/-+BOLD  3-13 Blue/-+BOLD+ITALIC  44-46 Red/-  48 DarkGray/-  50-53 Blue/-+BOLD  56 DarkGray/-  57-64 -/-+DIM  100-107 Magenta/-+REVERSED  109-118 Cyan/-+REVERSED
+  4 1-3 DarkGray/-  4 Red/-+BOLD  6 -/-+UNDERLINED  8 -/-+UNDERLINED  10 -/-+UNDERLINED  12 -/-+UNDERLINED  14 -/-+UNDERLINED  16 -/-+UNDERLINED  18 -/-+UNDERLINED  20 -/-+UNDERLINED  22 -/-+UNDERLINED  24 -/-+UNDERLINED  26 -/-+UNDERLINED  28 -/-+UNDERLINED  30 -/-+UNDERLINED  32 -/-+UNDERLINED  34 -/-+UNDERLINED  36 -/-+UNDERLINED  38 -/-+UNDERLINED  41-46 Magenta/-  48 DarkGray/-
+  5 1-6 Blue/-+BOLD  40-42 Yellow/-  44-46 Green/-  48 DarkGray/-  64 DarkGray/-  73-75 DarkGray/-  76-81 -/-+DIM  82-84 DarkGray/-  85-86 Yellow/-+BOLD  87-110 -/-+BOLD
+  6 1-3 DarkGray/-  4 Green/-  6-8 -/-+BOLD  41-46 Magenta/-  48 DarkGray/-  64-81 Red/-+BOLD  82-84 DarkGray/-  85-90 -/-+DIM
+  7 1-6 DarkGray/-  7 Yellow/-+BOLD  9-17 -/-+BOLD  20-32 -/-+DIM  41-46 Magenta/-  48 DarkGray/-
+  8 1-3 DarkGray/-  41-46 Magenta/-  48 DarkGray/-
+  9 1-10 Blue/-+BOLD  48 DarkGray/-  64-69 Magenta/-
+ 10 1-4 DarkGray/-  6-9 -/-+BOLD+REVERSED  10-47 -/-+REVERSED  48 DarkGray/-  64-70 -/-+DIM+ITALIC
+ 11 48 DarkGray/-  66-68 DarkGray/-
+ 12 48 DarkGray/-  100-102 DarkGray/-  103-118 -/-+DIM+ITALIC
+ 13 48 DarkGray/-  82-84 DarkGray/-
+ 14 48 DarkGray/-  64 -/-+DIM
+ 15 48 DarkGray/-
+ 16 48 DarkGray/-  50-55 -/-+BOLD  57-89 DarkGray/-  90-118 -/-+DIM
+ 17 48 DarkGray/-
+ 18 48 DarkGray/-
+ 19 48 DarkGray/-
+ 20 48 DarkGray/-
+ 21 48 DarkGray/-
+ 22 48 DarkGray/-
+ 23 48 DarkGray/-
+ 24 48 DarkGray/-
+ 25 48 DarkGray/-
+ 26 48 DarkGray/-
+ 27 48 DarkGray/-
+ 28 48 DarkGray/-
+ 29 48 DarkGray/-
+ 30 48 DarkGray/-
+ 31 48 DarkGray/-
+ 32 48 DarkGray/-
+ 33 48 DarkGray/-
+ 34 48 DarkGray/-
+ 35 48 DarkGray/-
+ 36 48 DarkGray/-
+ 37 48 DarkGray/-
+ 38 0-119 DarkGray/-
+ 39 1-3 Blue/-+BOLD+REVERSED  19-21 Blue/-+BOLD+REVERSED  30-32 Blue/-+BOLD+REVERSED  39-41 Blue/-+BOLD+REVERSED  49-53 DarkGray/-  54-56 Blue/-+BOLD+REVERSED  66-68 Blue/-+BOLD+REVERSED  78-80 Blue/-+BOLD+REVERSED  96-100 DarkGray/-  101-103 Blue/-+BOLD+REVERSED  104-108 -/-+DIM  111-113 Blue/-+BOLD+REVERSED  114-118 -/-+DIM
+== 80x24
+  0 | agent-swarm  ◉ 1 ● 1 ○ 1 ✕ 1 ■ 1                               tmux ✓ · v##### |
+  1 |  All 5   ◉ 1   ● 1   ○ 1   ✕ 1   ■ 1                        ⚠ 1 to recover (v) |
+  2 | SESSIONS 5 ────────────────────┬─ PREVIEW ─────────────────────────────────────|
+  3 | ▾ (ungrouped) (1)          ✕ 1 │ docs  ■ stopped            claude   personal  |
+  4 | └─ ✕ 日本語のタイトル…  claude │                                               |
+  5 | ▾ work (3)             ◉ 1 ● 1 │ Status    ■ stopped · 1m ago · ⚠ was running… |
+  6 | ├─ ● api                claude │ Last exit tmux server exited · 1m ago         |
+  7 | │  └─ ◉ api-tests       claude │ Path      /work/docs                          |
+  8 | └─ ○ a really long ses… claude │ Output ───────── last output before it ended  |
+  9 | ▾ personal (1)                 │ final words                                   |
+ 10 | └─ ■ docs  server exit  claude │ bye                                           |
+ 11 |                                │                                               |
+ 12 |                                │                                               |
+ 13 |                                │                                               |
+ 14 |                                │                                               |
+ 15 |                                │                                               |
+ 16 |                                │                                               |
+ 17 |                                │                                               |
+ 18 |                                │                                               |
+ 19 |                                │                                               |
+ 20 |                                │                                               |
+ 21 |                                │                                               |
+ 22 |────────────────────────────────┴───────────────────────────────────────────────|
+ 23 |  ⏎  start+attach   s  start   n  new  │   /  filter      │   ?  keys   q  quit |
+-- styles
+  0 1-11 Blue/-+BOLD  14-16 Yellow/-  17 DarkGray/-  18-20 Green/-  21 DarkGray/-  25 DarkGray/-  26-28 Red/-  29-32 DarkGray/-  69 Green/-  70-72 DarkGray/-  73-78 -/-+DIM
+  1 1-7 -/-+BOLD+REVERSED  10-13 Yellow/-  16-19 Green/-  28-31 Red/-  34-37 DarkGray/-  61-62 Yellow/-+BOLD  63-78 -/-+BOLD
+  2 1-8 Blue/-+BOLD  12-34 DarkGray/-  35-41 Blue/-+BOLD  43-79 DarkGray/-
+  3 1-2 Blue/-+BOLD  3-13 Blue/-+BOLD+ITALIC  28-30 Red/-  32 DarkGray/-  34-37 Blue/-+BOLD  40 DarkGray/-  41-48 -/-+DIM  60-67 Magenta/-+REVERSED  69-78 Cyan/-+REVERSED
+  4 1-3 DarkGray/-  4 Red/-+BOLD  6 -/-+UNDERLINED  8 -/-+UNDERLINED  10 -/-+UNDERLINED  12 -/-+UNDERLINED  14 -/-+UNDERLINED  16 -/-+UNDERLINED  18 -/-+UNDERLINED  20 -/-+UNDERLINED  22 -/-+UNDERLINED  25-30 Magenta/-  32 DarkGray/-
+  5 1-6 Blue/-+BOLD  24-26 Yellow/-  28-30 Green/-  32 DarkGray/-  44 DarkGray/-  53-55 DarkGray/-  56-61 -/-+DIM  62-64 DarkGray/-  65-66 Yellow/-+BOLD  67-78 -/-+BOLD
+  6 1-3 DarkGray/-  4 Green/-  6-8 -/-+BOLD  25-30 Magenta/-  32 DarkGray/-  44-61 Red/-+BOLD  62-64 DarkGray/-  65-70 -/-+DIM
+  7 1-6 DarkGray/-  7 Yellow/-+BOLD  9-17 -/-+BOLD  25-30 Magenta/-  32 DarkGray/-
+  8 1-3 DarkGray/-  25-30 Magenta/-  32 DarkGray/-  34-39 -/-+BOLD  41-49 DarkGray/-  50-78 -/-+DIM
+  9 1-10 Blue/-+BOLD  32 DarkGray/-
+ 10 1-4 DarkGray/-  6-9 -/-+BOLD+REVERSED  10-31 -/-+REVERSED  32 DarkGray/-
+ 11 32 DarkGray/-
+ 12 32 DarkGray/-
+ 13 32 DarkGray/-
+ 14 32 DarkGray/-
+ 15 32 DarkGray/-
+ 16 32 DarkGray/-
+ 17 32 DarkGray/-
+ 18 32 DarkGray/-
+ 19 32 DarkGray/-
+ 20 32 DarkGray/-
+ 21 32 DarkGray/-
+ 22 0-79 DarkGray/-
+ 23 1-3 Blue/-+BOLD+REVERSED  19-21 Blue/-+BOLD+REVERSED  30-32 Blue/-+BOLD+REVERSED  37-41 DarkGray/-  42-44 Blue/-+BOLD+REVERSED  56-60 DarkGray/-  61-63 Blue/-+BOLD+REVERSED  64-68 -/-+DIM  71-73 Blue/-+BOLD+REVERSED  74-78 -/-+DIM

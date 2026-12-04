@@ -131,6 +131,9 @@ pub struct Env {
     pub root: tempfile::TempDir,
     pub socket: String,
     pub work: PathBuf,
+    /// `AGENT_SWARM_RUNTIME_DIR` (SSH control sockets): `<root>/run`, or a
+    /// short directory set by a test that opens SSH connections.
+    pub runtime: PathBuf,
 }
 
 impl Env {
@@ -168,7 +171,13 @@ impl Env {
         );
         std::fs::write(root.path().join("config/config.toml"), config).unwrap();
         let work = root.path().join("work").canonicalize().unwrap();
-        Env { root, socket, work }
+        let runtime = root.path().join("run");
+        Env {
+            root,
+            socket,
+            work,
+            runtime,
+        }
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -203,14 +212,11 @@ impl Env {
 
     pub fn cmd(&self) -> Command {
         let mut c = Command::new(BIN);
-        let path = format!(
-            "{}:{}",
-            shared().guard_bin.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
+        let path = guarded_path();
         c.env("AGENT_SWARM_CONFIG_DIR", self.root.path().join("config"))
             .env("AGENT_SWARM_DATA_DIR", self.data_dir())
             .env("AGENT_SWARM_CACHE_DIR", self.root.path().join("cache"))
+            .env("AGENT_SWARM_RUNTIME_DIR", &self.runtime)
             .env("AGENT_SWARM_SOCKET", &self.socket)
             .env("HOME", self.root.path().join("home"))
             .env("PATH", path)
@@ -375,8 +381,65 @@ impl Drop for Env {
     }
 }
 
+/// `PATH` for the binary under test: the guard `claude` first.
+pub fn guarded_path() -> String {
+    format!(
+        "{}:{}",
+        shared().guard_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    )
+}
+
 pub fn secs(n: u64) -> Duration {
     Duration::from_secs(n)
+}
+
+/// Whether process `pid` exists and has not ended (one that has ended and
+/// only waits for its parent, a zombie, counts as gone).
+pub fn process_alive(pid: u32) -> bool {
+    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        // (the state is the first field after the name, which is in
+        // parentheses and may hold spaces and parentheses itself)
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .is_some_and(|state| state != "Z" && state != "X"),
+        Err(_) => false,
+    }
+}
+
+/// The processes whose parent is `pid` (read from /proc).
+pub fn children_of(pid: u32) -> Vec<u32> {
+    let Ok(dir) = std::fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    dir.flatten()
+        .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
+        .filter(|p| {
+            std::fs::read_to_string(format!("/proc/{p}/stat"))
+                .ok()
+                .and_then(|stat| {
+                    let (_, rest) = stat.rsplit_once(')')?;
+                    rest.split_whitespace().nth(1)?.parse::<u32>().ok()
+                })
+                == Some(pid)
+        })
+        .collect()
+}
+
+/// Wait (at most `timeout`) until none of `pids` is alive; whether all
+/// are gone.
+pub fn wait_gone(pids: &[u32], timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !pids.iter().any(|p| process_alive(*p)) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 /// Poll `f` (every 50 ms) until it returns true; panic with `what` after
@@ -396,6 +459,7 @@ impl Env {
             config_dir: self.root.path().join("config"),
             data_dir: self.data_dir(),
             cache_dir: self.root.path().join("cache"),
+            runtime_dir: self.runtime.clone(),
         }
     }
 

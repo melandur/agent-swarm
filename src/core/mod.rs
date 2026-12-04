@@ -19,16 +19,23 @@
 //! * [`systemd`] — the tmux server's own scope, pane OOM preferences.
 //! * [`text`] — display-width-aware truncation (CLI tables and TUI).
 //! * [`agent_deck`] — `agent-swarm import agent-deck`.
+//! * [`ssh`] — other machines over SSH (one shared connection each;
+//!   background calls never log in); [`api`] — the snapshot one machine's
+//!   agent-swarm gives another (`api snapshot`, [`api::fetch`]);
+//!   [`hosts`] — the workers that watch the other machines (one thread per
+//!   machine: connection state, snapshots, cache; no UI code).
 //! * [`model`] — [`Session`], [`Status`], [`Tool`], [`StatusSource`], [`Group`],
 //!   [`InboxItem`].
 
 pub mod agent_deck;
+pub mod api;
 pub mod config;
 pub mod db;
 pub mod death;
 pub mod error;
 pub mod gc;
 pub mod hook;
+pub mod hosts;
 pub mod identity;
 pub mod launch;
 pub mod log;
@@ -39,6 +46,7 @@ pub mod paths;
 pub mod perf;
 pub mod procscan;
 pub mod recover;
+pub mod ssh;
 pub mod status;
 pub mod systemd;
 pub mod text;
@@ -134,6 +142,11 @@ impl Context {
         c.tmux = self.tmux.clone();
         c.exe = self.exe.clone();
         Ok(c)
+    }
+
+    /// The SSH client for `[ssh]`, its sockets under the runtime dir.
+    pub fn ssh(&self) -> ssh::Ssh {
+        ssh::Ssh::new(&self.config.ssh, &self.paths.runtime_dir)
     }
 
     /// The status engine bound to this context.

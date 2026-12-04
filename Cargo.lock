@@ -15,6 +15,7 @@ dependencies = [
  "proptest",
  "ratatui",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "signal-hook",

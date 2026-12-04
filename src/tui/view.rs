@@ -8,6 +8,7 @@
 //! action's hint is left out.
 
 mod bars;
+mod hosts;
 mod keys;
 mod notify;
 mod preview;
@@ -22,7 +23,10 @@ use ratatui::widgets::{Block, BorderType, Clear, Paragraph};
 
 use crate::core::model::Status;
 use crate::core::util::format_age;
-use crate::tui::app::{App, Confirm, Dialog, ForkField, ForkForm, Mode, NewField, NewForm, Prompt};
+use crate::tui::app::{
+    App, Confirm, Dialog, ForkField, ForkForm, GroupPicker, HostId, MachineField, Mode, NewField,
+    NewForm, Prompt,
+};
 use crate::tui::input::TextInput;
 use crate::tui::keys::Cmd;
 use crate::tui::layout::{self, Areas};
@@ -240,6 +244,20 @@ const BADGES: [Status; 4] = [
     Status::Starting,
 ];
 
+/// Statuses shown as badges on machine rows: every one, the ones that want
+/// attention first.
+const HOST_BADGES: [Status; 6] = [
+    Status::Waiting,
+    Status::Error,
+    Status::Running,
+    Status::Starting,
+    Status::Idle,
+    Status::Stopped,
+];
+
+/// Cells a group or session row is indented by under a machine row.
+const HOST_INDENT: usize = 2;
+
 /// A status as glyph and word: the glyph in the status colour (bold with
 /// the word), the word in `word` (a theme style for status words: the
 /// default colour in the terminal theme, coloured words are hard to read
@@ -369,6 +387,63 @@ fn wrap(lines: &[Line<'_>], w: usize) -> Vec<Line<'static>> {
     out
 }
 
+/// `style` for a row shown from what was known before: faint, keeping
+/// bold and italic.
+fn dimmed_style(style: Style) -> Style {
+    let keep = style.add_modifier & (Modifier::BOLD | Modifier::ITALIC);
+    theme::faint().add_modifier(keep)
+}
+
+/// A machine row's text after its expander: the name, its state in words,
+/// its counts. As the width shrinks the counts go first, then the state's
+/// extras, then the state; the name stays longest.
+fn host_row_body(
+    app: &App,
+    body: &mut Spans<'_>,
+    host: &HostId,
+    link: &crate::tui::app::Link,
+    dimmed: bool,
+    counts: &Counts,
+    w: usize,
+) {
+    // (a cell stays free at the end, as on group rows and this machine's
+    // row: the counts of every row end in one column)
+    let w = w.saturating_sub(1);
+    let words = hosts::state_words(app, link, dimmed);
+    let mut right = badges(counts, &HOST_BADGES);
+    if dimmed {
+        right.spans = right
+            .spans
+            .into_iter()
+            .map(|sp| Span::styled(sp.content, dimmed_style(sp.style)))
+            .collect();
+    }
+    let name = host.label();
+    let name_w = width(name);
+    let fits = |state: usize, right: usize| {
+        name_w + 2 + state + if right > 0 { 2 + right } else { 0 } <= w
+    };
+    // The counts go first, then the state's extras, then the state.
+    let full = words.first().map_or(0, |s| s.width);
+    let (state, show_right) = if right.width > 0 && fits(full, right.width) {
+        (words.into_iter().next(), true)
+    } else {
+        (words.into_iter().find(|s| fits(s.width, 0)), false)
+    };
+    let label = truncate(name, w);
+    let mut used = width(&label);
+    body.push(label.into_owned(), theme::heading());
+    if let Some(st) = state {
+        body.push("  ", theme::text());
+        used += 2 + st.width;
+        body.extend(st);
+    }
+    if show_right {
+        body.pad(w.saturating_sub(used + right.width));
+        body.extend(right);
+    }
+}
+
 /// "2m ago" for a timestamp.
 fn ago(t: i64, now: i64) -> String {
     format!("{} ago", format_age(t, now))
@@ -405,9 +480,12 @@ fn render_list(app: &App, f: &mut Frame<'_>, a: &Areas) {
         return;
     }
     let scroll = list_scroll(app, h);
-    let headers = matches!(app.rows.first(), Some(Row::Group { .. }));
+    let hosts = matches!(app.rows.first(), Some(Row::Host { .. }));
+    // (under a machine row every session hangs off a header)
+    let headers = hosts || matches!(app.rows.first(), Some(Row::Group { .. }));
     let ctx = RowCtx {
         w,
+        hosts,
         headers,
         guide_w: match w {
             30.. => 3,
@@ -437,14 +515,15 @@ fn render_list_empty(app: &App, f: &mut Frame<'_>, inner: Rect) {
             ])
         })
     };
-    let mut msg = if !app.loaded {
+    let none = app.listed_sessions().next().is_none();
+    let mut msg = if !app.local.loaded {
         vec![Line::styled("loading…", theme::hint())]
-    } else if app.sessions.is_empty() && app.settings.scope_group.is_some() {
+    } else if none && app.settings.scope_group.is_some() {
         vec![Line::from(format!(
             "No sessions in group '{}'.",
             app.settings.scope_group.as_deref().unwrap_or("")
         ))]
-    } else if app.sessions.is_empty() {
+    } else if none {
         vec![Line::from("No sessions yet.")]
     } else {
         let mut v = vec![Line::from("Nothing matches the filter.")];
@@ -456,7 +535,7 @@ fn render_list_empty(app: &App, f: &mut Frame<'_>, inner: Rect) {
         }
         v
     };
-    if app.loaded && app.sessions.is_empty() {
+    if app.local.loaded && none {
         if let Some(l) = press_new() {
             msg.push(Line::from(""));
             msg.push(l);
@@ -478,7 +557,11 @@ fn render_list_empty(app: &App, f: &mut Frame<'_>, inner: Rect) {
 /// What every row of one frame shares.
 struct RowCtx {
     w: usize,
-    /// The list has group headers (sessions hang off them as a tree).
+    /// The list has machine rows (groups and sessions are indented under
+    /// them).
+    hosts: bool,
+    /// The list has group or machine headers (sessions hang off them as a
+    /// tree).
     headers: bool,
     /// Cells per tree level (0: no guides, the list is too narrow).
     guide_w: usize,
@@ -513,13 +596,57 @@ fn row_line<'a>(app: &'a App, row: &'a Row, selected: bool, ctx: &RowCtx) -> Lin
     let w = ctx.w;
     let mut head = Spans::default();
     head.push(" ", theme::text());
+    if ctx.hosts && !matches!(row, Row::Host { .. }) {
+        head.pad(HOST_INDENT);
+    }
     let mut body = Spans::default();
     match row {
+        Row::Host {
+            host,
+            collapsed,
+            total,
+            counts,
+        } => {
+            head.push(if *collapsed { "▸ " } else { "▾ " }, theme::expander());
+            if let Some((w_, link)) = app
+                .world(host)
+                .and_then(|x| x.link.as_ref().map(|l| (x, l)))
+            {
+                let dimmed = w_.dimmed();
+                host_row_body(
+                    app,
+                    &mut body,
+                    host,
+                    link,
+                    dimmed,
+                    counts,
+                    w.saturating_sub(head.width),
+                );
+            } else {
+                let right = badges(counts, &HOST_BADGES);
+                let fixed = head.width + 1;
+                let show_right = right.width > 0 && w >= fixed + right.width + 1 + 4;
+                let name_w = w.saturating_sub(fixed + if show_right { right.width + 1 } else { 0 });
+                let label = truncate(host.label(), name_w);
+                let mut used = width(&label);
+                body.push(label, theme::heading());
+                if *total == 0 && !show_right && name_w >= used + 14 {
+                    used += 13;
+                    body.push("  no sessions", theme::secondary());
+                }
+                body.pad(name_w.saturating_sub(used));
+                if show_right {
+                    body.push(" ", theme::text());
+                    body.extend(right);
+                }
+            }
+        }
         Row::Group {
             name,
             collapsed,
             total,
             counts,
+            ..
         } => {
             head.push(if *collapsed { "▸ " } else { "▾ " }, theme::expander());
             let right = badges(counts, &BADGES);
@@ -545,11 +672,12 @@ fn row_line<'a>(app: &'a App, row: &'a Row, selected: bool, ctx: &RowCtx) -> Lin
             }
         }
         Row::Session {
-            index,
+            host,
             depth,
             guides,
+            ..
         } => {
-            let Some(s) = app.sessions.get(*index) else {
+            let Some(s) = app.row_session(row) else {
                 return head.line();
             };
             let guide = guide_text(*depth, *guides, ctx);
@@ -564,7 +692,7 @@ fn row_line<'a>(app: &'a App, row: &'a Row, selected: bool, ctx: &RowCtx) -> Lin
             // Right column, at the row's end: pending action, archived, or
             // the tool (the title gives way to it down to a few cells).
             let mut right = Spans::default();
-            match app.pending.get(&s.id) {
+            match app.pending_of(host, &s.id) {
                 Some(p) => right.push(format!("{p}…"), theme::busy()),
                 None if s.archived_at.is_some() && w >= 22 => {
                     right.push("archived", theme::text().add_modifier(Modifier::ITALIC));
@@ -592,7 +720,7 @@ fn row_line<'a>(app: &'a App, row: &'a Row, selected: bool, ctx: &RowCtx) -> Lin
             // for it, or at least for a useful part of it.
             let room = title_w.saturating_sub(used + 2);
             if room >= 6 {
-                if let Some(d) = row_detail(app, s).filter(|d| room >= width(d).min(14)) {
+                if let Some(d) = row_detail(app, host, s).filter(|d| room >= width(d).min(14)) {
                     let d = truncate(&d, room).into_owned();
                     used += 2 + width(&d);
                     body.push("  ", theme::text());
@@ -609,6 +737,12 @@ fn row_line<'a>(app: &'a App, row: &'a Row, selected: bool, ctx: &RowCtx) -> Lin
     }
     // Pad to the full width so the selection bar reaches the edge.
     body.pad(w.saturating_sub(head.width + body.width));
+    // The rows of a machine shown from what was known before: dimmed.
+    if !matches!(row, Row::Host { .. }) && app.world(row.host()).is_some_and(|x| x.dimmed()) {
+        let dim = |sp: Span<'a>| Span::styled(sp.content, dimmed_style(sp.style));
+        head.spans = head.spans.into_iter().map(dim).collect();
+        body.spans = body.spans.into_iter().map(dim).collect();
+    }
     let mut spans = head.spans;
     if selected {
         spans.extend(
@@ -625,16 +759,16 @@ fn row_line<'a>(app: &'a App, row: &'a Row, selected: bool, ctx: &RowCtx) -> Lin
 /// Secondary words after a title: why a session waits or failed, how a
 /// stopped one died (only when that was not a clean exit), what background
 /// work keeps a session running after its turn ended.
-fn row_detail(app: &App, s: &crate::core::model::Session) -> Option<String> {
+fn row_detail(app: &App, host: &HostId, s: &crate::core::model::Session) -> Option<String> {
     match s.status {
         Status::Waiting | Status::Error => {
             if let Some(d) = &s.status_detail {
                 return Some(pretty_detail(d));
             }
-            app.last_death(s).map(|d| d.short_label())
+            app.last_death(host, s).map(|d| d.short_label())
         }
         Status::Stopped => app
-            .last_death(s)
+            .last_death(host, s)
             .filter(|d| !d.cause.is_clean())
             .map(|d| d.short_label()),
         // its turn ended; background work keeps it busy
@@ -763,7 +897,122 @@ fn render_dialog(app: &App, f: &mut Frame<'_>, area: Rect, d: &Dialog) {
             "name",
             "Enter save · Esc cancel",
         ),
+        Dialog::Groups(p) => render_picker(f, area, p),
     }
+}
+
+/// One line of the group picker: the tick, the name, its counts.
+fn picker_line(p: &GroupPicker, i: usize, w: usize) -> Line<'static> {
+    let selected = i == p.selected;
+    let mut s = Spans::default();
+    s.push(if selected { theme::MARKER } else { " " }, theme::marker());
+    s.push(" ", theme::text());
+    s.push(
+        if p.ticked(i) { "[x] " } else { "[ ] " },
+        if selected {
+            theme::key()
+        } else {
+            theme::secondary()
+        },
+    );
+    let (name, note, style) = match i.checked_sub(1).and_then(|j| p.lines.get(j)) {
+        None => (
+            "all groups, also new ones".to_string(),
+            String::new(),
+            theme::text(),
+        ),
+        Some(l) => {
+            let name = if l.name.is_empty() {
+                "(ungrouped)".to_string()
+            } else {
+                l.name.clone()
+            };
+            let note = if !l.exists {
+                "not there".to_string()
+            } else if l.archived > 0 {
+                format!("{} · {} archived", l.sessions, l.archived)
+            } else {
+                l.sessions.to_string()
+            };
+            let style = if l.name.is_empty() {
+                theme::muted()
+            } else {
+                theme::heading()
+            };
+            (name, note, style)
+        }
+    };
+    let room = w.saturating_sub(s.width);
+    let note_w = if note.is_empty() { 0 } else { width(&note) + 2 };
+    // the name survives longest
+    let name_room = room.saturating_sub(note_w).max(room.min(8));
+    s.push(truncate(&name, name_room).into_owned(), style);
+    if !note.is_empty() && s.width + note_w <= w {
+        s.push("  ", theme::text());
+        let st = if note == "not there" {
+            theme::warn()
+        } else {
+            theme::faint()
+        };
+        s.push(note, st);
+    }
+    s.line()
+}
+
+/// The group picker of another machine: which of its groups are shown.
+fn render_picker(f: &mut Frame<'_>, area: Rect, p: &GroupPicker) {
+    let w = 60u16.min(area.width);
+    let inner_w = popup_inner_width(w);
+    let error = error_lines(p.error.as_ref(), inner_w);
+    // The introduction of the picker that opened by itself, wrapped to the
+    // dialog's width, and a blank line (the dialog grows by its lines, or
+    // a narrow one would hide groups it has the room for).
+    let mut intro = Vec::new();
+    if p.auto {
+        intro.extend(wrap(
+            &[Line::styled(
+                "Choose which groups of that machine to show here:",
+                theme::secondary(),
+            )],
+            usize::from(inner_w).max(1),
+        ));
+        intro.push(Line::from(""));
+    }
+    let head = intro.len();
+    let n = p.lines.len() + 1;
+    // head, the lines, the status (or error), the keys
+    let want = head + n + error.len().max(1) + 1;
+    let rows = u16::try_from(want).unwrap_or(u16::MAX);
+    let title = format!("Groups shown of {}", p.host);
+    let t = truncate(&title, usize::from(w.saturating_sub(6))).into_owned();
+    let inner = popup_for(f, area, (w, rows), &t, Popup::Plain);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+    let iw = usize::from(inner.width);
+    let mut lines = intro;
+    // the list scrolls to keep the selected line in view
+    let fixed = lines.len() + error.len().max(1) + 1;
+    let room = usize::from(inner.height).saturating_sub(fixed).max(1);
+    let first = p
+        .selected
+        .saturating_sub(room - 1)
+        .min(n.saturating_sub(room));
+    for i in first..n.min(first + room) {
+        lines.push(picker_line(p, i, iw));
+    }
+    if !error.is_empty() {
+        lines.extend(error);
+    } else if p.busy.is_some() {
+        lines.push(Line::styled("saving…", theme::busy()));
+    } else {
+        lines.push(Line::from(""));
+    }
+    lines.push(Line::styled(
+        "Space tick · Enter save · Esc cancel",
+        theme::secondary(),
+    ));
+    f.render_widget(Paragraph::new(lines), inner);
 }
 
 /// A question with `[Y]es`/`[n]o` (the capital one is what Enter means;
@@ -780,7 +1029,7 @@ fn render_confirm(f: &mut Frame<'_>, area: Rect, c: &Confirm) {
     let rows = u16::try_from(msg.len() + 2).unwrap_or(u16::MAX);
     let kind = if matches!(
         c.kind,
-        crate::tui::app::ConfirmKind::Delete(_) | crate::tui::app::ConfirmKind::DeleteGroup(_)
+        crate::tui::app::ConfirmKind::Delete(_) | crate::tui::app::ConfirmKind::DeleteGroup(..)
     ) {
         Popup::Danger
     } else {
@@ -979,16 +1228,33 @@ fn yes_no(b: bool) -> String {
 
 fn render_new(app: &App, f: &mut Frame<'_>, area: Rect, form: &NewForm) {
     let w = form_width(area);
+    // (another machine's: said in the title, this machine's as before;
+    // the parent's title gives way to the machine)
+    let on = crate::tui::app::on_machine(&form.host);
     let title = match &form.parent {
         Some((_, p)) => format!(
-            "New child of '{}'",
-            truncate(p, usize::from(w.saturating_sub(26)))
+            "New child of '{}'{on}",
+            truncate(
+                p,
+                usize::from(w.saturating_sub(26)).saturating_sub(cells(&on))
+            )
         ),
-        None => "New session".to_string(),
+        None => format!("New session{on}"),
     };
-    let fields = NewField::ALL
+    // (the tools and accounts of the machine chosen)
+    let machine = app.choices_for(&form.host);
+    let order = form.fields();
+    let fields = order
         .iter()
         .map(|field| match field {
+            NewField::Machine => FormField::Choice(
+                "Machine",
+                match (&form.host, form.machine) {
+                    (HostId::Local, _) => format!("{} (this machine)", HostId::LOCAL_LABEL),
+                    (h, MachineField::Fixed) => format!("{h} (the parent's)"),
+                    (h, _) => h.to_string(),
+                },
+            ),
             NewField::Title => FormField::Input(
                 "Name",
                 &form.title,
@@ -998,20 +1264,16 @@ fn render_new(app: &App, f: &mut Frame<'_>, area: Rect, form: &NewForm) {
             NewField::Group => FormField::Input("Group", &form.group, "none"),
             NewField::Tool => FormField::Choice(
                 "Tool",
-                app.settings
-                    .tools
-                    .get(form.tool)
-                    .cloned()
-                    .unwrap_or_default(),
+                machine.tools.get(form.tool).cloned().unwrap_or_default(),
             ),
             NewField::Account => FormField::Choice(
                 "Account",
                 match form.account.checked_sub(1) {
-                    None => match &app.settings.default_account {
+                    None => match &machine.default_account {
                         Some(a) => format!("default ({a})"),
                         None => "default".into(),
                     },
-                    Some(i) => app.settings.accounts.get(i).cloned().unwrap_or_default(),
+                    Some(i) => machine.accounts.get(i).cloned().unwrap_or_default(),
                 },
             ),
             NewField::Start => FormField::Choice("Start", yes_no(form.start)),
@@ -1026,7 +1288,7 @@ fn render_new(app: &App, f: &mut Frame<'_>, area: Rect, form: &NewForm) {
             focus: form
                 .busy
                 .is_none()
-                .then(|| NewField::ALL.iter().position(|x| *x == form.focus))
+                .then(|| order.iter().position(|x| *x == form.focus))
                 .flatten(),
             error: form.error.as_ref(),
             busy: form.busy.map(|_| "creating…"),
@@ -1039,9 +1301,14 @@ fn render_new(app: &App, f: &mut Frame<'_>, area: Rect, form: &NewForm) {
 /// prefilled (the fork has its source's path, tool and account).
 fn render_fork(f: &mut Frame<'_>, area: Rect, form: &ForkForm) {
     let w = form_width(area);
+    // (another machine's: said in the title, this machine's as before)
+    let on = crate::tui::app::on_machine(&form.host);
     let title = format!(
-        "Fork '{}'",
-        truncate(&form.source.1, usize::from(w.saturating_sub(14)))
+        "Fork '{}'{on}",
+        truncate(
+            &form.source.1,
+            usize::from(w.saturating_sub(14)).saturating_sub(on.chars().count())
+        )
     );
     let fields = ForkField::ALL
         .iter()
@@ -1081,14 +1348,48 @@ fn error_lines(error: Option<&String>, w: u16) -> Vec<Line<'static>> {
     })
 }
 
+/// The title of a prompt about `session` of machine `host` ("Rename
+/// '<session>'"), at most `max` cells wide. This machine's is cut at its
+/// end, as it always was (cell for cell as before other machines). Another
+/// machine's says where ("… on nugget"): the session's title is shortened
+/// first, then the dialog's own words, so the quote marks and the machine
+/// show for as long as they fit (the machine is the one hint that the
+/// session is elsewhere).
+fn prompt_title(title: &str, session: &str, host: &HostId, max: usize) -> String {
+    if host.is_local() {
+        return truncate(&format!("{title} '{session}'"), max).into_owned();
+    }
+    let on = crate::tui::app::on_machine(host);
+    // (the quote marks, and a space after the dialog's words)
+    let words = if title.is_empty() {
+        0
+    } else {
+        cells(title) + 1
+    };
+    let room = max.saturating_sub(words + 2 + cells(&on));
+    let tail = format!("'{}'{on}", truncate(session, room.max(1)));
+    let head = truncate(title, max.saturating_sub(cells(&tail) + 1));
+    // (no room for the dialog's words: no space before the quote either)
+    let t = if head.is_empty() {
+        tail
+    } else {
+        format!("{head} {tail}")
+    };
+    truncate(&t, max).into_owned()
+}
+
 fn render_prompt(f: &mut Frame<'_>, area: Rect, p: &Prompt, title: &str, label: &str, hint: &str) {
     let w = 66u16.min(area.width);
     let error = error_lines(p.error.as_ref(), popup_inner_width(w));
     let extra = u16::try_from(error.len().saturating_sub(1)).unwrap_or(u16::MAX);
     // the field, the status (or the error), the keys
     let rows = 3u16.saturating_add(extra);
-    let full_title = format!("{title} '{}'", p.session_title);
-    let t = truncate(&full_title, usize::from(w.saturating_sub(6))).into_owned();
+    let t = prompt_title(
+        title,
+        &p.session_title,
+        &p.host,
+        usize::from(w.saturating_sub(6)),
+    );
     let inner = popup_for(f, area, (w, rows), &t, Popup::Plain);
     if inner.width == 0 || inner.height == 0 {
         return;

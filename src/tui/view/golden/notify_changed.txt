@@ -1,0 +1,51 @@
+# scene notify_changed (src/tui/view/tests/golden.rs)
+== 80x24
+  0 | agent-swarm  ◉ 1 ● 1 ○ 1 ✕ 1 ■ 1                               tmux ✓ · v##### |
+  1 |┏ Notifications ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓|
+  2 |┃                                                                              ┃|
+  3 |┃  SOUND  ──────────────────────────────────────────────────────────────────── ┃|
+  4 |┃   Sound when done                 bell                                       ┃|
+  5 |┃ ▶ Sound for input / errors      ◂ same as done ▸                             ┃|
+  6 |┃   Volume                          100%                                       ┃|
+  7 |┃                                                                              ┃|
+  8 |┃  POPUP  ──────────────────────────────────────────────────────────────────── ┃|
+  9 |┃   Desktop popup                   off                                        ┃|
+ 10 |┃   Popup closes after              5 s                                        ┃|
+ 11 |┃                                                                              ┃|
+ 12 |┃  NOTIFY FOR  ─────────────────────────────────────────────────────────────── ┃|
+ 13 |┃   A turn finished                 on                                         ┃|
+ 14 |┃   Input needed                    on                                         ┃|
+ 15 |┃   An error                        on                                         ┃|
+ 16 |┃   Attached session too            off                                        ┃|
+ 17 |┃                                                                              ┃|
+ 18 |┃                                                                              ┃|
+ 19 |┃  Played when a session needs input (a permission prompt, a question) or fai… ┃|
+ 20 |┃   ↑↓  move   ←→  change   ⏎  play / toggle   t  test   Esc/N  close          ┃|
+ 21 |┃                                                                              ┃|
+ 22 |┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛|
+ 23 |  ⏎  start+attach   s  start   n  new  │   /  filter      │   ?  keys   q  quit |
+-- styles
+  0 0-79 -/-+DIM
+  1 0 Blue/-  1-15 Blue/-+BOLD  16-79 Blue/-
+  2 0 Blue/-  79 Blue/-
+  3 0 Blue/-  2-8 Blue/-+BOLD+UNDERLINED  10-77 DarkGray/-  79 Blue/-
+  4 0 Blue/-  36-39 -/-+BOLD  79 Blue/-
+  5 0 Blue/-  2 Blue/-+BOLD  3-35 -/-+REVERSED  36-47 -/-+BOLD+REVERSED  48-77 -/-+REVERSED  79 Blue/-
+  6 0 Blue/-  36-39 -/-+BOLD  79 Blue/-
+  7 0 Blue/-  79 Blue/-
+  8 0 Blue/-  2-8 Blue/-+BOLD+UNDERLINED  10-77 DarkGray/-  79 Blue/-
+  9 0 Blue/-  36-38 -/-+BOLD  79 Blue/-
+ 10 0 Blue/-  36-38 -/-+DIM+ITALIC  79 Blue/-
+ 11 0 Blue/-  79 Blue/-
+ 12 0 Blue/-  2-13 Blue/-+BOLD+UNDERLINED  15-77 DarkGray/-  79 Blue/-
+ 13 0 Blue/-  36-37 -/-+BOLD  79 Blue/-
+ 14 0 Blue/-  36-37 -/-+BOLD  79 Blue/-
+ 15 0 Blue/-  36-37 -/-+BOLD  79 Blue/-
+ 16 0 Blue/-  36-38 -/-+BOLD  79 Blue/-
+ 17 0 Blue/-  79 Blue/-
+ 18 0 Blue/-  79 Blue/-
+ 19 0 Blue/-  79 Blue/-
+ 20 0 Blue/-  3-6 Blue/-+BOLD+REVERSED  14-17 Blue/-+BOLD+REVERSED  27-29 Blue/-+BOLD+REVERSED  46-48 Blue/-+BOLD+REVERSED  56-62 Blue/-+BOLD+REVERSED  79 Blue/-
+ 21 0 Blue/-  79 Blue/-
+ 22 0-79 Blue/-
+ 23 0-79 -/-+DIM

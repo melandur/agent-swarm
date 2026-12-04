@@ -7,6 +7,7 @@
 //! so every timer is testable.
 
 use std::collections::{HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -14,8 +15,10 @@ use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 
+use crate::core::api::{GroupSelection, Snapshot};
 use crate::core::config::{Config, KeyEdit, NotifyConfig, TableEdit, TableValue};
 use crate::core::death::DeathRecord;
+use crate::core::hosts::{HostCmd, HostEvent, HostEventKind};
 use crate::core::model::{Group, Session, Status};
 use crate::core::notify::NotifyEvent;
 use crate::core::recover::RecoverSummary;
@@ -25,6 +28,15 @@ use crate::tui::keys::{self, Cmd, Key, Keymap, Scope, ScreenCmd};
 use crate::tui::layout;
 use crate::tui::rows::{self, Row, RowKey};
 use crate::tui::theme::{self, Theme};
+pub use crate::tui::world::{HostId, Link, SessionKey, World};
+
+mod hosts;
+mod remote;
+pub use hosts::{
+    GroupPicker, PickerLine, REMOTE_PREVIEW_GAP, command_on, needs_terminal, parse_view,
+    unarchive_command, view_key,
+};
+pub use remote::{Choices, MachineField};
 
 /// Delay between the selection settling and the first capture.
 pub const PREVIEW_DEBOUNCE: Duration = Duration::from_millis(100);
@@ -42,6 +54,16 @@ const FLASH_ERROR: Duration = Duration::from_secs(10);
 const KEYS_PAGE: usize = 10;
 
 pub use crate::core::util::format_seconds as seconds;
+
+/// " on nugget" for another machine's session or group, nothing for this
+/// machine's: added to the texts that name one, so that with the same
+/// names on two machines the user sees which one is meant.
+pub fn on_machine(host: &HostId) -> String {
+    match host {
+        HostId::Local => String::new(),
+        h @ HostId::Remote(_) => format!(" on {h}"),
+    }
+}
 
 fn on_off(label: &str, on: bool) -> String {
     format!("{label}: {}", if on { "on" } else { "off" })
@@ -130,17 +152,13 @@ impl Settings {
             sounds: Vec::new(),
         }
     }
-
-    fn in_scope(&self, s: &Session) -> bool {
-        self.scope_group
-            .as_ref()
-            .is_none_or(|g| s.group.as_ref() == Some(g))
-    }
 }
 
 // ----- messages and effects ------------------------------------------------
 
-/// Result of one status pass, as sent by the status worker.
+/// Result of one status pass, as sent by the status worker. Its machine
+/// is the message's: [`Msg::Status`] for this one, [`Msg::Host`] for
+/// another.
 #[derive(Debug, Clone, Default)]
 pub struct StatusUpdate {
     /// `None` when the pass failed (keep showing the previous list).
@@ -165,6 +183,8 @@ pub enum PreviewError {
     Failed(String),
 }
 
+/// A capture of a session's pane. Its machine is the message's:
+/// [`Msg::Preview`] for this one, [`Msg::Host`] for another.
 #[derive(Debug, Clone)]
 pub struct PreviewUpdate {
     pub id: String,
@@ -246,10 +266,18 @@ pub enum Action {
     },
 }
 
+/// An [`Action`] for one machine: every id and group name in it is one of
+/// `host`'s. This machine's action worker runs this machine's; each other
+/// machine has an action worker of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionRequest {
     pub req: u64,
+    pub host: HostId,
     pub action: Action,
+    /// The groups of `host` shown here when the request was made (another
+    /// machine's recover stays within them); [`GroupSelection::All`] for
+    /// this machine and a machine without a link.
+    pub shown: GroupSelection,
 }
 
 /// What a successful action wants the UI to do.
@@ -264,18 +292,86 @@ pub struct ActionOk {
     pub attach: Option<String>,
 }
 
+/// Why an action failed, and whether it may have been carried out anyway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionFailed {
+    pub message: String,
+    /// The failure does not prove that nothing was done (a call cut off,
+    /// a session that may have been created before the start failed): it
+    /// must not be sent again as if it had not happened.
+    pub maybe_done: bool,
+}
+
+impl ActionFailed {
+    /// Refused or failed before anything was done.
+    pub fn not_done(message: impl Into<String>) -> Self {
+        ActionFailed {
+            message: message.into(),
+            maybe_done: false,
+        }
+    }
+
+    /// Failed, but may have been carried out (in part) all the same.
+    pub fn maybe_done(message: impl Into<String>) -> Self {
+        ActionFailed {
+            message: message.into(),
+            maybe_done: true,
+        }
+    }
+}
+
+impl std::fmt::Display for ActionFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+// (tests only: production code names the case of every failure)
+#[cfg(test)]
+impl From<&str> for ActionFailed {
+    fn from(m: &str) -> Self {
+        ActionFailed::not_done(m)
+    }
+}
+
+#[cfg(test)]
+impl From<String> for ActionFailed {
+    fn from(m: String) -> Self {
+        ActionFailed::not_done(m)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionOutcome {
     pub req: u64,
-    pub result: Result<ActionOk, String>,
+    pub result: Result<ActionOk, ActionFailed>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaptureRequest {
+    /// The machine of the session (the preview worker captures only this
+    /// machine's panes so far).
+    pub host: HostId,
     pub id: String,
     pub tmux_session: String,
     pub lines: usize,
     pub activity: i64,
+}
+
+/// A message about one machine's sessions. For this machine they come as
+/// [`Msg::Status`], [`Msg::Preview`] and [`Msg::AttachDone`]; for another
+/// one wrapped in [`Msg::Host`] with its [`HostId`].
+#[derive(Debug)]
+pub enum HostMsg {
+    Status(Box<StatusUpdate>),
+    Preview(Box<PreviewUpdate>),
+    AttachDone {
+        id: String,
+        result: Result<(), String>,
+    },
+    /// What the machine's worker ([`crate::core::hosts`]) reports: its
+    /// state, a snapshot, its cache, a failure.
+    Event(Box<HostEventKind>),
 }
 
 #[derive(Debug)]
@@ -290,6 +386,10 @@ pub enum Msg {
         id: String,
         result: Result<(), String>,
     },
+    /// A status pass, capture or attach of the machine named (another one
+    /// than this; [`HostId::Local`] is taken as this one too). Built with
+    /// [`Msg::status`], [`Msg::preview`] and [`Msg::attach_done`].
+    Host(HostId, HostMsg),
     /// A worker thread panicked or stopped.
     WorkerDied(String),
     /// A timer deadline passed (see [`App::next_deadline`]).
@@ -309,6 +409,14 @@ pub enum Msg {
         edits: Vec<TableEdit>,
         result: Result<String, String>,
     },
+    /// The result of a [`HostEffect::SaveGroups`]: where it was saved, or
+    /// why not.
+    HostGroupsSaved {
+        req: u64,
+        host: String,
+        groups: GroupSelection,
+        result: Result<String, String>,
+    },
     /// What an [`Effect::PlaySound`] or [`Effect::TestNotify`] could not
     /// do (empty: everything started).
     NotifyTried {
@@ -317,11 +425,51 @@ pub enum Msg {
     },
 }
 
+impl Msg {
+    /// A status pass of machine `host`.
+    pub fn status(host: HostId, u: StatusUpdate) -> Msg {
+        match host {
+            HostId::Local => Msg::Status(Box::new(u)),
+            host => Msg::Host(host, HostMsg::Status(Box::new(u))),
+        }
+    }
+
+    /// A capture of a pane of machine `host`.
+    pub fn preview(host: HostId, p: PreviewUpdate) -> Msg {
+        match host {
+            HostId::Local => Msg::Preview(Box::new(p)),
+            host => Msg::Host(host, HostMsg::Preview(Box::new(p))),
+        }
+    }
+
+    /// What a machine's worker reported (a machine of `[hosts]`).
+    pub fn host_event(ev: HostEvent) -> Msg {
+        Msg::Host(HostId::remote(ev.host), HostMsg::Event(Box::new(ev.kind)))
+    }
+
+    /// The end of an attach to `session`.
+    pub fn attach_done(session: SessionKey, result: Result<(), String>) -> Msg {
+        match session.host {
+            HostId::Local => Msg::AttachDone {
+                id: session.id,
+                result,
+            },
+            host => Msg::Host(
+                host,
+                HostMsg::AttachDone {
+                    id: session.id,
+                    result,
+                },
+            ),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     Quit,
-    /// Leave the TUI, attach to the session, come back.
-    Attach(String),
+    /// Leave the TUI, attach to the session (of its machine), come back.
+    Attach(SessionKey),
     Run(ActionRequest),
     Capture(CaptureRequest),
     /// Run a status pass now.
@@ -341,6 +489,25 @@ pub enum Effect {
     /// Show a test notification for this event the way the current
     /// `[notify]` says; answered with [`Msg::NotifyTried`].
     TestNotify(NotifyEvent),
+    /// Something for the other machines (only while `[hosts]` has some).
+    Host(HostEffect),
+}
+
+/// What the runtime does for the other machines.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HostEffect {
+    /// Tell machine `host`'s worker.
+    Send { host: String, cmd: HostCmd },
+    /// Save the groups shown of `host` to `[hosts.<host>] groups`, off the
+    /// UI thread; answered with [`Msg::HostGroupsSaved`].
+    SaveGroups {
+        req: u64,
+        host: String,
+        groups: GroupSelection,
+    },
+    /// Store this view state (a machine's fold and its groups' folds, see
+    /// [`view_key`]) in this machine's `meta` table, off the UI thread.
+    SaveView { key: String, value: String },
 }
 
 // ----- modes and dialogs ---------------------------------------------------
@@ -360,11 +527,15 @@ pub enum EnterAction {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfirmKind {
-    Delete(String),
-    DeleteGroup(String),
-    StartAttach(String),
-    /// Restart this many sessions (recover).
-    Recover(usize),
+    Delete(SessionKey),
+    /// A group of a machine.
+    DeleteGroup(HostId, String),
+    StartAttach(SessionKey),
+    /// Restart the sessions of these machines (recover): each machine with
+    /// the count the dialog showed for it.
+    Recover(Vec<(HostId, usize)>),
+    /// Disconnect this machine while an action on it is still running.
+    Disconnect(HostId),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -381,6 +552,8 @@ pub struct Confirm {
 /// ungrouped sessions `id` is empty, which no group name can be).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Prompt {
+    /// The machine of the session or group.
+    pub host: HostId,
     pub id: String,
     pub session_title: String,
     pub input: TextInput,
@@ -397,6 +570,9 @@ pub struct Prompt {
 /// dialog opens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NewField {
+    /// The machine the session is created on: only while there are other
+    /// machines ([`NewForm::machine`]); shown first, not in [`NewField::ALL`].
+    Machine,
     Title,
     Path,
     Group,
@@ -406,7 +582,8 @@ pub enum NewField {
 }
 
 impl NewField {
-    /// In display order (the order Tab moves through).
+    /// In display order (the order Tab moves through), without the machine
+    /// field ([`NewForm::fields`] has it when it is shown).
     pub const ALL: [NewField; 6] = [
         NewField::Title,
         NewField::Path,
@@ -415,22 +592,32 @@ impl NewField {
         NewField::Account,
         NewField::Start,
     ];
+}
 
-    fn pos(self) -> usize {
-        NewField::ALL.iter().position(|f| *f == self).unwrap_or(0)
+impl NewForm {
+    /// Its fields in display (and Tab) order: the machine field first while
+    /// it is shown.
+    pub fn fields(&self) -> Vec<NewField> {
+        let machine = (self.machine != MachineField::None).then_some(NewField::Machine);
+        machine.into_iter().chain(NewField::ALL).collect()
     }
 
-    fn next(self) -> NewField {
-        NewField::ALL[(self.pos() + 1) % NewField::ALL.len()]
-    }
-
-    fn prev(self) -> NewField {
-        NewField::ALL[(self.pos() + NewField::ALL.len() - 1) % NewField::ALL.len()]
+    /// The field `by` places after (before, when negative) the focused
+    /// one, around at the ends.
+    fn step_focus(&self, by: isize) -> NewField {
+        let fields = self.fields();
+        let n = fields.len();
+        let pos = fields.iter().position(|f| *f == self.focus).unwrap_or(0);
+        let step = by.rem_euclid(isize::try_from(n).unwrap_or(1));
+        fields[(pos + step.unsigned_abs()) % n]
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewForm {
+    /// The machine the session is created on (that of the selected row;
+    /// for a child, the parent's).
+    pub host: HostId,
     pub path: TextInput,
     pub title: TextInput,
     pub group: TextInput,
@@ -444,6 +631,13 @@ pub struct NewForm {
     pub busy: Option<u64>,
     /// Create the session as a child of this one: (id, title).
     pub parent: Option<(String, String)>,
+    /// The machine field: none without other machines (the dialog as it
+    /// always was), a choice, or fixed (a child: its parent's machine).
+    pub machine: MachineField,
+    /// The path and group proposed for `host` (when the dialog opened, or
+    /// the machine changed): a field still showing its proposal follows
+    /// the next machine chosen.
+    pub proposed: Box<(String, String)>,
 }
 
 /// A field of the fork dialog (`F`), in display (and Tab) order.
@@ -468,6 +662,8 @@ impl ForkField {
 /// prefilled (the source's path, tool and account are the fork's).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForkForm {
+    /// The machine of the session forked (the fork is made there).
+    pub host: HostId,
     /// The session forked: (id, title).
     pub source: (String, String),
     /// Prefilled with the default name; left as it is (or emptied), the
@@ -489,12 +685,15 @@ pub enum Dialog {
     Rename(Prompt),
     Move(Prompt),
     RenameGroup(Prompt),
+    /// The groups of another machine shown here.
+    Groups(GroupPicker),
 }
 
 impl Dialog {
     fn busy(&self) -> Option<u64> {
         match self {
             Dialog::Confirm(_) => None,
+            Dialog::Groups(p) => p.busy,
             Dialog::New(f) => f.busy,
             Dialog::Fork(f) => f.busy,
             Dialog::Rename(p) | Dialog::Move(p) | Dialog::RenameGroup(p) => p.busy,
@@ -504,6 +703,10 @@ impl Dialog {
     fn fail(&mut self, e: String) {
         match self {
             Dialog::Confirm(_) => {}
+            Dialog::Groups(p) => {
+                p.busy = None;
+                p.error = Some(e);
+            }
             Dialog::New(f) => {
                 f.busy = None;
                 f.error = Some(e);
@@ -714,8 +917,10 @@ pub struct Flash {
 
 #[derive(Debug, Clone)]
 struct InFlight {
+    /// The machine the action runs on.
+    host: HostId,
     label: String,
-    session: Option<String>,
+    session: Option<SessionKey>,
     quiet: bool,
     /// The group a `DeleteGroup` removes: its collapsed state is dropped
     /// once the delete succeeded (never before: a failed delete leaves the
@@ -724,6 +929,14 @@ struct InFlight {
     /// The (old, new) names of a `RenameGroup`: its collapsed state, the
     /// `-g` scope and the selection move to the new name once it succeeded.
     renamed_group: Option<(Option<String>, String)>,
+    /// How the groups shown of another machine follow once the action
+    /// succeeded (a new session in a group not shown, a renamed group, ...).
+    follow: Option<remote::Follow>,
+    /// A recover of this machine while there are others: its result names
+    /// it.
+    recover_here: bool,
+    /// A recover (of any machine): `v` leaves its machine out meanwhile.
+    recover: bool,
 }
 
 // ----- preview -------------------------------------------------------------
@@ -741,12 +954,41 @@ pub struct PreviewEntry {
 
 #[derive(Debug, Clone, Default)]
 pub struct Preview {
-    /// Session the preview shows (the selected one).
+    /// Session the preview shows (the selected one), of machine `host`.
     pub target: Option<String>,
+    /// The machine of `target`.
+    pub host: HostId,
     /// When to capture (or check whether to capture) next.
     pub due: Option<Instant>,
-    pub in_flight: Option<(String, Instant)>,
-    pub cache: HashMap<String, PreviewEntry>,
+    /// The captures in flight, at most one per machine (a slow machine
+    /// holds up only its own previews).
+    pub in_flight: HashMap<HostId, (SessionKey, Instant)>,
+    pub cache: HashMap<SessionKey, PreviewEntry>,
+    /// When another machine's session was last asked for its output (at
+    /// most once per [`REMOTE_PREVIEW_GAP`] each).
+    pub remote_asked: HashMap<SessionKey, Instant>,
+}
+
+impl Preview {
+    /// The session the preview shows.
+    pub fn target_key(&self) -> Option<SessionKey> {
+        self.target
+            .as_ref()
+            .map(|id| SessionKey::new(self.host.clone(), id.clone()))
+    }
+
+    fn set_target(&mut self, key: Option<SessionKey>) {
+        match key {
+            Some(k) => {
+                self.host = k.host;
+                self.target = Some(k.id);
+            }
+            None => {
+                self.host = HostId::Local;
+                self.target = None;
+            }
+        }
+    }
 }
 
 // ----- the app -------------------------------------------------------------
@@ -763,29 +1005,16 @@ enum Fallback {
 #[derive(Debug)]
 pub struct App {
     pub settings: Settings,
-    /// The sessions the list can show, in database order (group, creation
-    /// time): non-archived ones, plus archived ones while `show_archived`.
-    pub sessions: Vec<Session>,
-    /// Every session of the last status pass (within the group scope).
-    pub all_sessions: Vec<Session>,
+    /// This machine's world: its sessions, groups, last status pass and
+    /// fold state. Always there.
+    pub local: World,
+    /// The other machines made known with [`App::add_host`], by name. While
+    /// there is one, the list has a row per machine.
+    pub remotes: Vec<World>,
     /// Archived sessions are listed too (toggle `A`).
     pub show_archived: bool,
-    /// Newest death record per session.
-    pub deaths: HashMap<String, DeathRecord>,
-    /// What `recover` would restart (banner, key `v`).
-    pub recover: RecoverSummary,
     /// The signal that ended the TUI, if one did.
     pub exit_signal: Option<i32>,
-    pub groups: Vec<Group>,
-    pub snapshot: Option<TmuxSnapshot>,
-    pub tmux_error: Option<String>,
-    pub pass_error: Option<String>,
-    pub pass_ms: Option<f64>,
-    /// A first status pass arrived.
-    pub loaded: bool,
-    /// Collapsed groups (`None` = the ungrouped pseudo-group).
-    pub collapsed: HashSet<Option<String>>,
-    known_groups: HashSet<String>,
     pub filter: String,
     pub status_filter: Option<Status>,
     pub rows: Vec<Row>,
@@ -793,10 +1022,8 @@ pub struct App {
     pub scroll: usize,
     pub mode: Mode,
     pub flash: Option<Flash>,
-    /// Session id → action in progress ("stopping", ...).
-    pub pending: HashMap<String, String>,
     actions: HashMap<u64, InFlight>,
-    select_on_appear: Option<String>,
+    select_on_appear: Option<SessionKey>,
     pub preview: Preview,
     pub size: (u16, u16),
     /// Something visible changed; the runtime redraws and clears it.
@@ -816,6 +1043,83 @@ pub struct App {
     /// `[notify]` entries changed on the notification screen and not saved
     /// yet.
     notify_dirty: Vec<&'static str>,
+    /// Saves of another machine's groups made because an action moved a
+    /// session out of them ([`remote::Follow`]): request → (machine, the
+    /// group now shown, if one depends on it). The last selection asked
+    /// for per machine (by a follow, the picker or a quit) is in
+    /// `groups_wanted` until its save answered: every save builds on it.
+    follow_saves: HashMap<u64, (HostId, Option<String>)>,
+    groups_wanted: HashMap<HostId, (u64, GroupSelection)>,
+}
+
+/// Apply one status pass to the world of its machine. `scope` (`-g`) keeps
+/// only that group's sessions and group; `local`: a group's stored
+/// collapsed flag is taken the first time the group is seen (another
+/// machine's fold state is this machine's view, not its flag). Returns
+/// whether anything shown changed (nothing is applied otherwise, except
+/// the pass time).
+fn apply_status(
+    w: &mut World,
+    u: StatusUpdate,
+    scope: Option<&str>,
+    show_archived: bool,
+    local: bool,
+) -> bool {
+    let first = !w.loaded;
+    w.loaded = true;
+    // The pass time alone does not force a redraw: it is shown with the
+    // next frame drawn for any other reason.
+    w.pass_ms = Some(u.elapsed.as_secs_f64() * 1000.0);
+    let snapshot_changed = u.snapshot.as_ref().is_some_and(|n| {
+        w.snapshot
+            .as_ref()
+            .is_none_or(|o| o.server_running != n.server_running || o.sessions != n.sessions)
+    });
+    let sessions: Option<Vec<Session>> = u.sessions.map(|v| {
+        v.into_iter()
+            .filter(|s| scope.is_none_or(|g| s.group.as_deref() == Some(g)))
+            .collect()
+    });
+    let groups: Option<Vec<Group>> = u.groups.map(|g| {
+        g.into_iter()
+            .filter(|g| scope.is_none_or(|s| s == g.name))
+            .collect()
+    });
+    let changed = first
+        || u.error != w.pass_error
+        || u.tmux_error != w.tmux_error
+        || snapshot_changed
+        || groups.as_ref().is_some_and(|g| *g != w.groups)
+        || sessions.as_ref().is_some_and(|new| *new != w.all_sessions)
+        || u.deaths.as_ref().is_some_and(|d| *d != w.deaths)
+        || u.recover.is_some_and(|r| r != w.recover);
+    if !changed {
+        return false;
+    }
+    w.pass_error = u.error;
+    w.tmux_error = u.tmux_error;
+    if let Some(d) = u.deaths {
+        w.deaths = d;
+    }
+    if let Some(r) = u.recover {
+        w.recover = r;
+    }
+    if let Some(groups) = groups {
+        for g in &groups {
+            if w.known_groups.insert(g.name.clone()) && local && g.collapsed {
+                w.collapsed.insert(Some(g.name.clone()));
+            }
+        }
+        w.groups = groups;
+    }
+    if let Some(sessions) = sessions {
+        w.all_sessions = sessions;
+        w.refilter(show_archived);
+    }
+    if u.snapshot.is_some() {
+        w.snapshot = u.snapshot;
+    }
+    true
 }
 
 impl App {
@@ -823,20 +1127,10 @@ impl App {
         let settings_notify = settings.notify.clone();
         App {
             settings,
-            sessions: Vec::new(),
-            all_sessions: Vec::new(),
+            local: World::new(HostId::Local),
+            remotes: Vec::new(),
             show_archived: false,
-            deaths: HashMap::new(),
-            recover: RecoverSummary::default(),
             exit_signal: None,
-            groups: Vec::new(),
-            snapshot: None,
-            tmux_error: None,
-            pass_error: None,
-            pass_ms: None,
-            loaded: false,
-            collapsed: HashSet::new(),
-            known_groups: HashSet::new(),
             filter: String::new(),
             status_filter: None,
             rows: Vec::new(),
@@ -844,7 +1138,6 @@ impl App {
             scroll: 0,
             mode: Mode::Normal,
             flash: None,
-            pending: HashMap::new(),
             actions: HashMap::new(),
             select_on_appear: None,
             preview: Preview::default(),
@@ -858,6 +1151,8 @@ impl App {
             keys_dirty: Vec::new(),
             notify: settings_notify,
             notify_dirty: Vec::new(),
+            follow_saves: HashMap::new(),
+            groups_wanted: HashMap::new(),
         }
     }
 
@@ -882,6 +1177,115 @@ impl App {
         self.dirty = true;
     }
 
+    // ----- machines ----------------------------------------------------------
+
+    /// Make another machine known by its `[hosts.<name>]` name: it gets a
+    /// world of its own (empty, not loaded), listed after this machine,
+    /// among the others by name, and from now on the list has a row per
+    /// machine. Its status passes arrive as [`Msg::Host`] with its
+    /// [`HostId`] ([`Msg::status`]). Returns false, and changes nothing, for a name already
+    /// known, an empty one or `local` in any case (this machine's).
+    pub fn add_host(&mut self, name: &str) -> bool {
+        if name.is_empty() || name.eq_ignore_ascii_case(HostId::LOCAL_LABEL) {
+            return false;
+        }
+        let host = HostId::remote(name);
+        let at = match self.remotes.binary_search_by(|w| w.host.cmp(&host)) {
+            Ok(_) => return false,
+            Err(at) => at,
+        };
+        let key = self.selected_key();
+        self.remotes.insert(at, World::new(host));
+        self.rebuild(key, Fallback::Clamp);
+        true
+    }
+
+    /// Forget another machine: its world and fold state, the busy markers
+    /// of its sessions, its preview captures. Returns false when it is not
+    /// known (this machine cannot be removed).
+    pub fn remove_host(&mut self, host: &HostId) -> bool {
+        let Some(i) = self.remotes.iter().position(|w| w.host == *host) else {
+            return false;
+        };
+        let key = self.selected_key();
+        self.remotes.remove(i);
+        self.preview.cache.retain(|k, _| k.host != *host);
+        self.preview.remote_asked.retain(|k, _| k.host != *host);
+        self.preview.in_flight.remove(host);
+        if self
+            .select_on_appear
+            .as_ref()
+            .is_some_and(|k| k.host == *host)
+        {
+            self.select_on_appear = None;
+        }
+        self.rebuild(key, Fallback::Clamp);
+        true
+    }
+
+    /// Every machine's world: this machine's first, then the others by
+    /// name.
+    pub fn worlds(&self) -> impl Iterator<Item = &World> {
+        std::iter::once(&self.local).chain(self.remotes.iter())
+    }
+
+    pub fn world(&self, host: &HostId) -> Option<&World> {
+        match host {
+            HostId::Local => Some(&self.local),
+            HostId::Remote(_) => self.remotes.iter().find(|w| w.host == *host),
+        }
+    }
+
+    fn world_mut(&mut self, host: &HostId) -> Option<&mut World> {
+        match host {
+            HostId::Local => Some(&mut self.local),
+            HostId::Remote(_) => self.remotes.iter_mut().find(|w| w.host == *host),
+        }
+    }
+
+    /// The list has a row per machine (another machine than this one is
+    /// known).
+    pub fn hosts_shown(&self) -> bool {
+        !self.remotes.is_empty()
+    }
+
+    /// The sessions the list can show, of every machine.
+    pub fn listed_sessions(&self) -> impl Iterator<Item = &Session> {
+        self.worlds().flat_map(|w| w.sessions.iter())
+    }
+
+    /// Some machine of `[hosts]` is watched (its rows have a link).
+    pub fn has_machines(&self) -> bool {
+        self.worlds().any(|w| w.link.is_some())
+    }
+
+    /// Whether the keybinding screen lists `cmd`: the actions for other
+    /// machines only while there are some (without `[hosts]` the screen
+    /// stays as it was).
+    pub fn action_listed(&self, cmd: Cmd) -> bool {
+        !matches!(cmd, Cmd::Connect | Cmd::HostGroups) || self.has_machines()
+    }
+
+    /// The sessions the header counts: this machine's and those of the
+    /// connected machines ([`World::live`]); rows shown from a cache are
+    /// not counted.
+    pub fn counted_sessions(&self) -> impl Iterator<Item = &Session> {
+        self.worlds()
+            .filter(|w| w.live())
+            .flat_map(|w| w.sessions.iter())
+    }
+
+    /// This machine's clock in ms, as machine `host` has it: with that
+    /// machine's clock offset when it is applied (ages of its sessions are
+    /// shown against its own clock).
+    pub fn now_for(&self, host: &HostId) -> i64 {
+        let s = self
+            .world(host)
+            .and_then(|w| w.link.as_ref())
+            .map_or(0, Link::clock_s);
+        self.now.wall_ms.saturating_add(s.saturating_mul(1000))
+    }
+
     // ----- queries ---------------------------------------------------------
 
     pub fn areas(&self) -> layout::Areas {
@@ -900,104 +1304,158 @@ impl App {
             .filter(|h| *h > 0)
     }
 
-    pub fn session(&self, id: &str) -> Option<&Session> {
-        self.sessions.iter().find(|s| s.id == id)
+    pub fn session(&self, key: &SessionKey) -> Option<&Session> {
+        self.world(&key.host)?.session(&key.id)
     }
 
     /// How the session's current (last) launch ended, if it did.
-    pub fn last_death(&self, s: &Session) -> Option<&DeathRecord> {
-        self.deaths
-            .get(&s.id)
-            .filter(|d| d.launch_gen == s.launch_gen && !s.status.is_live())
+    pub fn last_death(&self, host: &HostId, s: &Session) -> Option<&DeathRecord> {
+        self.world(host)?.last_death(s)
     }
 
-    /// Non-archived sessions in scope (what counts and summaries show).
+    /// Non-archived sessions of every machine (what counts and summaries
+    /// show).
     pub fn active_sessions(&self) -> impl Iterator<Item = &Session> {
-        self.sessions.iter().filter(|s| s.archived_at.is_none())
+        self.listed_sessions().filter(|s| s.archived_at.is_none())
     }
 
-    /// Rebuild `sessions` from `all_sessions` for the archived toggle.
+    /// Rebuild every machine's `sessions` for the archived toggle.
     fn refilter(&mut self) {
         let show = self.show_archived;
-        self.sessions = self
-            .all_sessions
-            .iter()
-            .filter(|s| show || s.archived_at.is_none())
-            .cloned()
-            .collect();
+        self.local.refilter(show);
+        for w in &mut self.remotes {
+            w.refilter(show);
+        }
     }
 
     pub fn selected_row(&self) -> Option<&Row> {
         self.rows.get(self.selected)
     }
 
+    /// The session a row shows (`None` for headers).
+    pub fn row_session(&self, row: &Row) -> Option<&Session> {
+        match row {
+            Row::Session { host, index, .. } => self.world(host)?.sessions.get(*index),
+            Row::Host { .. } | Row::Group { .. } => None,
+        }
+    }
+
+    /// Whether the row's machine is live ([`World::live`]).
+    fn row_live(&self, row: &Row) -> bool {
+        self.world(row.host()).is_some_and(World::live)
+    }
+
     pub fn selected_session(&self) -> Option<&Session> {
-        match self.rows.get(self.selected)? {
-            Row::Session { index, .. } => self.sessions.get(*index),
-            Row::Group { .. } => None,
+        self.row_session(self.rows.get(self.selected)?)
+    }
+
+    /// The machine of the selected row.
+    pub fn selected_host(&self) -> Option<&HostId> {
+        self.selected_row().map(Row::host)
+    }
+
+    /// The selected session, by machine and id.
+    pub fn selected_session_key(&self) -> Option<SessionKey> {
+        let row = self.selected_row()?;
+        let s = self.row_session(row)?;
+        Some(SessionKey::new(row.host().clone(), s.id.clone()))
+    }
+
+    fn row_key(&self, row: &Row) -> Option<RowKey> {
+        match row {
+            Row::Host { host, .. } => Some(RowKey::Host(host.clone())),
+            Row::Group { host, name, .. } => Some(RowKey::Group(host.clone(), name.clone())),
+            Row::Session { host, .. } => self
+                .row_session(row)
+                .map(|s| RowKey::Session(SessionKey::new(host.clone(), s.id.clone()))),
+        }
+    }
+
+    fn row_is(&self, row: &Row, key: &RowKey) -> bool {
+        match (row, key) {
+            (Row::Host { host, .. }, RowKey::Host(h)) => host == h,
+            (Row::Group { host, name, .. }, RowKey::Group(h, n)) => host == h && name == n,
+            (Row::Session { host, .. }, RowKey::Session(k)) => {
+                *host == k.host && self.row_session(row).is_some_and(|s| s.id == k.id)
+            }
+            _ => false,
         }
     }
 
     fn selected_key(&self) -> Option<RowKey> {
-        self.rows.get(self.selected)?.key(&self.sessions)
+        self.row_key(self.rows.get(self.selected)?)
     }
 
     fn find(&self, key: &RowKey) -> Option<usize> {
-        self.rows
-            .iter()
-            .position(|r| r.key(&self.sessions).as_ref() == Some(key))
+        self.rows.iter().position(|r| self.row_is(r, key))
     }
 
-    pub fn pane(&self, s: &Session) -> Option<&PaneInfo> {
-        self.snapshot.as_ref()?.get(&s.tmux_session)
+    pub fn pane(&self, host: &HostId, s: &Session) -> Option<&PaneInfo> {
+        self.world(host)?.pane(s)
     }
 
     /// Whether the session's tmux session has a live pane (as of the last
-    /// status pass): the core's own predicate
+    /// status pass of its machine): the core's own predicate
     /// ([`crate::core::TmuxSnapshot::pane_live`]), not the status word.
     /// Attach needs one, start refuses one; `session show` says "running"
     /// by the same fact.
-    pub fn pane_live(&self, s: &Session) -> bool {
-        self.snapshot
-            .as_ref()
-            .is_some_and(|sn| sn.pane_live(&s.tmux_session))
+    pub fn pane_live(&self, host: &HostId, s: &Session) -> bool {
+        self.world(host).is_some_and(|w| w.pane_live(s))
     }
 
     /// Something runs, or is meant to run: a live pane, or a live status
     /// (a launch whose end the core has not recorded, e.g. one still
     /// creating its tmux session). What stop and restart act on, what
     /// start refuses and what `recover` leaves alone.
-    pub fn running(&self, s: &Session) -> bool {
-        s.status.is_live() || self.pane_live(s)
+    pub fn running(&self, host: &HostId, s: &Session) -> bool {
+        s.status.is_live() || self.pane_live(host, s)
     }
 
     /// Starting `s` is taken by the reducer (no action in flight on it)
     /// and not refused by the core (nothing running, not archived).
-    fn startable(&self, s: &Session) -> bool {
-        !self.running(s) && s.archived_at.is_none() && !self.pending.contains_key(&s.id)
+    fn startable(&self, host: &HostId, s: &Session) -> bool {
+        !self.running(host, s) && s.archived_at.is_none() && self.pending_of(host, &s.id).is_none()
     }
 
-    /// Why an action on session `id` is not taken now: one is in flight.
-    fn busy_message(&self, id: &str) -> Option<String> {
-        let p = self.pending.get(id)?;
-        Some(format!("{} is busy ({p}…)", self.title_of(id)))
+    /// What is being done to session `id` of machine `host` ("stopping",
+    /// ...), while an action on it is in flight.
+    pub fn pending_of(&self, host: &HostId, id: &str) -> Option<&String> {
+        self.world(host)?.pending.get(id)
     }
 
-    /// What Enter does on session `s`.
-    pub fn enter_action(&self, s: &Session) -> EnterAction {
-        if self.pane_live(s) {
+    /// Why an action on session `key` is not taken now: one is in flight.
+    fn busy_message(&self, key: &SessionKey) -> Option<String> {
+        let p = self.pending_of(&key.host, &key.id)?;
+        Some(format!("{} is busy ({p}…)", self.title_of(key)))
+    }
+
+    /// What Enter does on session `s` of machine `host`.
+    pub fn enter_action(&self, host: &HostId, s: &Session) -> EnterAction {
+        let world = self.world(host);
+        if let Some(w) = world.filter(|w| !w.live()) {
+            return EnterAction::Refused(self.not_connected_message(&w.host));
+        }
+        if self.pane_live(host, s) {
             return EnterAction::Attach;
         }
-        if self.startable(s) {
+        let key = SessionKey::new(host.clone(), s.id.clone());
+        if self.startable(host, s) {
             return EnterAction::StartAttach;
         }
-        EnterAction::Refused(if let Some(busy) = self.busy_message(&s.id) {
+        EnterAction::Refused(if let Some(busy) = self.busy_message(&key) {
             busy
+        } else if s.archived_at.is_some() && !host.is_local() {
+            // (archiving is not an action of the TUI: it is done there)
+            format!(
+                "{} on {host} is archived: unarchive it there to start it ({})",
+                s.title,
+                unarchive_command(host, &s.id)
+            )
         } else if s.archived_at.is_some() {
             format!(
-                "{} is archived: unarchive it to start it (agent-swarm session unarchive {})",
+                "{} is archived: unarchive it to start it ({})",
                 s.title,
-                s.short_id()
+                unarchive_command(host, &s.id)
             )
         } else {
             // A live status without a pane: its launch is still open (its
@@ -1011,13 +1469,11 @@ impl App {
 
     /// Last activity of a session: the most recent of pane activity, stored
     /// activity and status change.
-    pub fn activity_ms(&self, s: &Session) -> i64 {
-        let pane = self
-            .pane(s)
-            .filter(|p| !p.dead && p.activity > 0)
-            .map_or(0, |p| p.activity * 1000);
-        pane.max(s.last_activity_at.unwrap_or(0))
-            .max(s.status_updated_at)
+    pub fn activity_ms(&self, host: &HostId, s: &Session) -> i64 {
+        match self.world(host) {
+            Some(w) => w.activity_ms(s),
+            None => s.last_activity_at.unwrap_or(0).max(s.status_updated_at),
+        }
     }
 
     /// When the next shown age label ("5s", "3m", ...) changes its text.
@@ -1025,7 +1481,10 @@ impl App {
         let now = self.now.wall_ms;
         // Saturating: stored times come from other programs too (an
         // imported "last activity" far in the future must not overflow).
-        let next = |t: i64| -> i64 {
+        // `shift`: what that machine's clock is ahead of this one (ms); the
+        // answer is of this machine's clock.
+        let next = |t: i64, shift: i64| -> i64 {
+            let now = now.saturating_add(shift);
             let age = now.saturating_sub(t).max(0);
             let unit = if age < 60_000 {
                 1_000
@@ -1037,17 +1496,78 @@ impl App {
                 86_400_000
             };
             t.saturating_add((age / unit + 1).saturating_mul(unit))
+                .saturating_sub(shift)
         };
-        let selected = self.selected_session().map(|s| next(s.status_updated_at));
-        self.sessions
-            .iter()
-            .map(|s| next(self.activity_ms(s)))
+        let shift_of = |h: &HostId| self.now_for(h).saturating_sub(now);
+        let selected = self
+            .selected_row()
+            .map(Row::host)
+            .zip(self.selected_session())
+            .map(|(h, s)| next(s.status_updated_at, shift_of(h)));
+        // "as of 4m ago" of a machine shown from what was known before
+        let stale = self
+            .worlds()
+            .filter(|w| w.dimmed())
+            .filter_map(|w| w.link.as_ref()?.data_ms)
+            .map(|t| next(t, 0));
+        self.worlds()
+            .flat_map(|w| {
+                let shift = shift_of(&w.host);
+                w.sessions
+                    .iter()
+                    .map(move |s| next(w.activity_ms(s), shift))
+            })
             .chain(selected)
+            .chain(stale)
             .min()
     }
 
     pub fn filtering(&self) -> bool {
         !self.filter.trim().is_empty() || self.status_filter.is_some()
+    }
+
+    /// The fold the collapse key takes on a session row: its group (one
+    /// with a header), else its machine's row.
+    fn fold_of_session(&self, host: &HostId, s: &Session) -> Option<RowKey> {
+        let group = RowKey::Group(host.clone(), s.group.clone());
+        if self.find(&group).is_some() {
+            return Some(group);
+        }
+        let machine = RowKey::Host(host.clone());
+        self.find(&machine).map(|_| machine)
+    }
+
+    /// A waiting session the list does not show because its group is
+    /// collapsed or its machine folded (and that matches the text filter):
+    /// what `next_waiting` unfolds.
+    fn hidden_waiting(&self) -> Option<(SessionKey, Option<String>)> {
+        let hosts = self.hosts_shown();
+        let name = |w: &World| -> Option<String> { hosts.then(|| w.host.label().to_string()) };
+        let names: Vec<Option<String>> = self.worlds().map(name).collect();
+        let how = rows::filter_mode_on(
+            self.worlds()
+                .zip(&names)
+                .flat_map(|(w, n)| w.sessions.iter().map(move |s| (n.as_deref(), s))),
+            &self.filter,
+        );
+        self.worlds()
+            .zip(&names)
+            .filter(|(w, _)| w.live())
+            .find_map(|(w, n)| {
+                w.sessions
+                    .iter()
+                    .find(|s| {
+                        s.status == Status::Waiting
+                            && ((hosts && w.folded) || w.collapsed.contains(&s.group))
+                            && rows::matches_on(s, n.as_deref(), &self.filter, how)
+                    })
+                    .map(|s| {
+                        (
+                            SessionKey::new(w.host.clone(), s.id.clone()),
+                            s.group.clone(),
+                        )
+                    })
+            })
     }
 
     /// Whether `cmd` does something for the selected row right now: the
@@ -1060,37 +1580,74 @@ impl App {
     /// filters, the keybinding screen, quit) are always offered.
     pub fn offers(&self, cmd: Cmd) -> bool {
         let row = self.selected_row();
+        let host = row.map(Row::host);
         let s = self.selected_session();
-        let busy = s.is_some_and(|s| self.pending.contains_key(&s.id));
+        let hs = host.zip(s);
+        let busy = self
+            .selected_session_key()
+            .is_some_and(|k| self.pending_of(&k.host, &k.id).is_some());
         // Something to stop: a live status, or a live pane (start refuses
         // a live pane whatever the status says).
-        let running = s.is_some_and(|s| self.running(s));
+        let running = hs.is_some_and(|(h, s)| self.running(h, s));
         let archived = s.is_some_and(|s| s.archived_at.is_some());
-        let startable = s.is_some_and(|s| self.startable(s));
+        let startable = hs.is_some_and(|(h, s)| self.startable(h, s));
         let group = match row {
             Some(Row::Group {
                 name, collapsed, ..
             }) => Some((name, *collapsed)),
             _ => None,
         };
+        // A row that folds: a group's or a machine's.
+        let fold = match row {
+            Some(Row::Group { collapsed, .. } | Row::Host { collapsed, .. }) => Some(*collapsed),
+            _ => None,
+        };
         let folds = !self.filtering();
+        // Another machine's rows offer its actions only while they are live
+        // ([`World::live`]); otherwise connect, its groups, folding (and
+        // what does not depend on the selection).
+        let link = host
+            .and_then(|h| self.world(h))
+            .and_then(|w| w.link.as_ref());
+        let not_live = host.and_then(|h| self.world(h)).is_some_and(|w| !w.live());
+        if not_live
+            && matches!(
+                cmd,
+                Cmd::Start
+                    | Cmd::Stop
+                    | Cmd::Restart
+                    | Cmd::Ack
+                    | Cmd::Delete
+                    | Cmd::NewChild
+                    | Cmd::Move
+                    | Cmd::Rename
+                    | Cmd::Fork
+                    | Cmd::ForkOptions
+                    | Cmd::New
+            )
+        {
+            return false;
+        }
         match cmd {
             Cmd::Attach => match row {
+                // (Enter connects a machine that is not connected)
+                Some(Row::Host { .. }) => folds || link.is_some_and(Link::needs_connect),
                 Some(Row::Group { .. }) => folds,
                 // a live pane: attach; otherwise start first (asks)
-                Some(Row::Session { .. }) => {
-                    s.is_some_and(|s| !matches!(self.enter_action(s), EnterAction::Refused(_)))
-                }
+                Some(Row::Session { .. }) => hs.is_some_and(|(h, s)| {
+                    !matches!(self.enter_action(h, s), EnterAction::Refused(_))
+                }),
                 None => false,
             },
-            Cmd::ToggleGroup => folds && group.is_some(),
-            Cmd::Expand => folds && group.is_some_and(|(_, c)| c),
+            Cmd::ToggleGroup => folds && fold.is_some(),
+            Cmd::Expand => folds && fold.is_some_and(|c| c),
             Cmd::Collapse => {
                 folds
-                    && match (group, s) {
-                        (Some((_, collapsed)), _) => !collapsed,
-                        // a session folds its group (one with a header)
-                        (None, Some(s)) => self.find(&RowKey::Group(s.group.clone())).is_some(),
+                    && match (fold, hs) {
+                        (Some(collapsed), _) => !collapsed,
+                        // a session folds its group (one with a header) or
+                        // its machine
+                        (None, Some((h, s))) => self.fold_of_session(h, s).is_some(),
                         (None, None) => false,
                     }
             }
@@ -1105,9 +1662,10 @@ impl App {
                                 == Some(crate::core::hook::DETAIL_TURN_COMPLETE)
                     })
             }
-            Cmd::Delete => match group {
-                Some((name, _)) => name.is_some(),
-                None => s.is_some() && !busy,
+            Cmd::Delete => match (row, group) {
+                (_, Some((name, _))) => name.is_some(),
+                (Some(Row::Host { .. }), _) => false,
+                _ => s.is_some() && !busy,
             },
             Cmd::NewChild | Cmd::Move => s.is_some(),
             // (on the ungrouped header: put them all into a new group)
@@ -1115,23 +1673,22 @@ impl App {
             // (forking only reads the source: running or busy is fine)
             Cmd::Fork | Cmd::ForkOptions => s.is_some_and(|s| s.fork_refusal().is_none()),
             Cmd::NextWaiting => {
-                let listed = self.rows.iter().any(|r| match r {
-                    Row::Session { index, .. } => self
-                        .sessions
-                        .get(*index)
-                        .is_some_and(|s| s.status == Status::Waiting),
-                    Row::Group { .. } => false,
+                let listed = self.rows.iter().any(|r| {
+                    self.row_live(r)
+                        && self
+                            .row_session(r)
+                            .is_some_and(|s| s.status == Status::Waiting)
                 });
-                // (a hidden one is found by expanding its group, which a
-                // filter does not allow)
-                listed
-                    || (!self.filtering()
-                        && self.sessions.iter().any(|s| {
-                            s.status == Status::Waiting && self.collapsed.contains(&s.group)
-                        }))
+                // (a hidden one is found by unfolding, which a filter does
+                // not allow)
+                listed || (!self.filtering() && self.hidden_waiting().is_some())
             }
-            Cmd::Recover => self.recover.count > 0,
+            Cmd::Recover => self.recover_total() > 0,
             Cmd::ClearFilters => self.filtering(),
+            Cmd::Connect => link.is_some_and(|l| l.worker_died.is_none()),
+            Cmd::HostGroups => link.is_some_and(|l| {
+                l.worker_died.is_none() && (l.last_contact_ms.is_some() || l.data_ms.is_some())
+            }),
             Cmd::Down
             | Cmd::Up
             | Cmd::Top
@@ -1166,11 +1723,7 @@ impl App {
         take(self.flash.as_ref().map(|f| f.until));
         // While a capture is in flight its result wakes us; an expired `due`
         // must not turn the event loop into a busy loop meanwhile.
-        take(
-            self.preview
-                .due
-                .filter(|_| self.preview.in_flight.is_none()),
-        );
+        take(self.preview.due.filter(|_| !self.target_in_flight()));
         take(self.age_due.map(|due| {
             let wait = u64::try_from(due - self.now.wall_ms).unwrap_or(0);
             self.now.mono + Duration::from_millis(wait)
@@ -1178,8 +1731,9 @@ impl App {
         take(
             self.preview
                 .in_flight
-                .as_ref()
-                .map(|(_, since)| *since + PREVIEW_IN_FLIGHT_TIMEOUT),
+                .values()
+                .map(|(_, since)| *since + PREVIEW_IN_FLIGHT_TIMEOUT)
+                .min(),
         );
         d
     }
@@ -1200,22 +1754,26 @@ impl App {
                     self.preview.due = Some(now.mono + PREVIEW_DEBOUNCE);
                 }
             }
-            Msg::Status(u) => self.on_status(*u),
-            Msg::Preview(p) => self.on_preview(*p),
+            Msg::Status(u) => self.on_status(HostId::Local, *u),
+            Msg::Preview(p) => self.on_preview(HostId::Local, *p),
             Msg::ActionDone(o) => self.on_action_done(o, &mut fx),
             Msg::AttachDone { id, result } => {
-                if let Err(e) = result {
-                    let title = self.title_of(&id);
-                    self.flash(format!("attach {title} failed: {e}"), Level::Error);
-                }
-                // The pane has surely changed while we were away.
-                self.preview.cache.remove(&id);
-                if self.preview.target.as_deref() == Some(id.as_str()) {
-                    self.preview.due = Some(now.mono);
-                }
-                self.dirty = true;
-                fx.push(Effect::RefreshStatus);
+                self.on_attach_done(SessionKey::local(id), result, &mut fx);
             }
+            Msg::Host(host, m) => match m {
+                HostMsg::Status(u) => self.on_status(host, *u),
+                HostMsg::Preview(p) => self.on_preview(host, *p),
+                HostMsg::AttachDone { id, result } => {
+                    self.on_attach_done(SessionKey::new(host, id), result, &mut fx);
+                }
+                HostMsg::Event(ev) => self.on_host_event(host, *ev, &mut fx),
+            },
+            Msg::HostGroupsSaved {
+                req,
+                host,
+                groups,
+                result,
+            } => self.on_host_groups_saved(req, &host, groups, result, &mut fx),
             Msg::WorkerDied(name) => {
                 let text =
                     format!("internal error: the {name} worker stopped; restart agent-swarm");
@@ -1225,9 +1783,16 @@ impl App {
             Msg::Tick => {}
             Msg::Signal(sig) => {
                 self.exit_signal = Some(sig);
-                fx.push(Effect::Quit);
+                self.quit(&mut fx);
             }
-            Msg::Progress(text) => self.flash(text, Level::Info),
+            Msg::Progress(text) => {
+                let text = if self.recovering_here() {
+                    remote::name_recover_here(&text)
+                } else {
+                    text
+                };
+                self.flash(text, Level::Info);
+            }
             Msg::KeysSaved { edits, result } => self.on_keys_saved(&edits, result),
             Msg::NotifySaved { edits, result } => self.on_notify_saved(&edits, result),
             Msg::NotifyTried { what, problems } => self.on_notify_tried(&what, problems),
@@ -1247,6 +1812,61 @@ impl App {
         fx
     }
 
+    fn on_attach_done(
+        &mut self,
+        session: SessionKey,
+        result: Result<(), String>,
+        fx: &mut Vec<Effect>,
+    ) {
+        if let Err(e) = result {
+            let title = self.title_of(&session);
+            self.flash(format!("attach {title} failed: {e}"), Level::Error);
+        }
+        // The pane has surely changed while we were away.
+        self.preview.cache.remove(&session);
+        if self.preview.target_key().as_ref() == Some(&session) {
+            self.preview.due = Some(self.now.mono);
+        }
+        self.dirty = true;
+        fx.push(Effect::RefreshStatus);
+        self.refresh_after_attach(&session.host, fx);
+    }
+
+    /// After an attach to another machine's session (whatever its end):
+    /// ask that machine for a fresh answer, so that its list corrects
+    /// itself (a session that ended or went while the row was stale).
+    fn refresh_after_attach(&self, host: &HostId, fx: &mut Vec<Effect>) {
+        if let HostId::Remote(name) = host {
+            fx.push(Effect::Host(HostEffect::Send {
+                host: name.clone(),
+                cmd: HostCmd::Refresh,
+            }));
+        }
+    }
+
+    /// Quit: first the saves of the groups that actions still in flight
+    /// would show (their answers are never handled after a quit; effects
+    /// run in order, and the store finishes its queue at shutdown).
+    fn quit(&mut self, fx: &mut Vec<Effect>) {
+        self.quit_saves(fx);
+        fx.push(Effect::Quit);
+    }
+
+    /// The oldest action in flight on `host` (the one its worker runs
+    /// now): its label. Quiet ones (a fold stored) are left out.
+    fn running_on(&self, host: &HostId) -> Option<String> {
+        self.actions
+            .iter()
+            .filter(|(_, i)| i.host == *host && !i.quiet)
+            .min_by_key(|(r, _)| **r)
+            .map(|(_, i)| i.label.clone())
+    }
+
+    /// Attach to `session` (of its machine).
+    fn attach(&mut self, session: SessionKey, fx: &mut Vec<Effect>) {
+        fx.push(Effect::Attach(session));
+    }
+
     fn flash(&mut self, text: String, level: Level) {
         let ttl = if level == Level::Error {
             FLASH_ERROR
@@ -1261,31 +1881,42 @@ impl App {
         self.dirty = true;
     }
 
-    fn title_of(&self, id: &str) -> String {
-        self.session(id)
+    fn title_of(&self, key: &SessionKey) -> String {
+        self.session(key)
             .map(|s| s.title.clone())
-            .unwrap_or_else(|| crate::core::util::short_id(id).to_string())
+            .unwrap_or_else(|| crate::core::util::short_id(&key.id).to_string())
     }
 
     // ----- rows and selection ---------------------------------------------
 
     fn rebuild(&mut self, key: Option<RowKey>, fallback: Fallback) {
         let old = self.selected;
-        self.rows = rows::build(
-            &self.sessions,
-            &self.groups,
-            rows::View {
-                collapsed: &self.collapsed,
-                filter: &self.filter,
-                status: self.status_filter,
-                archived: self.show_archived,
-            },
-        );
+        let rows = {
+            let machines: Vec<rows::Machine<'_>> = self
+                .worlds()
+                .map(|w| rows::Machine {
+                    host: &w.host,
+                    sessions: &w.sessions,
+                    groups: &w.groups,
+                    collapsed: &w.collapsed,
+                    folded: w.folded,
+                })
+                .collect();
+            rows::build_machines(
+                &machines,
+                rows::Filters {
+                    filter: &self.filter,
+                    status: self.status_filter,
+                    archived: self.show_archived,
+                },
+            )
+        };
+        self.rows = rows;
         let last = self.rows.len().saturating_sub(1);
         let appeared = self
             .select_on_appear
             .clone()
-            .and_then(|id| self.find(&RowKey::Session(id)));
+            .and_then(|k| self.find(&RowKey::Session(k)));
         if let Some(i) = appeared {
             self.select_on_appear = None;
             self.selected = i;
@@ -1293,12 +1924,31 @@ impl App {
             self.selected = i;
         } else {
             self.selected = match fallback {
-                Fallback::Clamp => old.min(last),
+                Fallback::Clamp => self.clamp_within(old.min(last), key.as_ref()),
                 Fallback::FirstSession => self.first_session_row().unwrap_or(0),
             };
         }
         self.ensure_visible();
         self.dirty = true;
+    }
+
+    /// Where the selection goes when the selected row (`lost`) is gone and
+    /// row `i` took its index: `i`, unless that row is of another machine
+    /// and the row before it is of the lost row's machine (Enter on the
+    /// next machine's row "not connected" would start a login).
+    fn clamp_within(&self, i: usize, lost: Option<&RowKey>) -> usize {
+        let Some(host) = lost.map(|k| match k {
+            RowKey::Host(h) | RowKey::Group(h, _) => h,
+            RowKey::Session(s) => &s.host,
+        }) else {
+            return i;
+        };
+        let host_of = |i: usize| self.rows.get(i).map(Row::host);
+        if i > 0 && host_of(i).is_some_and(|h| h != host) && host_of(i - 1) == Some(host) {
+            i - 1
+        } else {
+            i
+        }
     }
 
     fn first_session_row(&self) -> Option<usize> {
@@ -1337,76 +1987,45 @@ impl App {
 
     // ----- status passes ----------------------------------------------------
 
-    fn on_status(&mut self, u: StatusUpdate) {
+    fn on_status(&mut self, host: HostId, u: StatusUpdate) {
+        // The first pass of any machine selects the first session; later
+        // ones keep the selection (also when it is another machine's row).
+        // (rows shown from a cache do not count: a cache read before this
+        // machine's first pass must not take its selection)
+        let first = !self.worlds().any(|w| w.loaded && w.live());
         let key = self.selected_key();
-        let first = !self.loaded;
-        self.loaded = true;
-        // The pass time alone does not force a redraw: it is shown with the
-        // next frame drawn for any other reason.
-        self.pass_ms = Some(u.elapsed.as_secs_f64() * 1000.0);
-        let snapshot_changed = u.snapshot.as_ref().is_some_and(|n| {
-            self.snapshot
-                .as_ref()
-                .is_none_or(|o| o.server_running != n.server_running || o.sessions != n.sessions)
-        });
-        let scope = self.settings.scope_group.clone();
-        let sessions: Option<Vec<Session>> = u.sessions.map(|v| {
-            v.into_iter()
-                .filter(|s| self.settings.in_scope(s))
-                .collect()
-        });
-        let groups: Option<Vec<Group>> = u.groups.map(|g| {
-            g.into_iter()
-                .filter(|g| scope.as_ref().is_none_or(|s| *s == g.name))
-                .collect()
-        });
-        let changed = first
-            || u.error != self.pass_error
-            || u.tmux_error != self.tmux_error
-            || snapshot_changed
-            || groups.as_ref().is_some_and(|g| *g != self.groups)
-            || sessions
-                .as_ref()
-                .is_some_and(|new| *new != self.all_sessions)
-            || u.deaths.as_ref().is_some_and(|d| *d != self.deaths)
-            || u.recover.is_some_and(|r| r != self.recover);
-        if !changed {
+        let local = host.is_local();
+        // `-g` is a view of this machine only.
+        let scope = if local {
+            self.settings.scope_group.clone()
+        } else {
+            None
+        };
+        let show_archived = self.show_archived;
+        // A machine the app does not know (never added, or removed while
+        // its pass ran): nothing to show it in.
+        let Some(w) = self.world_mut(&host) else {
+            return;
+        };
+        if !apply_status(w, u, scope.as_deref(), show_archived, local) {
             return;
         }
-        self.pass_error = u.error;
-        self.tmux_error = u.tmux_error;
-        if let Some(d) = u.deaths {
-            self.deaths = d;
+        // Captures of sessions gone from that machine go too.
+        let mut cache = std::mem::take(&mut self.preview.cache);
+        if let Some(w) = self.world(&host) {
+            let ids: HashSet<&str> = w.sessions.iter().map(|s| s.id.as_str()).collect();
+            cache.retain(|k, _| k.host != host || ids.contains(k.id.as_str()));
         }
-        if let Some(r) = u.recover {
-            self.recover = r;
-        }
-        if let Some(groups) = groups {
-            for g in &groups {
-                if self.known_groups.insert(g.name.clone()) && g.collapsed {
-                    self.collapsed.insert(Some(g.name.clone()));
-                }
-            }
-            self.groups = groups;
-        }
-        if let Some(sessions) = sessions {
-            self.all_sessions = sessions;
-            self.refilter();
-            let ids: HashSet<&str> = self.sessions.iter().map(|s| s.id.as_str()).collect();
-            self.preview.cache.retain(|id, _| ids.contains(id.as_str()));
-        }
-        if u.snapshot.is_some() {
-            self.snapshot = u.snapshot;
-        }
+        self.preview.cache = cache;
         if first {
             self.rebuild(None, Fallback::FirstSession);
         } else {
             self.rebuild(key, Fallback::Clamp);
         }
         // New pane activity for the previewed session: capture soon.
-        if self.preview.due.is_none() && self.preview.in_flight.is_none() {
-            if let Some(id) = self.preview.target.clone() {
-                if self.preview_needs_capture(&id) {
+        if self.preview.due.is_none() && !self.target_in_flight() {
+            if let Some(target) = self.preview.target_key() {
+                if self.preview_needs_capture(&target) {
                     self.preview.due = Some(self.now.mono);
                 }
             }
@@ -1415,31 +2034,35 @@ impl App {
 
     // ----- preview ----------------------------------------------------------
 
-    /// Whether the cached capture of `id` may be out of date.
-    fn preview_needs_capture(&self, id: &str) -> bool {
-        let Some(s) = self.session(id) else {
+    /// Whether the cached capture of `key` may be out of date.
+    fn preview_needs_capture(&self, key: &SessionKey) -> bool {
+        let Some(w) = self.world(&key.host) else {
+            return false;
+        };
+        let Some(s) = w.session(&key.id) else {
             return false;
         };
         let Some(lines) = self.preview_lines() else {
             return false;
         };
-        let pane = self.pane(s);
+        let pane = w.pane(s);
         if pane.is_none() && !s.status.is_live() {
             // Ended: nothing to capture, but the lines recorded when it
             // ended can be shown (fetched once per death).
-            return self.last_death(s).is_some_and(|d| {
+            return w.last_death(s).is_some_and(|d| {
                 self.preview
                     .cache
-                    .get(id)
+                    .get(key)
                     .is_none_or(|e| !e.recorded || e.captured_at_ms < d.detected_at)
             });
         }
         let activity = pane.map_or(0, |p| p.activity);
         // The activity stamp comes from the last status pass, so it lags by
         // up to one interval: a pane active in the last few seconds is
-        // assumed to still be changing.
-        let recent = activity > 0 && self.now.wall_ms - activity * 1000 < PREVIEW_ACTIVE_MS;
-        let fresh = self.preview.cache.get(id).is_some_and(|e| {
+        // assumed to still be changing. (Another machine's stamp is of its
+        // own clock.)
+        let recent = activity > 0 && self.now_for(&key.host) - activity * 1000 < PREVIEW_ACTIVE_MS;
+        let fresh = self.preview.cache.get(key).is_some_and(|e| {
             e.error.is_none()
                 && e.requested >= lines
                 && activity > 0
@@ -1452,117 +2075,200 @@ impl App {
     /// Schedule the next refresh check after a capture (or a skipped one).
     fn schedule_refresh(&mut self) {
         self.preview.due = None;
-        let Some(id) = self.preview.target.clone() else {
+        let Some(key) = self.preview.target_key() else {
             return;
         };
-        let Some(s) = self.session(&id) else {
+        let Some(w) = self.world(&key.host) else {
             return;
         };
-        let Some(p) = self.pane(s).filter(|p| !p.dead) else {
+        let Some(s) = w.session(&key.id) else {
+            return;
+        };
+        let Some(p) = w.pane(s).filter(|p| !p.dead) else {
             return;
         };
         let activity_ms = p.activity * 1000;
-        let recent = self.now.wall_ms - activity_ms < PREVIEW_ACTIVE_MS;
+        let recent = self.now_for(&key.host) - activity_ms < PREVIEW_ACTIVE_MS;
         let incomplete = self
             .preview
             .cache
-            .get(&id)
+            .get(&key)
             .is_some_and(|e| e.captured_at_ms < activity_ms + 1000);
         if recent || incomplete {
-            self.preview.due = Some(self.now.mono + PREVIEW_REFRESH);
+            let period = if key.host.is_local() {
+                PREVIEW_REFRESH
+            } else {
+                REMOTE_PREVIEW_GAP
+            };
+            self.preview.due = Some(self.now.mono + period);
         }
     }
 
     fn sync_preview(&mut self, fx: &mut Vec<Effect>) {
-        let target = self.selected_session().map(|s| s.id.clone());
+        let target = self.selected_session_key();
         if self.preview_lines().is_none() {
-            self.preview.target = target;
+            self.preview.set_target(target);
             self.preview.due = None;
             return;
         }
-        if target != self.preview.target {
-            self.preview.target = target;
+        if target != self.preview.target_key() {
+            self.preview.set_target(target);
             self.preview.due = self
                 .preview
                 .target
                 .as_ref()
                 .map(|_| self.now.mono + PREVIEW_DEBOUNCE);
         }
-        if let Some((_, since)) = &self.preview.in_flight {
-            if self.now.mono.saturating_duration_since(*since) >= PREVIEW_IN_FLIGHT_TIMEOUT {
-                self.preview.in_flight = None;
-                self.preview.due = Some(self.now.mono);
-            }
+        let now = self.now.mono;
+        let lost = self.preview.in_flight.len();
+        self.preview.in_flight.retain(|_, (_, since)| {
+            now.saturating_duration_since(*since) < PREVIEW_IN_FLIGHT_TIMEOUT
+        });
+        if self.preview.in_flight.len() != lost {
+            self.preview.due = Some(now);
         }
         let due = self.preview.due.is_some_and(|d| d <= self.now.mono);
-        if !due || self.preview.in_flight.is_some() {
+        if !due || self.target_in_flight() {
             return;
         }
         self.preview.due = None;
-        let Some(id) = self.preview.target.clone() else {
+        let Some(key) = self.preview.target_key() else {
             return;
         };
-        if !self.preview_needs_capture(&id) {
+        // Never while that machine is not connected (its cached capture,
+        // or a line saying so, is shown): the next state refreshes it.
+        if !self.world(&key.host).is_some_and(World::live) {
+            return;
+        }
+        if !self.preview_needs_capture(&key) {
             self.schedule_refresh();
             return;
         }
-        let (Some(s), Some(lines)) = (self.session(&id), self.preview_lines()) else {
+        if !key.host.is_local() {
+            // At most once per gap per session of another machine.
+            let now = self.now.mono;
+            self.preview
+                .remote_asked
+                .retain(|_, t| now.saturating_duration_since(*t) < REMOTE_PREVIEW_GAP);
+            if let Some(t) = self.preview.remote_asked.get(&key) {
+                self.preview.due = Some(*t + REMOTE_PREVIEW_GAP);
+                return;
+            }
+            self.preview.remote_asked.insert(key.clone(), now);
+        }
+        let Some(w) = self.world(&key.host) else {
             return;
         };
-        let activity = self.pane(s).map_or(0, |p| p.activity);
+        let (Some(s), Some(lines)) = (w.session(&key.id), self.preview_lines()) else {
+            return;
+        };
+        let activity = w.pane(s).map_or(0, |p| p.activity);
         fx.push(Effect::Capture(CaptureRequest {
-            id: id.clone(),
+            host: key.host.clone(),
+            id: key.id.clone(),
             tmux_session: s.tmux_session.clone(),
             lines,
             activity,
         }));
-        self.preview.in_flight = Some((id, self.now.mono));
+        let host = key.host.clone();
+        self.preview.in_flight.insert(host, (key, self.now.mono));
     }
 
-    fn on_preview(&mut self, p: PreviewUpdate) {
-        self.preview.in_flight = None;
+    /// A capture of the previewed session's machine is in flight (its
+    /// answer comes first).
+    fn target_in_flight(&self) -> bool {
+        self.preview
+            .target_key()
+            .is_some_and(|k| self.preview.in_flight.contains_key(&k.host))
+    }
+
+    fn on_preview(&mut self, host: HostId, p: PreviewUpdate) {
+        let key = SessionKey::new(host, p.id);
+        // Only the reply to the capture in flight ends it (a late one of
+        // another session, or of a machine that went away, does not).
+        if self
+            .preview
+            .in_flight
+            .get(&key.host)
+            .is_some_and(|(k, _)| *k == key)
+        {
+            self.preview.in_flight.remove(&key.host);
+        }
+        // Another machine's answer does not say whether its lines were
+        // recorded when the session ended: they were when it has no pane
+        // (an answer "not running" is as final: none were recorded; an
+        // error is asked again).
+        let recorded = p.recorded
+            || (!key.host.is_local()
+                && !matches!(p.result, Err(PreviewError::Failed(_)))
+                && self.world(&key.host).is_some_and(|w| {
+                    w.session(&key.id)
+                        .is_some_and(|s| w.pane(s).is_none_or(|pn| pn.dead))
+                }));
+        let retry = !key.host.is_local() && matches!(p.result, Err(PreviewError::Failed(_)));
         let (lines, error) = match p.result {
             Ok(l) => (l, None),
             Err(e) => (Vec::new(), Some(e)),
         };
-        let is_target = self.preview.target.as_deref() == Some(p.id.as_str());
-        self.preview.cache.insert(
-            p.id,
-            PreviewEntry {
-                lines,
-                error,
-                activity: p.activity,
-                captured_at_ms: p.captured_at_ms,
-                requested: p.lines,
-                recorded: p.recorded,
-            },
-        );
+        let target = self.preview.target_key();
+        let is_target = target.as_ref() == Some(&key);
+        let captured_at_ms = self.capture_time_there(&key.host, p.captured_at_ms);
+        // (a capture of a machine no longer known is not kept)
+        if self.world(&key.host).is_some() {
+            self.preview.cache.insert(
+                key,
+                PreviewEntry {
+                    lines,
+                    error,
+                    activity: p.activity,
+                    captured_at_ms,
+                    requested: p.lines,
+                    recorded,
+                },
+            );
+        }
         if self.preview.cache.len() > PREVIEW_CACHE_MAX {
-            let keep = self.preview.target.clone();
+            let keep = target;
             let oldest = self
                 .preview
                 .cache
                 .iter()
-                .filter(|(id, _)| Some(*id) != keep.as_ref())
+                .filter(|(k, _)| Some(*k) != keep.as_ref())
                 .min_by_key(|(_, e)| e.captured_at_ms)
-                .map(|(id, _)| id.clone());
-            if let Some(id) = oldest {
-                self.preview.cache.remove(&id);
+                .map(|(k, _)| k.clone());
+            if let Some(k) = oldest {
+                self.preview.cache.remove(&k);
             }
         }
         if is_target {
             self.dirty = true;
             self.schedule_refresh();
+            if retry && self.preview.due.is_none() {
+                // (a failed capture there: again, once a gap has passed)
+                self.preview.due = Some(self.now.mono + REMOTE_PREVIEW_GAP);
+            }
         } else if self.preview.target.is_some() && self.preview.due.is_none() {
             // The selection moved on while capturing (and has settled).
             self.preview.due = Some(self.now.mono);
         }
     }
 
+    /// A capture time taken with this machine's clock (`at_ms`), in machine
+    /// `host`'s clock (shifted by its offset when one is applied), so that
+    /// it compares with that machine's pane activity and death times.
+    fn capture_time_there(&self, host: &HostId, at_ms: i64) -> i64 {
+        let shift = self.now_for(host).saturating_sub(self.now.wall_ms);
+        at_ms.saturating_add(shift)
+    }
+
     // ----- actions ------------------------------------------------------------
 
+    /// Send `action` to the action worker for machine `host`; `pending`
+    /// (a session id of `host`, and what is being done to it) marks that
+    /// session busy until the outcome arrives.
     fn run(
         &mut self,
+        host: &HostId,
         action: Action,
         label: String,
         pending: Option<(&str, &str)>,
@@ -1579,87 +2285,197 @@ impl App {
             Action::RenameGroup { from, to } => Some((from.clone(), to.clone())),
             _ => None,
         };
+        let follow = remote::Follow::of(host, &action, |g| {
+            self.world(host).is_some_and(|w| {
+                w.all_sessions.iter().any(|s| s.group.as_deref() == Some(g))
+                    || w.link.as_ref().is_some_and(|l| {
+                        l.all_groups
+                            .iter()
+                            .any(|c| c.name == g && c.sessions + c.archived > 0)
+                    })
+            })
+        });
+        let recover = matches!(action, Action::Recover { .. });
+        let recover_here = host.is_local() && self.hosts_shown() && recover;
+        let shown = self.shown_groups(host);
+        let session = pending.map(|(id, _)| SessionKey::new(host.clone(), id));
+        // (one action worker per machine: this one waits for that one)
+        let behind = if quiet { None } else { self.running_on(host) };
+        if let Some((id, what)) = pending {
+            if let Some(w) = self.world_mut(host) {
+                w.pending.insert(id.to_string(), what.to_string());
+            }
+        }
         self.actions.insert(
             req,
             InFlight {
+                host: host.clone(),
                 label,
-                session: pending.map(|(id, _)| id.to_string()),
+                session,
                 quiet,
                 deleted_group,
                 renamed_group,
+                follow,
+                recover_here,
+                recover,
             },
         );
-        if let Some((id, what)) = pending {
-            self.pending.insert(id.to_string(), what.to_string());
+        fx.push(Effect::Run(ActionRequest {
+            req,
+            host: host.clone(),
+            action,
+            shown,
+        }));
+        if let Some(label) = behind {
+            self.flash(
+                format!("queued{} behind {label}", on_machine(host)),
+                Level::Info,
+            );
         }
-        fx.push(Effect::Run(ActionRequest { req, action }));
         self.dirty = true;
         req
     }
 
     fn on_action_done(&mut self, o: ActionOutcome, fx: &mut Vec<Effect>) {
         let info = self.actions.remove(&o.req);
-        if let Some(id) = info.as_ref().and_then(|i| i.session.as_ref()) {
-            self.pending.remove(id);
+        if let Some(key) = info.as_ref().and_then(|i| i.session.as_ref()) {
+            if let Some(w) = self.world_mut(&key.host) {
+                w.pending.remove(&key.id);
+            }
         }
         let label = info
             .as_ref()
             .map(|i| i.label.clone())
             .unwrap_or_else(|| "action".into());
         let quiet = info.as_ref().is_some_and(|i| i.quiet);
+        // Another machine: its watcher answers afresh at once, whatever the
+        // outcome (the list follows, and after an error shows the truth).
+        let remote_host = info
+            .as_ref()
+            .map(|i| i.host.clone())
+            .filter(|h| !h.is_local() && self.world(h).is_some());
+        // A failure that may have been carried out: what it would show
+        // stays shown (as at a quit), so the list its text points to can
+        // show it.
+        let failure = o.result.as_ref().err().map(|e| {
+            let note = info
+                .as_ref()
+                .filter(|_| e.maybe_done)
+                .and_then(|i| Some((i.host.clone(), i.follow.clone()?)))
+                .and_then(|(h, f)| self.follow_groups(&h, &f, false, fx));
+            match note {
+                Some(note) => format!("{e} ({note})"),
+                None => e.to_string(),
+            }
+        });
         let mut shown_in_dialog = false;
         if let Mode::Dialog(d) = &mut self.mode {
             if d.busy() == Some(o.req) {
                 match &o.result {
                     Ok(_) => self.mode = Mode::Normal,
-                    Err(e) => {
-                        d.fail(e.clone());
+                    // A new session or fork that may have been made: Enter
+                    // in a dialog still filled would make a second one
+                    // (the title taken, there it becomes `…-2`). The
+                    // others are safe to send again.
+                    Err(e) if e.maybe_done && matches!(d, Dialog::New(_) | Dialog::Fork(_)) => {
+                        self.mode = Mode::Normal;
+                    }
+                    Err(_) => {
+                        d.fail(failure.clone().unwrap_or_default());
                         shown_in_dialog = true;
                     }
                 }
             }
         }
         match o.result {
-            Ok(ok) => {
-                if let Some((from, to)) = info.as_ref().and_then(|i| i.renamed_group.clone()) {
-                    self.group_renamed(from, to);
+            Ok(mut ok) => {
+                if info.as_ref().is_some_and(|i| i.recover_here) {
+                    ok.message = ok.message.map(|m| remote::name_recover_here(&m));
                 }
-                if let Some(g) = info.and_then(|i| i.deleted_group) {
+                if let Some((h, f)) = info
+                    .as_ref()
+                    .and_then(|i| Some((i.host.clone(), i.follow.clone()?)))
+                {
+                    if let Some(note) = self.follow_groups(&h, &f, true, fx) {
+                        ok.message = Some(match ok.message.take() {
+                            Some(m) => format!("{m} ({note})"),
+                            None => note,
+                        });
+                    }
+                }
+                // The machine the action ran on; an outcome nothing asked
+                // for (or for a machine no longer known) selects and
+                // attaches nothing.
+                let host = info
+                    .as_ref()
+                    .map(|i| i.host.clone())
+                    .filter(|h| self.world(h).is_some());
+                if let (Some(h), Some((from, to))) =
+                    (&host, info.as_ref().and_then(|i| i.renamed_group.clone()))
+                {
+                    self.group_renamed(h, from, to, fx);
+                }
+                if let (Some(h), Some(g)) = (&host, info.and_then(|i| i.deleted_group)) {
                     // Gone: a group created later under the same name
                     // starts from its own stored state.
-                    self.known_groups.remove(&g);
-                    if self.collapsed.remove(&Some(g)) {
+                    let unfolded = self.world_mut(h).is_some_and(|w| {
+                        w.known_groups.remove(&g);
+                        w.collapsed.remove(&Some(g))
+                    });
+                    if unfolded {
+                        // (another machine's: stored by name, not with
+                        // the group)
+                        self.save_view(h, fx);
                         self.rebuild(self.selected_key(), Fallback::Clamp);
                     }
                 }
-                if let Some(id) = ok.select {
-                    self.select_on_appear = Some(id);
+                if let (Some(h), Some(id)) = (&host, ok.select) {
+                    self.select_on_appear = Some(SessionKey::new(h.clone(), id));
                 }
                 if let Some(m) = ok.message {
                     let level = if ok.warning { Level::Error } else { Level::Ok };
                     self.flash(m, level);
                 }
-                if let Some(id) = ok.attach {
-                    fx.push(Effect::Attach(id));
+                if let (Some(h), Some(id)) = (host, ok.attach) {
+                    // Only while the user still looks at it: a start that
+                    // finished late must not take the terminal from a
+                    // prompt, the filter or another row (what they type
+                    // would go to the agent).
+                    // Nor for a machine no longer live (disconnected or
+                    // lost meanwhile): the attach could only fail.
+                    let key = SessionKey::new(h, id);
+                    let started =
+                        format!("'{}'{} started", self.title_of(&key), on_machine(&key.host));
+                    if let Some(why) = self.not_live(&key.host) {
+                        self.flash(format!("{started}; {why}"), Level::Info);
+                    } else if self.mode == Mode::Normal
+                        && self.selected_session_key().as_ref() == Some(&key)
+                    {
+                        self.attach(key, fx);
+                    } else {
+                        self.flash(format!("{started}; Enter attaches"), Level::Info);
+                    }
                 }
             }
-            Err(e) => {
-                if !shown_in_dialog {
-                    self.flash(format!("{label} failed: {e}"), Level::Error);
+            Err(_) => {
+                if let (false, Some(text)) = (shown_in_dialog, failure) {
+                    self.flash(format!("{label} failed: {text}"), Level::Error);
                 }
             }
         }
-        if !quiet {
+        if let Some(h) = &remote_host {
+            remote::send(h, HostCmd::Refresh, fx);
+        } else if !quiet {
             fx.push(Effect::RefreshStatus);
         }
         self.dirty = true;
     }
 
-    /// The per-session busy guard: while an action on session `id` is in
+    /// The per-session busy guard: while an action on session `key` is in
     /// flight, a second one (a double key press, `s` then Enter, …) would
     /// only fail or race it. Says so and returns true in that case.
-    fn refuse_if_busy(&mut self, id: &str) -> bool {
-        let Some(text) = self.busy_message(id) else {
+    fn refuse_if_busy(&mut self, key: &SessionKey) -> bool {
+        let Some(text) = self.busy_message(key) else {
             return false;
         };
         self.flash(text, Level::Info);
@@ -1673,18 +2489,22 @@ impl App {
         ing: &str,
         fx: &mut Vec<Effect>,
     ) {
-        let Some(s) = self.selected_session() else {
+        if self.refuse_if_not_live_selected() {
+            return;
+        }
+        let (Some(key), Some(s)) = (self.selected_session_key(), self.selected_session()) else {
             self.flash("select a session first".into(), Level::Info);
             return;
         };
-        let (id, title) = (s.id.clone(), s.title.clone());
-        if self.refuse_if_busy(&id) {
+        let title = s.title.clone();
+        if self.refuse_if_busy(&key) {
             return;
         }
         self.run(
-            make(id.clone()),
+            &key.host,
+            make(key.id.clone()),
             format!("{verb} {title}"),
-            Some((&id, ing)),
+            Some((&key.id, ing)),
             fx,
         );
     }
@@ -1696,7 +2516,7 @@ impl App {
             return;
         }
         if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
-            fx.push(Effect::Quit);
+            self.quit(fx);
             return;
         }
         self.dirty = true;
@@ -1767,6 +2587,7 @@ impl App {
             Cmd::ToggleGroup => self.toggle_selected_group(fx),
             Cmd::Attach => self.enter(fx),
             Cmd::New => self.open_new(None),
+            Cmd::NewChild if self.refuse_if_not_live_selected() => {}
             Cmd::NewChild => match self.selected_session() {
                 Some(s) => {
                     let parent = (s.id.clone(), s.title.clone());
@@ -1803,7 +2624,9 @@ impl App {
                     self.rebuild(self.selected_key(), Fallback::FirstSession);
                 }
             }
-            Cmd::Quit => fx.push(Effect::Quit),
+            Cmd::Quit => self.quit(fx),
+            Cmd::Connect => self.connect_selected(fx),
+            Cmd::HostGroups => self.open_picker_selected(),
             // the filter input's actions (see key_filter)
             Cmd::FilterDown | Cmd::FilterUp | Cmd::FilterKeep | Cmd::FilterClear => {}
         }
@@ -1812,12 +2635,14 @@ impl App {
     fn toggle_archived(&mut self) {
         self.show_archived = !self.show_archived;
         let n = self
-            .all_sessions
-            .iter()
+            .worlds()
+            .flat_map(|w| w.all_sessions.iter())
             .filter(|s| s.archived_at.is_some())
             .count();
+        // (the key before the lists change: a row's index is into them)
+        let key = self.selected_key();
         self.refilter();
-        self.rebuild(self.selected_key(), Fallback::Clamp);
+        self.rebuild(key, Fallback::Clamp);
         let text = if self.show_archived {
             format!("showing archived sessions ({n})")
         } else {
@@ -1826,27 +2651,10 @@ impl App {
         self.flash(text, Level::Info);
     }
 
-    /// Key `v`: confirm, then restart what `recover` would restart.
+    /// Key `v`: confirm, then restart what `recover` would restart (on
+    /// every machine that has some).
     fn open_recover(&mut self) {
-        let n = self.recover.count;
-        if n == 0 {
-            self.flash("nothing to recover".into(), Level::Info);
-            return;
-        }
-        let what = if self.recover.after_server_exit {
-            "were running before the last server exit"
-        } else {
-            "should be running but are not"
-        };
-        self.mode = Mode::Dialog(Dialog::Confirm(Confirm {
-            kind: ConfirmKind::Recover(n),
-            title: "Recover sessions".into(),
-            message: format!(
-                "{n} session(s) {what}. Restart them one at a time (Claude resumes its \
-                 conversation)? Sessions that died within 15 s twice in a row stay stopped."
-            ),
-            default_yes: true,
-        }));
+        self.open_recover_everywhere();
     }
 
     fn cycle_status(&mut self, step: usize) {
@@ -1887,15 +2695,26 @@ impl App {
         match v.state {
             KeysState::Browse => {
                 v.notice = None;
-                let last = keys::ACTIONS.len() - 1;
+                // (over the actions listed: those for other machines only
+                // with some in `[hosts]`)
+                let shown: Vec<usize> = (0..keys::ACTIONS.len())
+                    .filter(|i| self.action_listed(keys::ACTIONS[*i].cmd))
+                    .collect();
+                let last = shown.len().saturating_sub(1);
+                let at = shown.iter().position(|i| *i >= v.selected).unwrap_or(last);
+                let mut go = |pos: usize| {
+                    if let Some(i) = shown.get(pos.min(last)) {
+                        v.selected = *i;
+                    }
+                };
                 match keys::screen_cmd(key) {
                     Some(ScreenCmd::Close) => return,
-                    Some(ScreenCmd::Up) => v.selected = v.selected.saturating_sub(1),
-                    Some(ScreenCmd::Down) => v.selected = (v.selected + 1).min(last),
-                    Some(ScreenCmd::PageUp) => v.selected = v.selected.saturating_sub(KEYS_PAGE),
-                    Some(ScreenCmd::PageDown) => v.selected = (v.selected + KEYS_PAGE).min(last),
-                    Some(ScreenCmd::Top) => v.selected = 0,
-                    Some(ScreenCmd::Bottom) => v.selected = last,
+                    Some(ScreenCmd::Up) => go(at.saturating_sub(1)),
+                    Some(ScreenCmd::Down) => go(at + 1),
+                    Some(ScreenCmd::PageUp) => go(at.saturating_sub(KEYS_PAGE)),
+                    Some(ScreenCmd::PageDown) => go(at + KEYS_PAGE),
+                    Some(ScreenCmd::Top) => go(0),
+                    Some(ScreenCmd::Bottom) => go(last),
                     Some(ScreenCmd::Set) => v.state = KeysState::Capture { add: false },
                     Some(ScreenCmd::Add) => v.state = KeysState::Capture { add: true },
                     Some(ScreenCmd::Unbind) => self.keys_unbind(&mut v, cmd, fx),
@@ -2452,7 +3271,18 @@ impl App {
 
     // ----- groups -------------------------------------------------------------
 
-    fn set_collapsed(&mut self, name: Option<String>, collapsed: bool, fx: &mut Vec<Effect>) {
+    /// Collapse or expand group `name` of machine `host`. This machine's
+    /// groups keep their state in its database; another machine's are
+    /// this machine's view, stored in this machine's `meta` table (under
+    /// that machine's own key: never shared with a group of the same name
+    /// here).
+    fn set_collapsed(
+        &mut self,
+        host: &HostId,
+        name: Option<String>,
+        collapsed: bool,
+        fx: &mut Vec<Effect>,
+    ) {
         if self.filtering() {
             self.flash(
                 "groups stay expanded while a filter is active".into(),
@@ -2460,16 +3290,25 @@ impl App {
             );
             return;
         }
-        let changed = if collapsed {
-            self.collapsed.insert(name.clone())
-        } else {
-            self.collapsed.remove(&name)
-        };
-        self.rebuild(Some(RowKey::Group(name.clone())), Fallback::Clamp);
-        if changed {
+        let changed = self.world_mut(host).is_some_and(|w| {
+            if collapsed {
+                w.collapsed.insert(name.clone())
+            } else {
+                w.collapsed.remove(&name)
+            }
+        });
+        self.rebuild(
+            Some(RowKey::Group(host.clone(), name.clone())),
+            Fallback::Clamp,
+        );
+        if changed && !host.is_local() {
+            self.save_view(host, fx);
+        }
+        if changed && host.is_local() {
             if let Some(g) = name {
                 let label = format!("save group {g}");
                 self.run(
+                    host,
                     Action::SetCollapsed {
                         group: g,
                         collapsed,
@@ -2482,18 +3321,51 @@ impl App {
         }
     }
 
+    /// Fold or unfold the row of machine `host` (this machine's in memory,
+    /// another machine's stored in this machine's `meta` table; its worker
+    /// polls slowly while folded).
+    fn set_host_folded(&mut self, host: &HostId, folded: bool, fx: &mut Vec<Effect>) {
+        if self.filtering() {
+            self.flash(
+                "machines stay expanded while a filter is active".into(),
+                Level::Info,
+            );
+            return;
+        }
+        let changed = self.world_mut(host).is_some_and(|w| {
+            let changed = w.folded != folded;
+            w.folded = folded;
+            changed
+        });
+        self.rebuild(Some(RowKey::Host(host.clone())), Fallback::Clamp);
+        if changed {
+            self.host_folded(host, folded, fx);
+        }
+    }
+
     fn collapse_selected(&mut self, fx: &mut Vec<Effect>) {
         match self.selected_row().cloned() {
             Some(Row::Group {
+                host,
                 name,
                 collapsed: false,
                 ..
-            }) => self.set_collapsed(name, true, fx),
-            Some(Row::Session { index, .. }) => {
-                let group = self.sessions.get(index).and_then(|s| s.group.clone());
-                // Only groups with a header can collapse.
-                if self.find(&RowKey::Group(group.clone())).is_some() {
-                    self.set_collapsed(group, true, fx);
+            }) => self.set_collapsed(&host, name, true, fx),
+            Some(Row::Host {
+                host,
+                collapsed: false,
+                ..
+            }) => self.set_host_folded(&host, true, fx),
+            Some(row @ Row::Session { .. }) => {
+                // Only groups with a header can collapse; without one the
+                // session folds its machine's row (when there are such).
+                let fold = self
+                    .row_session(&row)
+                    .and_then(|s| self.fold_of_session(row.host(), s));
+                match fold {
+                    Some(RowKey::Group(host, name)) => self.set_collapsed(&host, name, true, fx),
+                    Some(RowKey::Host(host)) => self.set_host_folded(&host, true, fx),
+                    _ => {}
                 }
             }
             _ => {}
@@ -2501,56 +3373,59 @@ impl App {
     }
 
     fn expand_selected(&mut self, fx: &mut Vec<Effect>) {
-        if let Some(Row::Group {
-            name,
-            collapsed: true,
-            ..
-        }) = self.selected_row().cloned()
-        {
-            self.set_collapsed(name, false, fx);
+        match self.selected_row().cloned() {
+            Some(Row::Group {
+                host,
+                name,
+                collapsed: true,
+                ..
+            }) => self.set_collapsed(&host, name, false, fx),
+            Some(Row::Host {
+                host,
+                collapsed: true,
+                ..
+            }) => self.set_host_folded(&host, false, fx),
+            _ => {}
         }
     }
 
     fn toggle_selected_group(&mut self, fx: &mut Vec<Effect>) {
-        if let Some(Row::Group {
-            name, collapsed, ..
-        }) = self.selected_row().cloned()
-        {
-            self.set_collapsed(name, !collapsed, fx);
+        match self.selected_row().cloned() {
+            Some(Row::Group {
+                host,
+                name,
+                collapsed,
+                ..
+            }) => self.set_collapsed(&host, name, !collapsed, fx),
+            Some(Row::Host {
+                host, collapsed, ..
+            }) => self.set_host_folded(&host, !collapsed, fx),
+            _ => {}
         }
     }
 
-    /// Select the next session that needs attention, expanding its group if
-    /// it is collapsed.
+    /// Select the next session that needs attention (on any machine),
+    /// unfolding its machine and expanding its group if they are folded.
     fn jump_waiting(&mut self, fx: &mut Vec<Effect>) {
         let n = self.rows.len();
         for off in 1..=n {
             let i = (self.selected + off) % n;
-            if let Row::Session { index, .. } = &self.rows[i] {
-                if self
-                    .sessions
-                    .get(*index)
+            if self.row_live(&self.rows[i])
+                && self
+                    .row_session(&self.rows[i])
                     .is_some_and(|s| s.status == Status::Waiting)
-                {
-                    self.move_to(i);
-                    return;
-                }
+            {
+                self.move_to(i);
+                return;
             }
         }
-        let how = rows::filter_mode(&self.sessions, &self.filter);
-        let hidden = self
-            .sessions
-            .iter()
-            .find(|s| {
-                s.status == Status::Waiting
-                    && self.collapsed.contains(&s.group)
-                    && rows::matches(s, &self.filter, how)
-            })
-            .map(|s| (s.id.clone(), s.group.clone()));
-        match hidden {
-            Some((id, group)) => {
-                self.set_collapsed(group, false, fx);
-                if let Some(i) = self.find(&RowKey::Session(id)) {
+        match self.hidden_waiting() {
+            Some((key, group)) => {
+                if self.hosts_shown() && self.world(&key.host).is_some_and(|w| w.folded) {
+                    self.set_host_folded(&key.host, false, fx);
+                }
+                self.set_collapsed(&key.host, group, false, fx);
+                if let Some(i) = self.find(&RowKey::Session(key)) {
                     self.move_to(i);
                 }
             }
@@ -2562,22 +3437,34 @@ impl App {
 
     fn enter(&mut self, fx: &mut Vec<Effect>) {
         match self.selected_row().cloned() {
-            Some(Row::Group { .. }) => self.toggle_selected_group(fx),
-            Some(Row::Session { index, .. }) => {
-                let Some(s) = self.sessions.get(index) else {
+            Some(Row::Host { host, .. })
+                if self
+                    .world(&host)
+                    .and_then(|w| w.link.as_ref())
+                    .is_some_and(Link::needs_connect) =>
+            {
+                self.connect(&host, fx);
+            }
+            Some(Row::Group { .. } | Row::Host { .. }) => self.toggle_selected_group(fx),
+            Some(row @ Row::Session { .. }) => {
+                let Some(s) = self.row_session(&row) else {
                     return;
                 };
+                let key = SessionKey::new(row.host().clone(), s.id.clone());
                 // By the pane, not the status word: an error reported while
                 // the process still runs is attached to (to see what went
                 // wrong); starting it would be refused (already running).
-                match self.enter_action(s) {
-                    EnterAction::Attach => fx.push(Effect::Attach(s.id.clone())),
+                match self.enter_action(&key.host, s) {
+                    EnterAction::Attach => self.attach(key, fx),
                     EnterAction::StartAttach => {
-                        let id = s.id.clone();
-                        let message =
-                            format!("'{}' is {}. Start it and attach?", s.title, s.status);
+                        let message = format!(
+                            "'{}'{} is {}. Start it and attach?",
+                            s.title,
+                            on_machine(&key.host),
+                            s.status
+                        );
                         self.mode = Mode::Dialog(Dialog::Confirm(Confirm {
-                            kind: ConfirmKind::StartAttach(id),
+                            kind: ConfirmKind::StartAttach(key),
                             title: "Start session".into(),
                             message,
                             default_yes: true,
@@ -2595,27 +3482,25 @@ impl App {
     /// The new-session dialog; with `parent` (id, title) the new session is
     /// created as that session's child.
     fn open_new(&mut self, parent: Option<(String, String)>) {
-        let sel = self.selected_session();
-        let path = sel
-            .map(|s| s.path.clone())
-            .or_else(|| self.settings.cwd.clone())
-            .unwrap_or_default();
-        let path = crate::tui::text::tilde(&path, self.settings.home.as_deref());
-        let group = match self.selected_row() {
-            Some(Row::Group { name, .. }) => name.clone(),
-            _ => sel.and_then(|s| s.group.clone()),
+        if self.refuse_if_not_live_selected() {
+            return;
         }
-        .or_else(|| self.settings.scope_group.clone());
-        let tool = self
-            .settings
-            .tools
-            .iter()
-            .position(|t| *t == self.settings.default_tool)
-            .unwrap_or(0);
+        // On the machine of the selected row (a child: its parent's).
+        let host = self.selected_host().cloned().unwrap_or_default();
+        let (path, group) = self.new_defaults(&host);
+        let tool = self.choices_for(&host).default_tool_index();
+        let machine = if !self.hosts_shown() {
+            MachineField::None
+        } else if parent.is_some() {
+            MachineField::Fixed
+        } else {
+            MachineField::Choice
+        };
         self.mode = Mode::Dialog(Dialog::New(NewForm {
+            host,
             path: TextInput::new(&path),
             title: TextInput::default(),
-            group: TextInput::new(group.as_deref().unwrap_or("")),
+            group: TextInput::new(&group),
             tool,
             account: 0,
             start: true,
@@ -2623,12 +3508,17 @@ impl App {
             error: None,
             busy: None,
             parent,
+            machine,
+            proposed: Box::new((path, group)),
         }));
     }
 
     /// The selected session if it can be forked; otherwise says why not.
-    fn fork_source(&mut self) -> Option<(String, String, Option<String>)> {
-        let Some(s) = self.selected_session() else {
+    fn fork_source(&mut self) -> Option<(SessionKey, String, Option<String>)> {
+        if self.refuse_if_not_live_selected() {
+            return None;
+        }
+        let (Some(key), Some(s)) = (self.selected_session_key(), self.selected_session()) else {
             self.flash("select the session to fork".into(), Level::Info);
             return None;
         };
@@ -2636,33 +3526,41 @@ impl App {
             self.flash(why, Level::Info);
             return None;
         }
-        Some((s.id.clone(), s.title.clone(), s.group.clone()))
+        Some((key, s.title.clone(), s.group.clone()))
     }
 
     /// `f`: fork the selected session with the defaults and start the fork
     /// (in the background); the selection moves to it once it is listed.
     fn quick_fork(&mut self, fx: &mut Vec<Effect>) {
-        let Some((id, title, _)) = self.fork_source() else {
+        let Some((key, title, _)) = self.fork_source() else {
             return;
         };
         let req = ForkRequest {
-            source: id,
+            source: key.id,
             title: None,
             group: None,
             start: true,
         };
-        self.run(Action::Fork(req), format!("fork {title}"), None, fx);
+        // (before the run: a request queued says so instead)
         self.flash(format!("forking {title}…"), Level::Info);
+        self.run(
+            &key.host,
+            Action::Fork(req),
+            format!("fork {title}"),
+            None,
+            fx,
+        );
     }
 
     /// `F`: the fork dialog, its name and group prefilled.
     fn open_fork(&mut self) {
-        let Some((id, title, group)) = self.fork_source() else {
+        let Some((key, title, group)) = self.fork_source() else {
             return;
         };
         let name = crate::core::manager::default_fork_title(&title);
         self.mode = Mode::Dialog(Dialog::Fork(ForkForm {
-            source: (id, title),
+            host: key.host,
+            source: (key.id, title),
             title: TextInput::new(&name),
             group: TextInput::new(group.as_deref().unwrap_or("")),
             start: true,
@@ -2673,51 +3571,64 @@ impl App {
     }
 
     fn open_delete(&mut self) {
-        if let Some(Row::Group { name, total, .. }) = self.selected_row() {
+        if self.refuse_if_not_live_selected() {
+            return;
+        }
+        if let Some(Row::Group {
+            host, name, total, ..
+        }) = self.selected_row()
+        {
+            let host = host.clone();
             let Some(name) = name.clone() else {
                 self.flash("select a session or a group".into(), Level::Info);
                 return;
             };
+            let on = on_machine(&host);
             let message = if *total == 0 {
-                format!("Delete the empty group '{name}'?")
+                format!("Delete the empty group '{name}'{on}?")
             } else {
                 format!(
-                    "Delete the group '{name}'? Its {total} session(s) are kept and become ungrouped."
+                    "Delete the group '{name}'{on}? Its {total} session(s) are kept and become \
+                     ungrouped."
                 )
             };
             self.mode = Mode::Dialog(Dialog::Confirm(Confirm {
-                kind: ConfirmKind::DeleteGroup(name),
+                kind: ConfirmKind::DeleteGroup(host, name),
                 title: "Delete group".into(),
                 message,
                 default_yes: true,
             }));
             return;
         }
-        let Some(s) = self.selected_session() else {
+        if let Some(Row::Host { .. }) = self.selected_row() {
+            self.flash("select a session or a group".into(), Level::Info);
+            return;
+        }
+        let (Some(key), Some(s)) = (self.selected_session_key(), self.selected_session()) else {
             self.flash("select a session first".into(), Level::Info);
             return;
         };
-        let id = s.id.clone();
         // (the delete kills a live pane whatever the status says)
+        let on = on_machine(&key.host);
         let message = if s.status.is_live() {
             format!(
-                "Delete '{}'? It is {}: its tmux session is killed and its data removed.",
+                "Delete '{}'{on}? It is {}: its tmux session is killed and its data removed.",
                 s.title, s.status
             )
-        } else if self.pane_live(s) {
+        } else if self.pane_live(&key.host, s) {
             format!(
-                "Delete '{}'? It is {} but its pane is still live: its tmux session is killed \
-                 and its data removed.",
+                "Delete '{}'{on}? It is {} but its pane is still live: its tmux session is \
+                 killed and its data removed.",
                 s.title, s.status
             )
         } else {
-            format!("Delete '{}'? Its data is removed.", s.title)
+            format!("Delete '{}'{on}? Its data is removed.", s.title)
         };
-        if self.refuse_if_busy(&id) {
+        if self.refuse_if_busy(&key) {
             return;
         }
         self.mode = Mode::Dialog(Dialog::Confirm(Confirm {
-            kind: ConfirmKind::Delete(id),
+            kind: ConfirmKind::Delete(key),
             title: "Delete session".into(),
             message,
             default_yes: true,
@@ -2725,9 +3636,14 @@ impl App {
     }
 
     fn open_rename(&mut self) {
-        if let Some(Row::Group { name, .. }) = self.selected_row() {
+        if self.refuse_if_not_live_selected() {
+            return;
+        }
+        if let Some(Row::Group { host, name, .. }) = self.selected_row() {
+            let host = host.clone();
             let name = name.clone().unwrap_or_default();
             self.mode = Mode::Dialog(Dialog::RenameGroup(Prompt {
+                host,
                 input: TextInput::new(&name),
                 session_title: if name.is_empty() {
                     "ungrouped".into()
@@ -2741,12 +3657,13 @@ impl App {
             }));
             return;
         }
-        let Some(s) = self.selected_session() else {
+        let (Some(key), Some(s)) = (self.selected_session_key(), self.selected_session()) else {
             self.flash("select a session first".into(), Level::Info);
             return;
         };
         self.mode = Mode::Dialog(Dialog::Rename(Prompt {
-            id: s.id.clone(),
+            host: key.host,
+            id: key.id,
             session_title: s.title.clone(),
             input: TextInput::new(&s.title),
             error: None,
@@ -2756,12 +3673,16 @@ impl App {
     }
 
     fn open_move(&mut self) {
-        let Some(s) = self.selected_session() else {
+        if self.refuse_if_not_live_selected() {
+            return;
+        }
+        let (Some(key), Some(s)) = (self.selected_session_key(), self.selected_session()) else {
             self.flash("select a session first".into(), Level::Info);
             return;
         };
         self.mode = Mode::Dialog(Dialog::Move(Prompt {
-            id: s.id.clone(),
+            host: key.host,
+            id: key.id,
             session_title: s.title.clone(),
             input: TextInput::new(s.group.as_deref().unwrap_or("")),
             error: None,
@@ -2785,6 +3706,7 @@ impl App {
             Dialog::Rename(p) => self.key_rename(k, p, fx),
             Dialog::Move(p) => self.key_move(k, p, fx),
             Dialog::RenameGroup(p) => self.key_rename_group(k, p, fx),
+            Dialog::Groups(p) => self.key_picker(k, p, fx),
         }
     }
 
@@ -2801,42 +3723,52 @@ impl App {
         if !yes {
             return;
         }
+        // Its machine may have gone (not live) since the dialog opened.
+        let host = match &c.kind {
+            ConfirmKind::Delete(k) | ConfirmKind::StartAttach(k) => Some(&k.host),
+            ConfirmKind::DeleteGroup(h, _) => Some(h),
+            ConfirmKind::Recover(_) | ConfirmKind::Disconnect(_) => None,
+        };
+        if let Some(h) = host.cloned() {
+            if self.refuse_if_not_live(&h) {
+                return;
+            }
+        }
         // The busy guard already ran when these dialogs opened; checked
         // again so that no path around it can queue a second action.
-        if let ConfirmKind::Delete(id) | ConfirmKind::StartAttach(id) = &c.kind {
-            if self.refuse_if_busy(id) {
+        if let ConfirmKind::Delete(key) | ConfirmKind::StartAttach(key) = &c.kind {
+            if self.refuse_if_busy(key) {
                 return;
             }
         }
         match c.kind {
-            ConfirmKind::Delete(id) => {
-                let label = format!("delete {}", self.title_of(&id));
+            ConfirmKind::Delete(key) => {
+                let label = format!("delete {}", self.title_of(&key));
                 self.run(
-                    Action::Delete(id.clone()),
+                    &key.host,
+                    Action::Delete(key.id.clone()),
                     label,
-                    Some((&id, "deleting")),
+                    Some((&key.id, "deleting")),
                     fx,
                 );
             }
-            ConfirmKind::DeleteGroup(name) => {
+            ConfirmKind::DeleteGroup(host, name) => {
                 // The collapsed state goes once the delete succeeded.
                 let label = format!("delete group {name}");
-                self.run(Action::DeleteGroup(name), label, None, fx);
+                self.run(&host, Action::DeleteGroup(name), label, None, fx);
             }
-            ConfirmKind::StartAttach(id) => {
-                let label = format!("start {}", self.title_of(&id));
+            ConfirmKind::StartAttach(key) => {
+                let label = format!("start {}", self.title_of(&key));
                 self.run(
-                    Action::StartThenAttach(id.clone()),
+                    &key.host,
+                    Action::StartThenAttach(key.id.clone()),
                     label,
-                    Some((&id, "starting")),
+                    Some((&key.id, "starting")),
                     fx,
                 );
             }
-            ConfirmKind::Recover(n) => {
-                let group = self.settings.scope_group.clone();
-                self.run(Action::Recover { group }, "recover".into(), None, fx);
-                self.flash(format!("recovering {n} session(s)…"), Level::Info);
-            }
+            ConfirmKind::Recover(counts) => self.recover_everywhere(counts, fx),
+            ConfirmKind::Disconnect(host) => self.disconnect(&host, fx),
         }
     }
 
@@ -2845,13 +3777,16 @@ impl App {
             KeyCode::Esc => return,
             KeyCode::Enter => {
                 let title = p.input.value().trim().to_string();
-                if title.is_empty() {
+                if let Some(e) = self.not_live(&p.host) {
+                    p.error = Some(e);
+                } else if title.is_empty() {
                     p.error = Some("the title must not be empty".into());
                 } else if title == p.session_title {
                     return; // unchanged: just close
                 } else {
                     let label = format!("rename {}", p.session_title);
                     let req = self.run(
+                        &p.host,
                         Action::Rename {
                             id: p.id.clone(),
                             title,
@@ -2878,7 +3813,9 @@ impl App {
             KeyCode::Esc => return,
             KeyCode::Enter => {
                 let to = p.input.value().trim().to_string();
-                if to.is_empty() {
+                if let Some(e) = self.not_live(&p.host) {
+                    p.error = Some(e);
+                } else if to.is_empty() {
                     p.error = Some("the group name must not be empty".into());
                 } else if to == p.id {
                     return; // unchanged: just close
@@ -2888,7 +3825,7 @@ impl App {
                         Some(f) => format!("rename group {f}"),
                         None => "group the ungrouped sessions".into(),
                     };
-                    let req = self.run(Action::RenameGroup { from, to }, label, None, fx);
+                    let req = self.run(&p.host, Action::RenameGroup { from, to }, label, None, fx);
                     p.busy = Some(req);
                     p.error = None;
                 }
@@ -2907,39 +3844,63 @@ impl App {
     /// the selection), follow at once rather than with the next status pass.
     /// `from: None`: the ungrouped sessions went into the new group `to`
     /// (listed last, as the next pass lists it; it starts expanded).
-    fn group_renamed(&mut self, from: Option<String>, to: String) {
+    fn group_renamed(
+        &mut self,
+        host: &HostId,
+        from: Option<String>,
+        to: String,
+        fx: &mut Vec<Effect>,
+    ) {
         let key = match self.selected_key() {
-            Some(RowKey::Group(g)) if g == from => Some(RowKey::Group(Some(to.clone()))),
+            Some(RowKey::Group(h, g)) if h == *host && g == from => {
+                Some(RowKey::Group(h, Some(to.clone())))
+            }
             k => k,
         };
-        for s in &mut self.all_sessions {
+        let show_archived = self.show_archived;
+        let Some(w) = self.world_mut(host) else {
+            return;
+        };
+        let mut refolded = false;
+        for s in &mut w.all_sessions {
             if s.group == from {
                 s.group = Some(to.clone());
             }
         }
-        self.refilter();
+        w.refilter(show_archived);
         if let Some(from) = from {
-            if self.groups.iter().any(|g| g.name == to) {
-                self.groups.retain(|g| g.name != from);
-            } else if let Some(g) = self.groups.iter_mut().find(|g| g.name == from) {
+            if w.groups.iter().any(|g| g.name == to) {
+                w.groups.retain(|g| g.name != from);
+            } else if let Some(g) = w.groups.iter_mut().find(|g| g.name == from) {
                 g.name = to.clone();
             }
-            if self.known_groups.remove(&from) {
-                self.known_groups.insert(to.clone());
+            if w.known_groups.remove(&from) {
+                w.known_groups.insert(to.clone());
             }
-            if self.collapsed.remove(&Some(from.clone())) {
-                self.collapsed.insert(Some(to.clone()));
+            if w.collapsed.remove(&Some(from.clone())) {
+                w.collapsed.insert(Some(to.clone()));
+                refolded = true;
             }
-            if self.settings.scope_group.as_deref() == Some(from.as_str()) {
+            // (`-g` is a view of this machine only)
+            if host.is_local() && self.settings.scope_group.as_deref() == Some(from.as_str()) {
                 self.settings.scope_group = Some(to);
             }
+        }
+        if refolded {
+            // (another machine's fold state is stored by name; this
+            // machine's flag is in its groups table and follows the rename)
+            self.save_view(host, fx);
         }
         self.rebuild(key, Fallback::Clamp);
     }
 
-    fn group_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.groups.iter().map(|g| g.name.clone()).collect();
-        for s in &self.sessions {
+    /// The group names of machine `host` (for completion).
+    fn group_names(&self, host: &HostId) -> Vec<String> {
+        let Some(w) = self.world(host) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = w.groups.iter().map(|g| g.name.clone()).collect();
+        for s in &w.sessions {
             if let Some(g) = &s.group {
                 if !names.contains(g) {
                     names.push(g.clone());
@@ -2953,11 +3914,15 @@ impl App {
     fn key_move(&mut self, k: KeyEvent, mut p: Prompt, fx: &mut Vec<Effect>) {
         match k.code {
             KeyCode::Esc => return,
+            KeyCode::Enter if self.not_live(&p.host).is_some() => {
+                p.error = self.not_live(&p.host);
+            }
             KeyCode::Enter => {
                 let g = p.input.value().trim().to_string();
                 let group = (!g.is_empty()).then_some(g);
                 let label = format!("move {}", p.session_title);
                 let req = self.run(
+                    &p.host,
                     Action::Move {
                         id: p.id.clone(),
                         group,
@@ -2974,7 +3939,7 @@ impl App {
                     Some((pre, i)) => (pre.clone(), Some(*i)),
                     None => (p.input.value().trim().to_string(), None),
                 };
-                let all = self.group_names();
+                let all = self.group_names(&p.host);
                 let lower = prefix.to_lowercase();
                 let matching: Vec<String> = all
                     .iter()
@@ -3006,16 +3971,20 @@ impl App {
     }
 
     fn key_new(&mut self, k: KeyEvent, mut f: NewForm, fx: &mut Vec<Effect>) {
-        let choices = |field: NewField, s: &Settings| match field {
-            NewField::Tool => s.tools.len(),
-            NewField::Account => s.accounts.len() + 1,
+        // The tools and accounts of the machine chosen.
+        let machine = self.choices_for(&f.host);
+        let choices = |field: NewField, c: &Choices| match field {
+            NewField::Tool => c.tools.len(),
+            NewField::Account => c.accounts.len() + 1,
             _ => 2,
         };
         match k.code {
             KeyCode::Esc => return,
             KeyCode::Enter => {
                 let path = f.path.value().trim().to_string();
-                if path.is_empty() {
+                if let Some(e) = self.not_live(&f.host) {
+                    f.error = Some(e);
+                } else if path.is_empty() {
                     f.error = Some("the path is required".into());
                 } else {
                     let opt = |t: &TextInput| {
@@ -3026,28 +3995,37 @@ impl App {
                         path,
                         title: opt(&f.title),
                         group: opt(&f.group),
-                        tool: self
-                            .settings
+                        tool: machine
                             .tools
                             .get(f.tool)
                             .cloned()
-                            .unwrap_or_else(|| self.settings.default_tool.clone()),
+                            .unwrap_or_else(|| machine.default_tool.clone()),
                         account: f
                             .account
                             .checked_sub(1)
-                            .and_then(|i| self.settings.accounts.get(i).cloned()),
+                            .and_then(|i| machine.accounts.get(i).cloned()),
                         start: f.start,
                         parent: f.parent.as_ref().map(|(id, _)| id.clone()),
                     };
                     let label = "create session".to_string();
-                    let id = self.run(Action::Add(req), label, None, fx);
+                    let id = self.run(&f.host, Action::Add(req), label, None, fx);
                     f.busy = Some(id);
                     f.error = None;
                 }
             }
-            KeyCode::Tab | KeyCode::Down => f.focus = f.focus.next(),
-            KeyCode::BackTab | KeyCode::Up => f.focus = f.focus.prev(),
+            KeyCode::Tab | KeyCode::Down => f.focus = f.step_focus(1),
+            KeyCode::BackTab | KeyCode::Up => f.focus = f.step_focus(-1),
             code => match f.focus {
+                NewField::Machine => {
+                    let step = match code {
+                        KeyCode::Right | KeyCode::Char(' ' | 'l') => 1,
+                        KeyCode::Left | KeyCode::Char('h') => -1,
+                        _ => 0,
+                    };
+                    if step != 0 {
+                        self.step_machine(&mut f, step);
+                    }
+                }
                 NewField::Path | NewField::Title | NewField::Group => {
                     let input = match f.focus {
                         NewField::Path => &mut f.path,
@@ -3059,7 +4037,7 @@ impl App {
                     }
                 }
                 field @ (NewField::Tool | NewField::Account | NewField::Start) => {
-                    let n = choices(field, &self.settings).max(1);
+                    let n = choices(field, &machine).max(1);
                     let step = match code {
                         KeyCode::Right | KeyCode::Char(' ' | 'l') => 1,
                         KeyCode::Left | KeyCode::Char('h') => n - 1,
@@ -3083,6 +4061,9 @@ impl App {
     fn key_fork(&mut self, k: KeyEvent, mut f: ForkForm, fx: &mut Vec<Effect>) {
         match k.code {
             KeyCode::Esc => return,
+            KeyCode::Enter if self.not_live(&f.host).is_some() => {
+                f.error = self.not_live(&f.host);
+            }
             KeyCode::Enter => {
                 // The prefilled (or an empty) name is the default: the core
                 // makes it unique in the group. A name typed is the user's:
@@ -3098,7 +4079,7 @@ impl App {
                     start: f.start,
                 };
                 let label = format!("fork {}", f.source.1);
-                f.busy = Some(self.run(Action::Fork(req), label, None, fx));
+                f.busy = Some(self.run(&f.host, Action::Fork(req), label, None, fx));
                 f.error = None;
             }
             KeyCode::Tab | KeyCode::Down => f.focus = f.focus.step(1),
@@ -3125,6 +4106,24 @@ impl App {
             },
         }
         self.mode = Mode::Dialog(Dialog::Fork(f));
+    }
+}
+
+/// `app.sessions`, `app.groups`, `app.pending`, ... are this machine's,
+/// as they were before there were other machines: the [`App`] derefs to
+/// its local [`World`]. Code that deals with every machine uses
+/// [`App::worlds`] and [`App::world`].
+impl Deref for App {
+    type Target = World;
+
+    fn deref(&self) -> &World {
+        &self.local
+    }
+}
+
+impl DerefMut for App {
+    fn deref_mut(&mut self) -> &mut World {
+        &mut self.local
     }
 }
 

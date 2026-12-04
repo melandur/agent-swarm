@@ -1,0 +1,63 @@
+# scene preview_archived (src/tui/view/tests/golden.rs)
+== 120x30
+  0 | ● ● ○ agent-swarm  ◉ 1 waiting · ● 1 running · ○ 1 idle · ✕ 1 error · ■ 1 stopped         pass 2.3ms · tmux ✓ · v##### |
+  1 |  All 5   ◉ 1   ● 1   ○ 1   ✕ 1   ■ 1    +archived                                                                      |
+  2 | SESSIONS 5 ────────────────────────────────────┬─ PREVIEW ─────────────────────────────────────────────────────────────|
+  3 | ▾ (ungrouped) (1)                          ✕ 1 │ docs  ■ stopped                                    claude   personal  |
+  4 | └─ ✕ 日本語のタイトルはとても長いです…  claude │                                                                       |
+  5 | ▾ work (3)                             ◉ 1 ● 1 │ Status        ■ stopped · 1m ago · archived 1s ago                    |
+  6 | ├─ ● api                                claude │ Path          /work/docs                                              |
+  7 | │  └─ ◉ api-tests  turn complete        claude │ Group         personal                                                |
+  8 | └─ ○ a really long session title that … claude │ Tool          claude                                                  |
+  9 | ▾ personal (1)                                 │ Account       default                                                 |
+ 10 | └─ ■ docs                             archived │ Session       a5 · tmux as-a5                                         |
+ 11 |                                                │ Output ────────────────────────────────────────────────────────────── |
+ 12 |                                                │  ■  Archived                                                          |
+ 13 |                                                │                                                                       |
+ 14 |                                                │  It cannot be started until it is unarchived:                         |
+ 15 |                                                │  agent-swarm session unarchive a5                                     |
+ 16 |                                                │                                                                       |
+ 17 |                                                │                                                                       |
+ 18 |                                                │                                                                       |
+ 19 |                                                │                                                                       |
+ 20 |                                                │                                                                       |
+ 21 |                                                │                                                                       |
+ 22 |                                                │                                                                       |
+ 23 |                                                │                                                                       |
+ 24 |                                                │                                                                       |
+ 25 |                                                │                                                                       |
+ 26 |                                                │                                                                       |
+ 27 |                                                │                                                                       |
+ 28 |────────────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────|
+ 29 |  n  new   c  child   R  rename   m  move   d  delete  │   /  filter   ⇥  status   w  waiting     │   ?  keys   q  quit |
+-- styles
+  0 1 Green/-  3 Yellow/-  7-17 Blue/-+BOLD  20-22 Yellow/-  31-33 DarkGray/-  34-36 Green/-  45-47 DarkGray/-  56-58 DarkGray/-  59-61 Red/-  68-73 DarkGray/-  91-100 -/-+DIM  101-103 DarkGray/-  109 Green/-  110-112 DarkGray/-  113-118 -/-+DIM
+  1 1-7 -/-+BOLD+REVERSED  10-13 Yellow/-  16-19 Green/-  28-31 Red/-  34-37 DarkGray/-  41-49 -/-+ITALIC
+  2 1-8 Blue/-+BOLD  12-50 DarkGray/-  51-57 Blue/-+BOLD  59-119 DarkGray/-
+  3 1-2 Blue/-+BOLD  3-13 Blue/-+BOLD+ITALIC  44-46 Red/-  48 DarkGray/-  50-53 Blue/-+BOLD  56 DarkGray/-  57-64 -/-+DIM  100-107 Magenta/-+REVERSED  109-118 Cyan/-+REVERSED
+  4 1-3 DarkGray/-  4 Red/-+BOLD  6 -/-+UNDERLINED  8 -/-+UNDERLINED  10 -/-+UNDERLINED  12 -/-+UNDERLINED  14 -/-+UNDERLINED  16 -/-+UNDERLINED  18 -/-+UNDERLINED  20 -/-+UNDERLINED  22 -/-+UNDERLINED  24 -/-+UNDERLINED  26 -/-+UNDERLINED  28 -/-+UNDERLINED  30 -/-+UNDERLINED  32 -/-+UNDERLINED  34 -/-+UNDERLINED  36 -/-+UNDERLINED  38 -/-+UNDERLINED  41-46 Magenta/-  48 DarkGray/-
+  5 1-6 Blue/-+BOLD  40-42 Yellow/-  44-46 Green/-  48 DarkGray/-  64 DarkGray/-  73-75 DarkGray/-  76-81 -/-+DIM  82-84 DarkGray/-  85-99 -/-+DIM
+  6 1-3 DarkGray/-  4 Green/-  6-8 -/-+BOLD  41-46 Magenta/-  48 DarkGray/-
+  7 1-6 DarkGray/-  7 Yellow/-+BOLD  9-17 -/-+BOLD  20-32 -/-+DIM  41-46 Magenta/-  48 DarkGray/-
+  8 1-3 DarkGray/-  41-46 Magenta/-  48 DarkGray/-  64-69 Magenta/-
+  9 1-10 Blue/-+BOLD  48 DarkGray/-  64-70 -/-+DIM+ITALIC
+ 10 1-4 DarkGray/-  6-9 -/-+BOLD+ITALIC+REVERSED  10-38 -/-+REVERSED  39-46 -/-+ITALIC+REVERSED  47 -/-+REVERSED  48 DarkGray/-  66-68 DarkGray/-
+ 11 48 DarkGray/-  50-55 -/-+BOLD  57-118 DarkGray/-
+ 12 48 DarkGray/-  51 DarkGray/-  54-61 -/-+BOLD
+ 13 48 DarkGray/-
+ 14 48 DarkGray/-
+ 15 48 DarkGray/-  50-82 -/-+BOLD
+ 16 48 DarkGray/-
+ 17 48 DarkGray/-
+ 18 48 DarkGray/-
+ 19 48 DarkGray/-
+ 20 48 DarkGray/-
+ 21 48 DarkGray/-
+ 22 48 DarkGray/-
+ 23 48 DarkGray/-
+ 24 48 DarkGray/-
+ 25 48 DarkGray/-
+ 26 48 DarkGray/-
+ 27 48 DarkGray/-
+ 28 0-119 DarkGray/-
+ 29 1-3 Blue/-+BOLD+REVERSED  10-12 Blue/-+BOLD+REVERSED  21-23 Blue/-+BOLD+REVERSED  33-35 Blue/-+BOLD+REVERSED  43-45 Blue/-+BOLD+REVERSED  53-57 DarkGray/-  58-60 Blue/-+BOLD+REVERSED  70-72 Blue/-+BOLD+REVERSED  82-84 Blue/-+BOLD+REVERSED  96-100 DarkGray/-  101-103 Blue/-+BOLD+REVERSED  104-108 -/-+DIM  111-113 Blue/-+BOLD+REVERSED  114-118 -/-+DIM

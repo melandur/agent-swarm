@@ -1,0 +1,159 @@
+# scene keys (src/tui/view/tests/golden.rs)
+== 120x40
+  0 | ● ● ○ agent-swarm  ◉ 1 waiting · ● 1 running · ○ 1 idle · ✕ 1 error · ■ 1 stopped         pass 2.3ms · tmux ✓ · v##### |
+  1 |  All 5   ◉ 1  ┏ Key bindings ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓               |
+  2 | SESSIONS 5 ───┃  MAIN SCREEN  ──────────────────────────────────────────────────────────────────────── ┃───────────────|
+  3 | ▾ (ungrouped) ┃ ▶ Move down                      j ↓ ^n                                          down  ┃       claude  |
+  4 | └─ ✕ 日本語の ┃   Move up                        k ↑ ^p                                            up  ┃               |
+  5 | ▾ work (3)    ┃   Go to the top                  g Home                                           top  ┃               |
+  6 | ├─ ● api      ┃   Go to the bottom               G End                                         bottom  ┃ に長い        |
+  7 | │  └─ ◉ api-te┃   Page down                      PgDn                                       page_down  ┃               |
+  8 | └─ ○ a really ┃   Page up                        PgUp                                         page_up  ┃               |
+  9 | ▾ personal (1)┃   Half a page down               ^d                                    half_page_down  ┃               |
+ 10 | └─ ■ docs     ┃   Half a page up                 ^u                                      half_page_up  ┃               |
+ 11 |               ┃   Collapse group                 h ←                                         collapse  ┃               |
+ 12 |               ┃   Expand group                   l →                                           expand  ┃               |
+ 13 |               ┃   Toggle group                   Space                                   toggle_group  ┃               |
+ 14 |               ┃   Attach (fold a group)          ⏎                                             attach  ┃               |
+ 15 |               ┃   New session                    n                                                new  ┃               |
+ 16 |               ┃   New child session              c                                          new_child  ┃────────────── |
+ 17 |               ┃   Fork session                   f                                               fork  ┃               |
+ 18 |               ┃   Fork with options              F                                       fork_options  ┃               |
+ 19 |               ┃   Start                          s                                              start  ┃               |
+ 20 |               ┃   Stop                           x                                               stop  ┃               |
+ 21 |               ┃   Restart                        r                                            restart  ┃               |
+ 22 |               ┃   Delete session or group        d Del                                         delete  ┃               |
+ 23 |               ┃   Rename session or group        R                                             rename  ┃               |
+ 24 |               ┃   Move to a group                m                                               move  ┃               |
+ 25 |               ┃   Acknowledge a finished turn    a                                                ack  ┃               |
+ 26 |               ┃   Next waiting session           w                                       next_waiting  ┃               |
+ 27 |               ┃   Recover sessions               v                                            recover  ┃               |
+ 28 |               ┃   Show / hide archived           A                                    toggle_archived  ┃               |
+ 29 |               ┃   Filter                         /                                             filter  ┃               |
+ 30 |               ┃   Next status filter             ⇥                                        next_status  ┃               |
+ 31 |               ┃   Previous status filter         ⇧⇥                                       prev_status  ┃               |
+ 32 |               ┃   Clear filters                  Esc                                    clear_filters  ┃               |
+ 33 |               ┃   Key bindings (this screen)     ?                                               keys  ┃               |
+ 34 |               ┃   Notifications and sounds       N                                             notify  ┃               |
+ 35 |               ┃                                                                                        ┃               |
+ 36 |               ┃  Press a key to bind it to 'Move down'.  Detach from an attached session with C-q ([t… ┃               |
+ 37 |               ┃   ↑↓  move   ⏎  set   ⇥  add   ⌫  unbind   Del  reset   ^r  reset all   Esc/?  close   ┃               |
+ 38 |───────────────┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛───────────────|
+ 39 |  ⏎  start+attach   s  start   n  new   d  delete  │   /  filter   ⇥  status   w  waiting         │   ?  keys   q  quit |
+-- styles
+  0 0-119 -/-+DIM
+  1 0-14 -/-+DIM  15 Blue/-  16-29 Blue/-+BOLD  30-104 Blue/-  105-119 -/-+DIM
+  2 0-14 -/-+DIM  15 Blue/-  17-29 Blue/-+BOLD+UNDERLINED  31-102 DarkGray/-  104 Blue/-  105-119 -/-+DIM
+  3 0-14 -/-+DIM  15 Blue/-  17 Blue/-+BOLD  18-49 -/-+REVERSED  50 -/-+BOLD+REVERSED  51 -/-+REVERSED  52 -/-+BOLD+REVERSED  53 -/-+REVERSED  54-55 -/-+BOLD+REVERSED  56-102 -/-+REVERSED  104 Blue/-  105-119 -/-+DIM
+  4 0-6 -/-+DIM  8 -/-+DIM  10 -/-+DIM  12 -/-+DIM  14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  52 Blue/-+BOLD  54-55 Blue/-+BOLD  100-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+  5 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  52-55 Blue/-+BOLD  99-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+  6 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  52-54 Blue/-+BOLD  96-101 -/-+DIM  104 Blue/-  105-106 -/-+DIM  108 -/-+DIM  110 -/-+DIM  112-119 -/-+DIM
+  7 0-14 -/-+DIM  15 Blue/-  50-53 Blue/-+BOLD  93-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+  8 0-14 -/-+DIM  15 Blue/-  50-53 Blue/-+BOLD  95-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+  9 0-14 -/-+DIM  15 Blue/-  50-51 Blue/-+BOLD  88-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 10 0-14 -/-+DIM  15 Blue/-  50-51 Blue/-+BOLD  90-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 11 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  52 Blue/-+BOLD  94-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 12 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  52 Blue/-+BOLD  96-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 13 0-14 -/-+DIM  15 Blue/-  50-54 Blue/-+BOLD  90-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 14 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  96-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 15 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  99-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 16 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  93-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 17 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  98-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 18 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  90-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 19 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  97-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 20 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  98-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 21 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  95-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 22 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  52-54 Blue/-+BOLD  96-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 23 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  96-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 24 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  98-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 25 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  99-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 26 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  90-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 27 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  95-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 28 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  87-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 29 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  96-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 30 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  91-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 31 0-14 -/-+DIM  15 Blue/-  50-51 Blue/-+BOLD  91-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 32 0-14 -/-+DIM  15 Blue/-  50-52 Blue/-+BOLD  89-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 33 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  98-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 34 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  96-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 35 0-14 -/-+DIM  15 Blue/-  104 Blue/-  105-119 -/-+DIM
+ 36 0-14 -/-+DIM  15 Blue/-  18-55 -/-+BOLD  56-102 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 37 0-14 -/-+DIM  15 Blue/-  18-21 Blue/-+BOLD+REVERSED  29-31 Blue/-+BOLD+REVERSED  38-40 Blue/-+BOLD+REVERSED  47-49 Blue/-+BOLD+REVERSED  59-63 Blue/-+BOLD+REVERSED  72-75 Blue/-+BOLD+REVERSED  88-94 Blue/-+BOLD+REVERSED  104 Blue/-  105-119 -/-+DIM
+ 38 0-14 -/-+DIM  15-104 Blue/-  105-119 -/-+DIM
+ 39 0-119 -/-+DIM
+== 80x24
+  0 | agent-swarm  ◉ 1 ● 1 ○ 1 ✕ 1 ■ 1                               tmux ✓ · v##### |
+  1 |┏ Key bindings ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓|
+  2 |┃  MAIN SCREEN  ────────────────────────────────────────────────────────────── ┃|
+  3 |┃ ▶ Move down                      j ↓ ^n                                down  ┃|
+  4 |┃   Move up                        k ↑ ^p                                  up  ┃|
+  5 |┃   Go to the top                  g Home                                 top  ┃|
+  6 |┃   Go to the bottom               G End                               bottom  ┃|
+  7 |┃   Page down                      PgDn                             page_down  ┃|
+  8 |┃   Page up                        PgUp                               page_up  ┃|
+  9 |┃   Half a page down               ^d                          half_page_down  ┃|
+ 10 |┃   Half a page up                 ^u                            half_page_up  ┃|
+ 11 |┃   Collapse group                 h ←                               collapse  ┃|
+ 12 |┃   Expand group                   l →                                 expand  ┃|
+ 13 |┃   Toggle group                   Space                         toggle_group  ┃|
+ 14 |┃   Attach (fold a group)          ⏎                                   attach  ┃|
+ 15 |┃   New session                    n                                      new  ┃|
+ 16 |┃   New child session              c                                new_child  ┃|
+ 17 |┃   Fork session                   f                                     fork  ┃|
+ 18 |┃   Fork with options              F                             fork_options  ┃|
+ 19 |┃                                                                              ┃|
+ 20 |┃  Press a key to bind it to 'Move down'.  Detach from an attached session wi… ┃|
+ 21 |┃   ↑↓  move   ⏎  set   ⇥  add   ⌫  unbind   Del  reset   ^r  reset all   Esc… ┃|
+ 22 |┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛|
+ 23 |  ⏎  start+attach   s  start   n  new  │   /  filter      │   ?  keys   q  quit |
+-- styles
+  0 0-79 -/-+DIM
+  1 0 Blue/-  1-14 Blue/-+BOLD  15-79 Blue/-
+  2 0 Blue/-  2-14 Blue/-+BOLD+UNDERLINED  16-77 DarkGray/-  79 Blue/-
+  3 0 Blue/-  2 Blue/-+BOLD  3-34 -/-+REVERSED  35 -/-+BOLD+REVERSED  36 -/-+REVERSED  37 -/-+BOLD+REVERSED  38 -/-+REVERSED  39-40 -/-+BOLD+REVERSED  41-77 -/-+REVERSED  79 Blue/-
+  4 0 Blue/-  35 Blue/-+BOLD  37 Blue/-+BOLD  39-40 Blue/-+BOLD  75-76 -/-+DIM  79 Blue/-
+  5 0 Blue/-  35 Blue/-+BOLD  37-40 Blue/-+BOLD  74-76 -/-+DIM  79 Blue/-
+  6 0 Blue/-  35 Blue/-+BOLD  37-39 Blue/-+BOLD  71-76 -/-+DIM  79 Blue/-
+  7 0 Blue/-  35-38 Blue/-+BOLD  68-76 -/-+DIM  79 Blue/-
+  8 0 Blue/-  35-38 Blue/-+BOLD  70-76 -/-+DIM  79 Blue/-
+  9 0 Blue/-  35-36 Blue/-+BOLD  63-76 -/-+DIM  79 Blue/-
+ 10 0 Blue/-  35-36 Blue/-+BOLD  65-76 -/-+DIM  79 Blue/-
+ 11 0 Blue/-  35 Blue/-+BOLD  37 Blue/-+BOLD  69-76 -/-+DIM  79 Blue/-
+ 12 0 Blue/-  35 Blue/-+BOLD  37 Blue/-+BOLD  71-76 -/-+DIM  79 Blue/-
+ 13 0 Blue/-  35-39 Blue/-+BOLD  65-76 -/-+DIM  79 Blue/-
+ 14 0 Blue/-  35 Blue/-+BOLD  71-76 -/-+DIM  79 Blue/-
+ 15 0 Blue/-  35 Blue/-+BOLD  74-76 -/-+DIM  79 Blue/-
+ 16 0 Blue/-  35 Blue/-+BOLD  68-76 -/-+DIM  79 Blue/-
+ 17 0 Blue/-  35 Blue/-+BOLD  73-76 -/-+DIM  79 Blue/-
+ 18 0 Blue/-  35 Blue/-+BOLD  65-76 -/-+DIM  79 Blue/-
+ 19 0 Blue/-  79 Blue/-
+ 20 0 Blue/-  3-40 -/-+BOLD  41-77 -/-+DIM  79 Blue/-
+ 21 0 Blue/-  3-6 Blue/-+BOLD+REVERSED  14-16 Blue/-+BOLD+REVERSED  23-25 Blue/-+BOLD+REVERSED  32-34 Blue/-+BOLD+REVERSED  44-48 Blue/-+BOLD+REVERSED  57-60 Blue/-+BOLD+REVERSED  73-77 Blue/-+BOLD+REVERSED  79 Blue/-
+ 22 0-79 Blue/-
+ 23 0-79 -/-+DIM
+== 40x12
+  0 | agent-swarm  ◉ 1 ● 1 ○ 1 ✕ 1 …  tmux ✓ |
+  1 |┏ Key bindings ━━━━━━━━━━━━━━━━━━━━━━━━┓|
+  2 |┃  MAIN SCREEN  ────────────────────── ┃|
+  3 |┃ ▶ Move down      j ↓ ^n              ┃|
+  4 |┃   Move up        k ↑ ^p              ┃|
+  5 |┃   Go to the t…   g Home              ┃|
+  6 |┃   Go to the b…   G End               ┃|
+  7 |┃                                      ┃|
+  8 |┃  Press a key to bind it to 'Move do… ┃|
+  9 |┃   ↑↓  move   ⏎  set   ⇥  add   ⌫  u… ┃|
+ 10 |┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛|
+ 11 |                      ?  keys   q  quit |
+-- styles
+  0 0-39 -/-+DIM
+  1 0 Blue/-  1-14 Blue/-+BOLD  15-39 Blue/-
+  2 0 Blue/-  2-14 Blue/-+BOLD+UNDERLINED  16-37 DarkGray/-  39 Blue/-
+  3 0 Blue/-  2 Blue/-+BOLD  3-18 -/-+REVERSED  19 -/-+BOLD+REVERSED  20 -/-+REVERSED  21 -/-+BOLD+REVERSED  22 -/-+REVERSED  23-24 -/-+BOLD+REVERSED  25-37 -/-+REVERSED  39 Blue/-
+  4 0 Blue/-  19 Blue/-+BOLD  21 Blue/-+BOLD  23-24 Blue/-+BOLD  39 Blue/-
+  5 0 Blue/-  19 Blue/-+BOLD  21-24 Blue/-+BOLD  39 Blue/-
+  6 0 Blue/-  19 Blue/-+BOLD  21-23 Blue/-+BOLD  39 Blue/-
+  7 0 Blue/-  39 Blue/-
+  8 0 Blue/-  3-37 -/-+BOLD  39 Blue/-
+  9 0 Blue/-  3-6 Blue/-+BOLD+REVERSED  14-16 Blue/-+BOLD+REVERSED  23-25 Blue/-+BOLD+REVERSED  32-34 Blue/-+BOLD+REVERSED  39 Blue/-
+ 10 0-39 Blue/-
+ 11 0-39 -/-+DIM

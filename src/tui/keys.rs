@@ -79,6 +79,8 @@ pub enum Cmd {
     ClearFilters,
     Keys,
     Notify,
+    Connect,
+    HostGroups,
     Quit,
     FilterDown,
     FilterUp,
@@ -120,7 +122,7 @@ const fn def(
 /// of conflict resolution): the command, its `[keys]` name, its label, its
 /// scope and its default keys.
 #[rustfmt::skip]
-pub static ACTIONS: [ActionDef; 37] = {
+pub static ACTIONS: [ActionDef; 39] = {
     use Scope::{Filter, List};
     [
         def(Cmd::Down,           "down",            "Move down",                   List,   &["j", "down", "ctrl+n"]),
@@ -155,6 +157,8 @@ pub static ACTIONS: [ActionDef; 37] = {
         def(Cmd::ClearFilters,   "clear_filters",   "Clear filters",               List,   &["esc"]),
         def(Cmd::Keys,           "keys",            "Key bindings (this screen)",  List,   &["?"]),
         def(Cmd::Notify,         "notify",          "Notifications and sounds",    List,   &["N"]),
+        def(Cmd::Connect,        "connect",         "Connect / disconnect machine", List,  &["C"]),
+        def(Cmd::HostGroups,     "host_groups",     "Groups shown of a machine",   List,   &["p"]),
         def(Cmd::Quit,           "quit",            "Quit",                        List,   &["q"]),
         def(Cmd::FilterDown,     "filter_down",     "Move down",                   Filter, &["down", "tab", "ctrl+n"]),
         def(Cmd::FilterUp,       "filter_up",       "Move up",                     Filter, &["up", "shift+tab", "ctrl+p"]),
@@ -472,6 +476,9 @@ pub struct Keymap {
     /// Per action: the keys it ends up with.
     bound: Vec<Vec<Key>>,
     problems: Vec<String>,
+    /// Other machines are configured (`[hosts]`): only then do their
+    /// actions ([`Cmd::Connect`], [`Cmd::HostGroups`]) take default keys.
+    machines: bool,
 }
 
 impl Default for Keymap {
@@ -524,9 +531,18 @@ fn quoted(keys: &[Key]) -> String {
 }
 
 impl Keymap {
-    /// The keymap for a `[keys]` table. Never fails: what cannot be used is
+    /// The keymap for a `[keys]` table with other machines configured
+    /// ([`Keymap::with_machines`]). Never fails: what cannot be used is
     /// reported by [`Keymap::problems`] and left at its default.
     pub fn from_config(keys: &BTreeMap<String, toml::Value>) -> Keymap {
+        Keymap::with_machines(keys, true)
+    }
+
+    /// The keymap for a `[keys]` table; `machines`: other machines are
+    /// configured. Without them their actions take no default key (a key
+    /// set for them in `[keys]` stays theirs), so their defaults conflict
+    /// with nothing a user without `[hosts]` bound.
+    pub fn with_machines(keys: &BTreeMap<String, toml::Value>, machines: bool) -> Keymap {
         let mut settings: Vec<Option<Setting>> = vec![None; ACTIONS.len()];
         let mut unknown = Vec::new();
         for (name, value) in keys {
@@ -573,9 +589,19 @@ impl Keymap {
             unknown,
             bound: vec![Vec::new(); ACTIONS.len()],
             problems: Vec::new(),
+            machines,
         };
         k.resolve();
         k
+    }
+
+    /// The default keys of `cmd` here: none for the actions for other
+    /// machines while there are none.
+    pub fn default_keys(&self, cmd: Cmd) -> Vec<Key> {
+        if !self.machines && matches!(cmd, Cmd::Connect | Cmd::HostGroups) {
+            return Vec::new();
+        }
+        cmd.defaults()
     }
 
     /// Recompute the effective bindings and the problems.
@@ -588,7 +614,7 @@ impl Keymap {
             let id = d.id;
             // (the defaults follow every rule; only [keys] can break them)
             let (mut keys, mut prio) = match &self.settings[cmd as usize] {
-                None => (cmd.defaults(), 2),
+                None => (self.default_keys(cmd), 2),
                 Some(s) => {
                     for (text, why) in &s.invalid {
                         problems.push(format!("{id}: '{text}' is not a key: {why}"));
@@ -616,11 +642,12 @@ impl Keymap {
                     // unusable keeps the default (a typo never hides an
                     // action).
                     if usable.is_empty() && (!s.invalid.is_empty() || !s.keys.is_empty()) {
-                        let def = cmd.defaults();
-                        problems.push(format!(
-                            "{id}: no usable key, keeping the default {}",
-                            quoted(&def)
-                        ));
+                        let def = self.default_keys(cmd);
+                        problems.push(if def.is_empty() {
+                            format!("{id}: no usable key (and no default key without [hosts])")
+                        } else {
+                            format!("{id}: no usable key, keeping the default {}", quoted(&def))
+                        });
                         (def, 2)
                     } else {
                         (usable, 1)
@@ -698,7 +725,7 @@ impl Keymap {
 
     /// The action's keys differ from its defaults.
     pub fn is_custom(&self, cmd: Cmd) -> bool {
-        self.keys(cmd) != cmd.defaults().as_slice()
+        self.keys(cmd) != self.default_keys(cmd).as_slice()
     }
 
     /// Bind exactly these keys (empty: unbind), as `[keys]` would.

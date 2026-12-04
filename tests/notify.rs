@@ -390,11 +390,25 @@ fn the_volume_reaches_the_player_and_doctor_tells_when_it_cannot() {
 /// Kills a helper tmux server on drop.
 struct Server(String);
 
+impl Server {
+    /// Its socket file (`$TMUX_TMPDIR` or `/tmp`, then `tmux-<uid>/<name>`).
+    fn socket_file(&self) -> std::path::PathBuf {
+        let base = std::env::var_os("TMUX_TMPDIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+        base.join(format!("tmux-{}", agent_swarm::core::util::current_uid()))
+            .join(&self.0)
+    }
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         let _ = std::process::Command::new("tmux")
             .args(["-L", &self.0, "kill-server"])
             .output();
+        // kill-server leaves the socket file
+        let _ = std::fs::remove_file(self.socket_file());
     }
 }
 
@@ -477,6 +491,11 @@ fn a_session_with_an_attached_terminal_is_skipped() {
     std::fs::write(&p, merged).unwrap();
     deliver();
     assert_eq!(f.lines().len(), 2, "when_attached: played");
+    // the helper server leaves no socket file behind
+    let socket = outer.socket_file();
+    assert!(socket.exists(), "{}", socket.display());
+    drop(outer);
+    assert!(!socket.exists(), "{} left behind", socket.display());
 }
 
 #[test]

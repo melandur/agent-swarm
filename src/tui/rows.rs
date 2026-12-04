@@ -1,9 +1,10 @@
-//! The visible list: groups, their sessions and parent/child nesting.
-//! Pure functions of the session list and the view settings.
+//! The visible list: machines, groups, their sessions and parent/child
+//! nesting. Pure functions of the session lists and the view settings.
 
 use std::collections::{HashMap, HashSet};
 
 use crate::core::model::{Group, Session, Status};
+use crate::tui::world::{HostId, SessionKey};
 
 /// Status counts indexed by [`status_index`].
 pub type Counts = [usize; 6];
@@ -29,20 +30,41 @@ pub fn count_statuses<'a>(sessions: impl IntoIterator<Item = &'a Session>) -> Co
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Row {
+    /// A machine's header: only listed when another machine than this one
+    /// is known (see [`build_machines`]). `total` and `counts` cover its
+    /// listed sessions (those the filters let through).
+    Host {
+        host: HostId,
+        collapsed: bool,
+        total: usize,
+        counts: Counts,
+    },
     /// A group header. `name` is `None` for ungrouped sessions.
     Group {
+        host: HostId,
         name: Option<String>,
         collapsed: bool,
         total: usize,
         counts: Counts,
     },
-    /// A session: index into the session slice and nesting depth, plus
-    /// what its tree guides need (see [`Guides`]).
+    /// A session: its machine, the index into that machine's session slice
+    /// and the nesting depth, plus what its tree guides need (see
+    /// [`Guides`]).
     Session {
+        host: HostId,
         index: usize,
         depth: usize,
         guides: Guides,
     },
+}
+
+impl Row {
+    /// The machine the row belongs to.
+    pub fn host(&self) -> &HostId {
+        match self {
+            Row::Host { host, .. } | Row::Group { host, .. } | Row::Session { host, .. } => host,
+        }
+    }
 }
 
 /// Tree guides of a session row, derived from the row order: whether the
@@ -96,8 +118,9 @@ fn guides(items: &[(usize, usize)]) -> Vec<Guides> {
 /// changes under the cursor.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RowKey {
-    Group(Option<String>),
-    Session(String),
+    Host(HostId),
+    Group(HostId, Option<String>),
+    Session(SessionKey),
 }
 
 /// What [`build`] needs besides the data.
@@ -122,6 +145,12 @@ pub enum Match {
 
 /// Every whitespace-separated term of `filter` must match (see [`Match`]).
 pub fn matches(s: &Session, filter: &str, how: Match) -> bool {
+    matches_on(s, None, filter, how)
+}
+
+/// [`matches`], where a term may also be a substring of the name of the
+/// session's machine (`machine`: given while machine rows are listed).
+pub fn matches_on(s: &Session, machine: Option<&str>, filter: &str, how: Match) -> bool {
     let filter = filter.trim();
     if filter.is_empty() {
         return true;
@@ -130,12 +159,14 @@ pub fn matches(s: &Session, filter: &str, how: Match) -> bool {
     let group = s.group.as_deref().unwrap_or("").to_lowercase();
     let path = s.path.to_lowercase();
     let tool = s.tool.as_str().to_lowercase();
+    let machine = machine.map(str::to_lowercase);
     filter.split_whitespace().all(|term| {
         let t = term.to_lowercase();
         title.contains(&t)
             || group.contains(&t)
             || path.contains(&t)
             || tool == t
+            || machine.as_ref().is_some_and(|m| m.contains(&t))
             || (how == Match::Fuzzy && is_subsequence(&t, &title))
     })
 }
@@ -143,10 +174,33 @@ pub fn matches(s: &Session, filter: &str, how: Match) -> bool {
 /// Substring matching, falling back to fuzzy matching only when no
 /// session matches by substring (fuzzy alone is too noisy).
 pub fn filter_mode(sessions: &[Session], filter: &str) -> Match {
+    filter_mode_in(sessions, filter)
+}
+
+/// [`filter_mode`] over sessions from several places (all machines: the
+/// filter falls back to fuzzy only when no machine has a substring match).
+pub fn filter_mode_in<'a>(sessions: impl IntoIterator<Item = &'a Session>, filter: &str) -> Match {
     if filter.trim().is_empty()
         || sessions
-            .iter()
+            .into_iter()
             .any(|s| s.archived_at.is_none() && matches(s, filter, Match::Substring))
+    {
+        Match::Substring
+    } else {
+        Match::Fuzzy
+    }
+}
+
+/// [`filter_mode_in`] where each session comes with the name of its
+/// machine (see [`matches_on`]).
+pub fn filter_mode_on<'a>(
+    sessions: impl IntoIterator<Item = (Option<&'a str>, &'a Session)>,
+    filter: &str,
+) -> Match {
+    if filter.trim().is_empty()
+        || sessions
+            .into_iter()
+            .any(|(m, s)| s.archived_at.is_none() && matches_on(s, m, filter, Match::Substring))
     {
         Match::Substring
     } else {
@@ -170,14 +224,114 @@ fn is_subsequence(needle: &str, hay: &str) -> bool {
 /// * Within a group, a session whose parent is visible in the same group is
 ///   nested under it (depth-first, creation order); others are roots.
 pub fn build(sessions: &[Session], groups: &[Group], view: View<'_>) -> Vec<Row> {
-    let filtering = !view.filter.trim().is_empty() || view.status.is_some();
     let how = filter_mode(sessions, view.filter);
+    build_one(&HostId::Local, None, sessions, groups, view, how)
+}
+
+/// Whether session `s` (of the machine named `machine`, see
+/// [`matches_on`]) passes the archived toggle and the filters.
+fn listed(s: &Session, machine: Option<&str>, view: &View<'_>, how: Match) -> bool {
+    (s.archived_at.is_none() || view.archived)
+        && view.status.is_none_or(|st| s.status == st)
+        && matches_on(s, machine, view.filter, how)
+}
+
+/// One machine's data and fold state, for [`build_machines`].
+#[derive(Debug, Clone, Copy)]
+pub struct Machine<'a> {
+    pub host: &'a HostId,
+    pub sessions: &'a [Session],
+    pub groups: &'a [Group],
+    pub collapsed: &'a HashSet<Option<String>>,
+    /// The machine's row is folded.
+    pub folded: bool,
+}
+
+/// The filters [`build_machines`] applies to every machine.
+#[derive(Debug, Clone, Copy)]
+pub struct Filters<'a> {
+    pub filter: &'a str,
+    pub status: Option<Status>,
+    /// Include archived sessions (shown in their groups).
+    pub archived: bool,
+}
+
+/// Build the rows of several machines, in the order given (this machine
+/// first, then the others by name).
+///
+/// * With only this machine the rows are exactly [`build`]'s: no machine
+///   row.
+/// * As soon as another machine is in `machines`, each machine gets a
+///   [`Row::Host`] with its rows (as [`build`] makes them) below it,
+///   unless it is folded. A machine with no sessions is listed (its row
+///   only) unless a filter is active; while a filter is active, a machine
+///   with no match is left out and folded machines are shown expanded.
+/// * The text filter falls back to fuzzy matching only when no machine has
+///   a substring match. While machine rows are listed, a term may also
+///   match the machine's name.
+pub fn build_machines(machines: &[Machine<'_>], filters: Filters<'_>) -> Vec<Row> {
+    let hosts = machines.iter().any(|m| !m.host.is_local());
+    // (the machine's name, matched while machine rows are listed)
+    fn label<'a>(hosts: bool, m: &Machine<'a>) -> Option<&'a str> {
+        let host: &'a HostId = m.host;
+        hosts.then(|| host.label())
+    }
+    let how = filter_mode_on(
+        machines
+            .iter()
+            .flat_map(|m| m.sessions.iter().map(move |s| (label(hosts, m), s))),
+        filters.filter,
+    );
+    let filtering = !filters.filter.trim().is_empty() || filters.status.is_some();
+    let mut rows = Vec::new();
+    for m in machines {
+        let view = View {
+            collapsed: m.collapsed,
+            filter: filters.filter,
+            status: filters.status,
+            archived: filters.archived,
+        };
+        let own = build_one(m.host, label(hosts, m), m.sessions, m.groups, view, how);
+        if !hosts {
+            rows.extend(own);
+            continue;
+        }
+        if filtering && own.is_empty() {
+            continue;
+        }
+        let shown: Vec<&Session> = m
+            .sessions
+            .iter()
+            .filter(|s| listed(s, label(hosts, m), &view, how))
+            .collect();
+        let collapsed = m.folded && !filtering;
+        rows.push(Row::Host {
+            host: m.host.clone(),
+            collapsed,
+            total: shown.len(),
+            counts: count_statuses(shown),
+        });
+        if !collapsed {
+            rows.extend(own);
+        }
+    }
+    rows
+}
+
+/// [`build`] for the sessions of machine `host`, with the filter's match
+/// mode decided by the caller.
+fn build_one(
+    host: &HostId,
+    machine: Option<&str>,
+    sessions: &[Session],
+    groups: &[Group],
+    view: View<'_>,
+    how: Match,
+) -> Vec<Row> {
+    let filtering = !view.filter.trim().is_empty() || view.status.is_some();
     let mut by_group: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
     for (i, s) in sessions.iter().enumerate() {
-        if (s.archived_at.is_some() && !view.archived)
-            || view.status.is_some_and(|st| s.status != st)
-            || !matches(s, view.filter, how)
-        {
+        if !listed(s, machine, &view, how) {
             continue;
         }
         by_group.entry(s.group.as_deref()).or_default().push(i);
@@ -219,6 +373,7 @@ pub fn build(sessions: &[Session], groups: &[Group], view: View<'_>) -> Vec<Row>
         let collapsed = header && !filtering && view.collapsed.contains(&owned_key);
         if header {
             rows.push(Row::Group {
+                host: host.clone(),
                 name: owned_key,
                 collapsed,
                 total: members.len(),
@@ -229,6 +384,7 @@ pub fn build(sessions: &[Session], groups: &[Group], view: View<'_>) -> Vec<Row>
             let items = tree(sessions, members);
             for (&(index, depth), guides) in items.iter().zip(guides(&items)) {
                 rows.push(Row::Session {
+                    host: host.clone(),
                     index,
                     depth,
                     guides,
@@ -276,17 +432,6 @@ fn tree(sessions: &[Session], members: &[usize]) -> Vec<(usize, usize)> {
         walk(i, &mut out);
     }
     out
-}
-
-impl Row {
-    pub fn key(&self, sessions: &[Session]) -> Option<RowKey> {
-        match self {
-            Row::Group { name, .. } => Some(RowKey::Group(name.clone())),
-            Row::Session { index, .. } => {
-                sessions.get(*index).map(|s| RowKey::Session(s.id.clone()))
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -342,6 +487,7 @@ pub(crate) mod tests {
     fn render(rows: &[Row], sessions: &[Session]) -> Vec<String> {
         rows.iter()
             .map(|r| match r {
+                Row::Host { .. } => panic!("no machine rows for one machine"),
                 Row::Group {
                     name,
                     collapsed,
@@ -484,6 +630,7 @@ pub(crate) mod tests {
                     index,
                     depth,
                     guides,
+                    ..
                 } => {
                     let mut s = String::new();
                     for d in 0..*depth {
@@ -493,7 +640,7 @@ pub(crate) mod tests {
                     s.push_str(&sessions[*index].title);
                     Some(s)
                 }
-                Row::Group { .. } => None,
+                Row::Group { .. } | Row::Host { .. } => None,
             })
             .collect()
     }
@@ -640,5 +787,227 @@ pub(crate) mod tests {
         );
         assert_eq!(filter_mode(&s, "lgt"), Match::Fuzzy);
         assert_eq!(filter_mode(&s, ""), Match::Substring);
+    }
+
+    // ----- several machines ---------------------------------------------------
+
+    struct M {
+        host: HostId,
+        sessions: Vec<Session>,
+        groups: Vec<Group>,
+        collapsed: HashSet<Option<String>>,
+        folded: bool,
+    }
+
+    fn m(host: HostId, sessions: Vec<Session>, groups: Vec<Group>) -> M {
+        M {
+            host,
+            sessions,
+            groups,
+            collapsed: HashSet::new(),
+            folded: false,
+        }
+    }
+
+    fn filters(filter: &str, status: Option<Status>) -> Filters<'_> {
+        Filters {
+            filter,
+            status,
+            archived: false,
+        }
+    }
+
+    fn build_ms(ms: &[M], f: Filters<'_>) -> Vec<Row> {
+        let machines: Vec<Machine<'_>> = ms
+            .iter()
+            .map(|x| Machine {
+                host: &x.host,
+                sessions: &x.sessions,
+                groups: &x.groups,
+                collapsed: &x.collapsed,
+                folded: x.folded,
+            })
+            .collect();
+        build_machines(&machines, f)
+    }
+
+    /// Rows as text: `@host-(n)` / `@host+(n)` for machine rows, `-group(n)`
+    /// for groups, `host:title` for sessions.
+    fn render_ms(rows: &[Row], ms: &[M]) -> Vec<String> {
+        let world = |h: &HostId| ms.iter().find(|x| x.host == *h).unwrap();
+        rows.iter()
+            .map(|r| match r {
+                Row::Host {
+                    host,
+                    collapsed,
+                    total,
+                    ..
+                } => format!("@{host}{}({total})", if *collapsed { "+" } else { "-" }),
+                Row::Group {
+                    host, name, total, ..
+                } => format!("{host}/{}({total})", name.as_deref().unwrap_or("~")),
+                Row::Session { host, index, .. } => {
+                    format!("{host}:{}", world(host).sessions[*index].title)
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn one_machine_has_no_machine_row_and_the_rows_of_build() {
+        let s = vec![
+            sess("1", "loose", None, Status::Idle),
+            sess("2", "w1", Some("work"), Status::Running),
+        ];
+        let groups = vec![group("work"), group("empty")];
+        let ms = [m(HostId::Local, s.clone(), groups.clone())];
+        let c = HashSet::new();
+        for (f, st) in [
+            ("", None),
+            ("w1", None),
+            ("", Some(Status::Idle)),
+            ("zzz", None),
+        ] {
+            let v = View {
+                collapsed: &c,
+                filter: f,
+                status: st,
+                archived: false,
+            };
+            assert_eq!(
+                build_ms(&ms, filters(f, st)),
+                build(&s, &groups, v),
+                "{f} {st:?}"
+            );
+        }
+        assert!(build_ms(&[], filters("", None)).is_empty());
+    }
+
+    #[test]
+    fn machine_rows_appear_once_another_machine_is_known() {
+        let nug = HostId::remote("nugget");
+        let ms = [
+            m(
+                HostId::Local,
+                vec![
+                    sess("1", "loose", None, Status::Waiting),
+                    sess("2", "w1", Some("work"), Status::Running),
+                ],
+                vec![group("work")],
+            ),
+            // the same session id as on this machine
+            m(
+                nug.clone(),
+                vec![
+                    sess("1", "getaway", Some("herald"), Status::Running),
+                    sess("3", "shell", Some("herald"), Status::Idle),
+                ],
+                vec![group("herald")],
+            ),
+            // known, but no sessions (or not loaded yet)
+            m(HostId::remote("uplink"), vec![], vec![]),
+        ];
+        let rows = build_ms(&ms, filters("", None));
+        assert_eq!(
+            render_ms(&rows, &ms),
+            vec![
+                "@local-(2)",
+                "local/~(1)",
+                "local:loose",
+                "local/work(1)",
+                "local:w1",
+                "@nugget-(2)",
+                "nugget/herald(2)",
+                "nugget:getaway",
+                "nugget:shell",
+                "@uplink-(0)",
+            ]
+        );
+        let Row::Host { counts, .. } = &rows[5] else {
+            panic!("machine row expected")
+        };
+        assert_eq!(counts[status_index(Status::Running)], 1);
+        assert_eq!(counts[status_index(Status::Idle)], 1);
+        assert_eq!(rows[5].host(), &nug);
+        // a machine with only ungrouped sessions: no group header under it
+        let ms2 = [
+            m(
+                HostId::Local,
+                vec![sess("1", "a", None, Status::Idle)],
+                vec![],
+            ),
+            m(
+                nug.clone(),
+                vec![sess("1", "b", None, Status::Idle)],
+                vec![],
+            ),
+        ];
+        assert_eq!(
+            render_ms(&build_ms(&ms2, filters("", None)), &ms2),
+            vec!["@local-(1)", "local:a", "@nugget-(1)", "nugget:b"]
+        );
+        // only another machine (this one not given): still machine rows
+        let ms3 = [m(nug, vec![], vec![])];
+        assert_eq!(
+            render_ms(&build_ms(&ms3, filters("", None)), &ms3),
+            vec!["@nugget-(0)"]
+        );
+    }
+
+    #[test]
+    fn folded_machines_and_filters() {
+        let nug = HostId::remote("nugget");
+        let mut ms = [
+            m(
+                HostId::Local,
+                vec![
+                    sess("1", "api", Some("work"), Status::Waiting),
+                    sess("2", "db", Some("work"), Status::Idle),
+                ],
+                vec![group("work")],
+            ),
+            m(
+                nug.clone(),
+                vec![sess("1", "getaway", Some("work"), Status::Waiting)],
+                vec![group("work")],
+            ),
+        ];
+        ms[1].folded = true;
+        ms[0].collapsed.insert(Some("work".into()));
+        assert_eq!(
+            render_ms(&build_ms(&ms, filters("", None)), &ms),
+            vec!["@local-(2)", "local/work(2)", "@nugget+(1)"]
+        );
+        // the status filter works across machines and shows folded ones
+        // expanded
+        assert_eq!(
+            render_ms(&build_ms(&ms, filters("", Some(Status::Waiting))), &ms),
+            vec![
+                "@local-(1)",
+                "local/work(1)",
+                "local:api",
+                "@nugget-(1)",
+                "nugget/work(1)",
+                "nugget:getaway"
+            ]
+        );
+        // a machine without a match is left out while filtering
+        assert_eq!(
+            render_ms(&build_ms(&ms, filters("geta", None)), &ms),
+            vec!["@nugget-(1)", "nugget/work(1)", "nugget:getaway"]
+        );
+        assert!(build_ms(&ms, filters("nothing-matches", None)).is_empty());
+        // "gw" matches nothing by substring anywhere: fuzzy finds "getaway"
+        assert_eq!(
+            render_ms(&build_ms(&ms, filters("gw", None)), &ms),
+            vec!["@nugget-(1)", "nugget/work(1)", "nugget:getaway"]
+        );
+        // the match mode is decided across machines: "ay" is a substring of
+        // "getaway" there, so "antsy" here (a subsequence) is not fuzzy noise
+        ms[0].sessions.push(sess("3", "antsy", None, Status::Idle));
+        assert_eq!(
+            render_ms(&build_ms(&ms, filters("ay", None)), &ms),
+            vec!["@nugget-(1)", "nugget/work(1)", "nugget:getaway"]
+        );
     }
 }

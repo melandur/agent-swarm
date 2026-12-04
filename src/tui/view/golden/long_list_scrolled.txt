@@ -1,0 +1,77 @@
+# scene long_list_scrolled (src/tui/view/tests/golden.rs)
+== 80x24
+  0 | agent-swarm  ◉ 6 ● 6 ○ 6 ✕ 6 ■ 6                               tmux ✓ · v##### |
+  1 |  All 30   ◉ 6   ● 6   ○ 6   ✕ 6   ■ 6                                          |
+  2 | SESSIONS 30 ─────────── ↑10 ↓3 ┬─ PREVIEW ─────────────────────────────────────|
+  3 | ├─ ✕ task-09            claude │ task-26  ◉ waiting             claude   beta  |
+  4 | ├─ ● task-10            claude │                                               |
+  5 | ├─ ◉ task-11            claude │ Status    ◉ waiting · 26m ago                 |
+  6 | ├─ ○ task-12            claude │ Path      /work/task-26                       |
+  7 | ├─ ■ task-13            claude │ Group     beta                                |
+  8 | └─ ✕ task-14            claude │ Output ──────────────────────────────── live  |
+  9 | ▾ beta (15)        ◉ 3 ✕ 3 ● 3 │ capturing…                                    |
+ 10 | ├─ ● task-15            claude │                                               |
+ 11 | ├─ ◉ task-16            claude │                                               |
+ 12 | ├─ ○ task-17            claude │                                               |
+ 13 | ├─ ■ task-18            claude │                                               |
+ 14 | ├─ ✕ task-19            claude │                                               |
+ 15 | ├─ ● task-20            claude │                                               |
+ 16 | ├─ ◉ task-21            claude │                                               |
+ 17 | ├─ ○ task-22            claude │                                               |
+ 18 | ├─ ■ task-23            claude │                                               |
+ 19 | ├─ ✕ task-24            claude │                                               |
+ 20 | ├─ ● task-25            claude │                                               |
+ 21 | ├─ ◉ task-26            claude │                                               |
+ 22 |────────────────────────────────┴───────────────────────────────────────────────|
+ 23 |  ⏎  attach   x  stop   n  new  │   /  filter             │   ?  keys   q  quit |
+-- styles
+  0 1-11 Blue/-+BOLD  14-16 Yellow/-  17 DarkGray/-  18-20 Green/-  21 DarkGray/-  25 DarkGray/-  26-28 Red/-  29-32 DarkGray/-  69 Green/-  70-72 DarkGray/-  73-78 -/-+DIM
+  1 1-8 -/-+BOLD+REVERSED  11-14 Yellow/-  17-20 Green/-  29-32 Red/-  35-38 DarkGray/-
+  2 1-8 Blue/-+BOLD  13-23 DarkGray/-  24-30 -/-+DIM  32-34 DarkGray/-  35-41 Blue/-+BOLD  43-79 DarkGray/-
+  3 1-3 DarkGray/-  4 Red/-+BOLD  6-12 -/-+UNDERLINED  25-30 Magenta/-  32 DarkGray/-  34-40 Blue/-+BOLD  43 Yellow/-  64-71 Magenta/-+REVERSED  73-78 Cyan/-+REVERSED
+  4 1-3 DarkGray/-  4 Green/-  6-12 -/-+BOLD  25-30 Magenta/-  32 DarkGray/-
+  5 1-3 DarkGray/-  4 Yellow/-+BOLD  6-12 -/-+BOLD  25-30 Magenta/-  32 DarkGray/-  44 Yellow/-+BOLD  45-52 -/-+BOLD  53-55 DarkGray/-  56-62 -/-+DIM
+  6 1-3 DarkGray/-  25-30 Magenta/-  32 DarkGray/-
+  7 1-4 DarkGray/-  25-30 Magenta/-  32 DarkGray/-
+  8 1-3 DarkGray/-  4 Red/-+BOLD  6-12 -/-+UNDERLINED  25-30 Magenta/-  32 DarkGray/-  34-39 -/-+BOLD  41-72 DarkGray/-  73-78 -/-+DIM
+  9 1-6 Blue/-+BOLD  20-22 Yellow/-  24-26 Red/-  28-30 Green/-  32 DarkGray/-  34-43 -/-+DIM+ITALIC
+ 10 1-3 DarkGray/-  4 Green/-  6-12 -/-+BOLD  25-30 Magenta/-  32 DarkGray/-
+ 11 1-3 DarkGray/-  4 Yellow/-+BOLD  6-12 -/-+BOLD  25-30 Magenta/-  32 DarkGray/-
+ 12 1-3 DarkGray/-  25-30 Magenta/-  32 DarkGray/-
+ 13 1-4 DarkGray/-  25-30 Magenta/-  32 DarkGray/-
+ 14 1-3 DarkGray/-  4 Red/-+BOLD  6-12 -/-+UNDERLINED  25-30 Magenta/-  32 DarkGray/-
+ 15 1-3 DarkGray/-  4 Green/-  6-12 -/-+BOLD  25-30 Magenta/-  32 DarkGray/-
+ 16 1-3 DarkGray/-  4 Yellow/-+BOLD  6-12 -/-+BOLD  25-30 Magenta/-  32 DarkGray/-
+ 17 1-3 DarkGray/-  25-30 Magenta/-  32 DarkGray/-
+ 18 1-4 DarkGray/-  25-30 Magenta/-  32 DarkGray/-
+ 19 1-3 DarkGray/-  4 Red/-+BOLD  6-12 -/-+UNDERLINED  25-30 Magenta/-  32 DarkGray/-
+ 20 1-3 DarkGray/-  4 Green/-  6-12 -/-+BOLD  25-30 Magenta/-  32 DarkGray/-
+ 21 1-3 DarkGray/-  4 Yellow/-+BOLD  6-12 -/-+BOLD+REVERSED  13-31 -/-+REVERSED  32 DarkGray/-
+ 22 0-79 DarkGray/-
+ 23 1-3 Blue/-+BOLD+REVERSED  13-15 Blue/-+BOLD+REVERSED  23-25 Blue/-+BOLD+REVERSED  30-34 DarkGray/-  35-37 Blue/-+BOLD+REVERSED  56-60 DarkGray/-  61-63 Blue/-+BOLD+REVERSED  64-68 -/-+DIM  71-73 Blue/-+BOLD+REVERSED  74-78 -/-+DIM
+== 40x12
+  0 | agent-swarm  ◉ 6 ● 6 ○ 6 ✕ 6 …  tmux ✓ |
+  1 | SESSIONS 30 ────────────────── ↑21 ↓3  |
+  2 | ├─ ✕ task-19                    claude |
+  3 | ├─ ● task-20                    claude |
+  4 | ├─ ◉ task-21                    claude |
+  5 | ├─ ○ task-22                    claude |
+  6 | ├─ ■ task-23                    claude |
+  7 | ├─ ✕ task-24                    claude |
+  8 | ├─ ● task-25                    claude |
+  9 | ├─ ◉ task-26                    claude |
+ 10 |────────────────────────────────────────|
+ 11 |  ⏎  attach       │   ?  keys   q  quit |
+-- styles
+  0 1-11 Blue/-+BOLD  14-16 Yellow/-  17 DarkGray/-  18-20 Green/-  21 DarkGray/-  25 DarkGray/-  26-28 Red/-  29-30 DarkGray/-  38 Green/-
+  1 1-8 Blue/-+BOLD  13-30 DarkGray/-  31-37 -/-+DIM
+  2 1-3 DarkGray/-  4 Red/-+BOLD  6-12 -/-+UNDERLINED  33-38 Magenta/-
+  3 1-3 DarkGray/-  4 Green/-  6-12 -/-+BOLD  33-38 Magenta/-
+  4 1-3 DarkGray/-  4 Yellow/-+BOLD  6-12 -/-+BOLD  33-38 Magenta/-
+  5 1-3 DarkGray/-  33-38 Magenta/-
+  6 1-4 DarkGray/-  33-38 Magenta/-
+  7 1-3 DarkGray/-  4 Red/-+BOLD  6-12 -/-+UNDERLINED  33-38 Magenta/-
+  8 1-3 DarkGray/-  4 Green/-  6-12 -/-+BOLD  33-38 Magenta/-
+  9 1-3 DarkGray/-  4 Yellow/-+BOLD  6-12 -/-+BOLD+REVERSED  13-39 -/-+REVERSED
+ 10 0-39 DarkGray/-
+ 11 1-3 Blue/-+BOLD+REVERSED  16-20 DarkGray/-  21-23 Blue/-+BOLD+REVERSED  24-28 -/-+DIM  31-33 Blue/-+BOLD+REVERSED  34-38 -/-+DIM

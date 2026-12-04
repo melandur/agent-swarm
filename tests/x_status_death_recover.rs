@@ -2503,6 +2503,7 @@ impl Env {
                 config_dir: self.path("config"),
                 data_dir: self.data_dir(),
                 cache_dir: self.path("cache"),
+                runtime_dir: self.path("run"),
             },
             config,
             db: self.db(),
@@ -3439,6 +3440,56 @@ fn recover_goes_ungrouped_first_then_by_group_and_creation_and_limit_takes_the_h
     }
 }
 
+/// `recover` with several `-g`, with `""` (the ungrouped sessions) and
+/// with names that differ only by spaces, in the library (`candidates`,
+/// the single group of before; `candidates_in`, the list) and on the
+/// command line: each picks exactly the sessions of the groups named.
+#[test]
+fn recover_candidates_of_several_groups_and_of_the_ungrouped_ones() {
+    let env = Env::new();
+    let plan: [(&str, Option<&str>); 4] = [
+        ("u", None),
+        ("a", Some("alpha")),
+        ("z", Some("zeta")),
+        ("b", Some("beta")),
+    ];
+    for (t, g) in plan {
+        match g {
+            Some(g) => env.add(t, "shell", &["-g", g]),
+            None => env.add(t, "shell", &[]),
+        };
+        env.start(t);
+    }
+    crash_all(&env, &plan.map(|p| p.0));
+    let ctx = env.ctx();
+    let titles = |c: Vec<recover::Candidate>| -> Vec<String> {
+        let mut t: Vec<String> = c.into_iter().map(|c| c.session.title).collect();
+        t.sort();
+        t
+    };
+    let one = |g: Option<&str>| titles(recover::candidates(&ctx, g, true).unwrap());
+    let any = |gs: &[&str]| {
+        let gs: Vec<String> = gs.iter().map(|g| g.to_string()).collect();
+        titles(recover::candidates_in(&ctx, &gs, true).unwrap())
+    };
+    assert_eq!(one(None), ["a", "b", "u", "z"]);
+    assert_eq!(one(Some("alpha")), ["a"]);
+    assert!(one(Some("nope")).is_empty());
+    assert_eq!(any(&[]), one(None));
+    assert_eq!(any(&["alpha"]), one(Some("alpha")));
+    assert_eq!(any(&[""]), ["u"]);
+    assert_eq!(any(&["alpha", "", "zeta"]), ["a", "u", "z"]);
+    assert_eq!(any(&[" alpha ", "alpha"]), ["a"]);
+    assert!(any(&["nope"]).is_empty());
+    let mut cli = Env::titles(&env.json(&["recover", "--dry-run", "-g", "beta", "-g", ""]));
+    cli.sort();
+    assert_eq!(cli, ["b", "u"]);
+    // a dry look restarted nothing
+    for (t, _) in plan {
+        assert_eq!(env.show(t)["status"], "stopped", "{t}");
+    }
+}
+
 #[test]
 fn recover_spacing_paces_the_starts_and_bad_durations_are_rejected() {
     let env = Env::new();
@@ -3943,4 +3994,53 @@ fn wakes_skip_shell_archived_and_dialog_parents_then_arrive_exactly_once() {
         "{pending:?}"
     );
     assert!(!pending.contains(&ids["k1"]));
+}
+
+/// `launch` whose start fails after the add: no error (the session was
+/// created), `start_error` says why, no message went out, and the session
+/// is there, not running. A failed add is still an error.
+#[test]
+fn a_launch_whose_start_fails_returns_the_created_session_with_the_error() {
+    use agent_swarm::core::manager::NewSession;
+    let env = Env::new();
+    let mut ctx = env.ctx();
+    // a tmux that cannot be run: the add does not need it, the start does
+    ctx.tmux = Tmux::new(
+        env.path("no-such-tmux").to_str().unwrap(),
+        &env.socket,
+        secs(10),
+    );
+    let req = NewSession {
+        path: env.work.clone(),
+        title: Some("broken".into()),
+        tool: Some("shell".into()),
+        no_parent: true,
+        ..NewSession::default()
+    };
+    let out = ctx
+        .launch_session(req.clone(), Some("echo hi"), secs(5))
+        .unwrap();
+    let e = out.start_error.expect("a start error");
+    assert!(!e.is_empty());
+    assert!(!out.message_sent);
+    assert_eq!(out.note, None);
+    assert_eq!(out.session.title, "broken");
+    let stored = env.db().get_session(&out.session.id).unwrap().unwrap();
+    assert_eq!(stored.title, "broken");
+    assert_ne!(stored.status, Status::Running, "{stored:?}");
+    // a failed add: an error, and nothing created
+    let bad = NewSession {
+        path: env.path("no-such-dir"),
+        title: Some("nowhere".into()),
+        ..req
+    };
+    assert!(ctx.launch_session(bad, None, secs(5)).is_err());
+    let titles: Vec<String> = env
+        .db()
+        .list_sessions(true)
+        .unwrap()
+        .into_iter()
+        .map(|s| s.title)
+        .collect();
+    assert_eq!(titles, ["broken"]);
 }

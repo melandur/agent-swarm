@@ -1,5 +1,5 @@
 //! The preview: a title line and labelled fields about the selected
-//! session (or group), then an "Output" rule and the live pane — or the
+//! session (or group, or machine), then an "Output" rule and the live pane — or the
 //! recorded last lines of a dead session, or why it is not running. Only
 //! information: the keys for the selection are in the footer.
 
@@ -12,7 +12,7 @@ use ratatui::widgets::Paragraph;
 use super::{BADGES, Spans, ago, badges, pretty_detail, push_status, push_warning};
 use crate::core::model::{Session, Status};
 use crate::core::util::{format_age, short_id};
-use crate::tui::app::{App, PreviewError};
+use crate::tui::app::{App, HostId, PreviewError, SessionKey};
 use crate::tui::keys::Cmd;
 use crate::tui::layout::PreviewAreas;
 use crate::tui::rows::{Counts, Row, status_index};
@@ -21,19 +21,34 @@ use crate::tui::theme::{self, glyph, status_style};
 
 pub(super) fn render(app: &App, f: &mut Frame<'_>, p: PreviewAreas) {
     match app.selected_row() {
-        Some(Row::Session { index, .. }) => {
-            if let Some(s) = app.sessions.get(*index) {
-                render_session(app, f, p, s);
+        Some(row @ Row::Session { host, .. }) => {
+            if let Some(s) = app.row_session(row) {
+                render_session(app, f, p, host, s);
             }
         }
         Some(Row::Group {
+            host,
             name,
             total,
             counts,
             collapsed,
-        }) => render_group(app, f, p, name.as_deref(), *total, counts, *collapsed),
+        }) => render_group(
+            app,
+            f,
+            p,
+            host,
+            Some(name.as_deref()),
+            (*total, counts),
+            *collapsed,
+        ),
+        Some(Row::Host {
+            host,
+            total,
+            counts,
+            collapsed,
+        }) => render_group(app, f, p, host, None, (*total, counts), *collapsed),
         None => {
-            let text = if app.loaded {
+            let text = if app.local.loaded {
                 "No session selected."
             } else {
                 "loading…"
@@ -156,7 +171,7 @@ fn rule(f: &mut Frame<'_>, area: Rect, name: &str, note: &str) {
 
 // ----- session -----------------------------------------------------------------
 
-fn render_session(app: &App, f: &mut Frame<'_>, p: PreviewAreas, s: &Session) {
+fn render_session(app: &App, f: &mut Frame<'_>, p: PreviewAreas, host: &HostId, s: &Session) {
     let w = usize::from(p.header.width);
     let mut status = Spans::default();
     push_status(&mut status, s.status, theme::status_badge(s.status));
@@ -170,9 +185,9 @@ fn render_session(app: &App, f: &mut Frame<'_>, p: PreviewAreas, s: &Session) {
         chip(&mut chips, &truncate(g, 20), theme::group_chip());
     }
     let title = title_line(&s.title, theme::heading(), status, chips, w);
-    let lines = header_lines(title, session_fields(app, s, w), p.header);
+    let lines = header_lines(title, session_fields(app, host, s, w), p.header);
     f.render_widget(Paragraph::new(lines), p.header);
-    render_session_body(app, f, p, s);
+    render_session_body(app, f, p, host, s);
 }
 
 /// The fields in display order; rows that do not apply are left out.
@@ -181,11 +196,12 @@ fn render_session(app: &App, f: &mut Frame<'_>, p: PreviewAreas, s: &Session) {
 /// status in its colour (bold, as agent-deck's "● Connected", unless the
 /// session is stopped or archived), secondary notes (times, the pane's
 /// size) dim, hints and stand-ins for a value in italics.
-fn session_fields(app: &App, s: &Session, w: usize) -> Vec<Field> {
-    let now = app.now.wall_ms;
+fn session_fields(app: &App, host: &HostId, s: &Session, w: usize) -> Vec<Field> {
+    // (another machine's times are of its clock)
+    let now = app.now_for(host);
     // (a live pane counts whatever the status says: `recover` leaves it
     // alone and starting it would be refused)
-    let live = app.running(s);
+    let live = app.running(host, s);
     let mut out = Vec::with_capacity(10);
 
     let mut st = Spans::default();
@@ -212,13 +228,13 @@ fn session_fields(app: &App, s: &Session, w: usize) -> Vec<Field> {
         dot(&mut st);
         st.push(format!("archived {}", ago(a, now)), theme::secondary());
     }
-    if let Some(p) = app.pending.get(&s.id) {
+    if let Some(p) = app.pending_of(host, &s.id) {
         dot(&mut st);
         st.push(format!("{p}…"), theme::busy());
     }
     out.push(field("Status", st));
 
-    if let Some(d) = app.last_death(s) {
+    if let Some(d) = app.last_death(host, s) {
         let mut e = Spans::default();
         let style = if d.cause.is_clean() {
             theme::text()
@@ -252,7 +268,7 @@ fn session_fields(app: &App, s: &Session, w: usize) -> Vec<Field> {
 
     let tool = s.tool.as_str();
     let mut t = one(tool.to_string(), theme::tool(tool));
-    match app.pane(s) {
+    match app.pane(host, s) {
         Some(p) if p.dead => {
             dot(&mut t);
             t.push("pane dead", theme::error());
@@ -312,19 +328,23 @@ fn session_fields(app: &App, s: &Session, w: usize) -> Vec<Field> {
     }
     dot(&mut act);
     act.push(
-        format!("active {}", ago(app.activity_ms(s), now)),
+        format!("active {}", ago(app.activity_ms(host, s), now)),
         theme::text(),
     );
     out.push(field("Activity", act));
 
-    let children = app
-        .sessions
+    let siblings = app.world(host).map_or(&[][..], |w| &w.sessions[..]);
+    let children = siblings
         .iter()
         .filter(|c| c.parent_id.as_deref() == Some(s.id.as_str()))
         .count();
     let mut fam = Spans::default();
     if let Some(pid) = &s.parent_id {
-        let parent = app.session(pid).map_or("?", |p| p.title.as_str());
+        // (a parent is always on the same machine)
+        let parent = siblings
+            .iter()
+            .find(|p| p.id == *pid)
+            .map_or("?", |p| p.title.as_str());
         fam.push("child of ", theme::text());
         fam.push(
             parent.to_string(),
@@ -342,10 +362,61 @@ fn session_fields(app: &App, s: &Session, w: usize) -> Vec<Field> {
     out
 }
 
-fn render_session_body(app: &App, f: &mut Frame<'_>, p: PreviewAreas, s: &Session) {
+fn render_session_body(app: &App, f: &mut Frame<'_>, p: PreviewAreas, host: &HostId, s: &Session) {
     let area = p.body;
-    let entry = app.preview.cache.get(&s.id);
-    let pane = app.pane(s);
+    let entry = app
+        .preview
+        .cache
+        .get(&SessionKey::new(host.clone(), s.id.clone()));
+    let pane = app.pane(host, s);
+    // Another machine that is not connected: what was captured before, or
+    // a line saying so (nothing is asked for meanwhile).
+    if let Some(w) = app.world(host).filter(|w| !w.live()) {
+        let (state, why) = not_live_words(host, w.link.as_ref());
+        match entry.filter(|e| e.error.is_none() && !e.lines.is_empty()) {
+            Some(e) => {
+                // (the capture time is of that machine's clock)
+                let note = format!(
+                    "{state} · captured {}",
+                    ago(e.captured_at_ms, app.now_for(host))
+                );
+                rule(f, p.separator, "Output", &note);
+                let h = usize::from(area.height);
+                let start = e.lines.len().saturating_sub(h);
+                let lines: Vec<Line<'static>> = e.lines[start..]
+                    .iter()
+                    .map(|l| {
+                        Line::from(
+                            l.spans
+                                .iter()
+                                .map(|sp| {
+                                    ratatui::text::Span::styled(
+                                        sp.content.clone(),
+                                        super::dimmed_style(sp.style),
+                                    )
+                                })
+                                .collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect();
+                f.render_widget(Paragraph::new(lines), area);
+            }
+            None => {
+                rule(f, p.separator, "Output", "");
+                if area.height > 0 && area.width > 0 {
+                    let text = why;
+                    f.render_widget(
+                        Paragraph::new(super::wrap(
+                            &[Line::styled(text, theme::hint())],
+                            usize::from(area.width),
+                        )),
+                        area,
+                    );
+                }
+            }
+        }
+        return;
+    }
     // Ended, with the last lines recorded when it ended.
     if pane.is_none() && !s.status.is_live() {
         if let Some(e) = entry.filter(|e| e.recorded && e.error.is_none()) {
@@ -356,7 +427,7 @@ fn render_session_body(app: &App, f: &mut Frame<'_>, p: PreviewAreas, s: &Sessio
             return;
         }
         rule(f, p.separator, "Output", "");
-        render_not_running(f, area, s);
+        render_not_running(f, area, host, s);
         return;
     }
     let note = match pane {
@@ -393,9 +464,55 @@ fn render_session_body(app: &App, f: &mut Frame<'_>, p: PreviewAreas, s: &Sessio
     }
 }
 
+/// Why another machine's output is not shown live, by its state: a few
+/// words for the output rule, and a sentence for the body. The sentence
+/// says the output shows once it is connected only where connecting
+/// helps.
+fn not_live_words(host: &HostId, link: Option<&crate::tui::app::Link>) -> (String, String) {
+    use crate::core::hosts::HostState;
+    let once = "its output shows once it is connected";
+    let Some(l) = link else {
+        return (
+            "not connected".into(),
+            format!("{host} is not connected: {once}"),
+        );
+    };
+    if let Some(e) = &l.worker_died {
+        return (
+            "no longer watched".into(),
+            format!("{host} is no longer watched ({e}): restart agent-swarm"),
+        );
+    }
+    match &l.state {
+        HostState::NotConnected => (
+            "not connected".into(),
+            format!("{host} is not connected: {once}"),
+        ),
+        HostState::Lost => (
+            "connection lost".into(),
+            format!("the connection to {host} was lost: {once}"),
+        ),
+        HostState::Waiting | HostState::Connecting => {
+            ("connecting".into(), format!("{host} is connecting: {once}"))
+        }
+        HostState::Connected => (
+            "waiting for its first answer".into(),
+            format!("{host} is connected, waiting for its first answer"),
+        ),
+        s @ HostState::Failed(f) => {
+            let label = s.label().trim_start_matches("⚠ ");
+            if f.connection_open {
+                (label.into(), format!("{host}: {label} ({})", f.detail))
+            } else {
+                (label.into(), format!("{host}: {label}: {once}"))
+            }
+        }
+    }
+}
+
 /// The body of a session without a pane: what it is (the keys for what
 /// can be done with it are in the footer).
-fn render_not_running(f: &mut Frame<'_>, area: Rect, s: &Session) {
+fn render_not_running(f: &mut Frame<'_>, area: Rect, host: &HostId, s: &Session) {
     if area.height == 0 || area.width == 0 {
         return;
     }
@@ -412,7 +529,7 @@ fn render_not_running(f: &mut Frame<'_>, area: Rect, s: &Session) {
             " It cannot be started until it is unarchived:".to_string(),
         ));
         lines.push(Line::styled(
-            format!(" agent-swarm session unarchive {}", short_id(&s.id)),
+            format!(" {}", crate::tui::app::unarchive_command(host, &s.id)),
             theme::text().add_modifier(Modifier::BOLD),
         ));
     } else {
@@ -433,24 +550,28 @@ fn render_not_running(f: &mut Frame<'_>, area: Rect, s: &Session) {
     f.render_widget(Paragraph::new(lines), area);
 }
 
-// ----- group -------------------------------------------------------------------
+// ----- group and machine ---------------------------------------------------------
 
+/// A group header of machine `host` (`group`: `Some(name)`, a name of
+/// `None` for the ungrouped sessions), or the machine's own row (`group`:
+/// `None`): its counts, whether it is folded, its sessions.
 fn render_group(
     app: &App,
     f: &mut Frame<'_>,
     p: PreviewAreas,
-    name: Option<&str>,
-    total: usize,
-    counts: &Counts,
+    host: &HostId,
+    group: Option<Option<&str>>,
+    (total, counts): (usize, &Counts),
     collapsed: bool,
 ) {
     let w = usize::from(p.header.width);
-    let (label, style) = match name {
-        Some(n) => (n, theme::section()),
-        None => (
+    let (label, style) = match group {
+        Some(Some(n)) => (n, theme::section()),
+        Some(None) => (
             "(ungrouped)",
             theme::section().add_modifier(Modifier::ITALIC),
         ),
+        None => (host.label(), theme::heading()),
     };
     let arrow = if collapsed { "▸ " } else { "▾ " };
     let title = title_line(
@@ -473,16 +594,58 @@ fn render_group(
             sessions.push(format!(" {st}"), theme::status_label(st));
         }
     }
-    let fields = vec![
+    let mut fields = vec![
         field("Sessions", sessions),
         field(
             "State",
             one(
-                if collapsed { "collapsed" } else { "expanded" },
+                match (group.is_some(), collapsed) {
+                    (true, true) => "collapsed",
+                    (false, true) => "folded",
+                    (_, false) => "expanded",
+                },
                 theme::text(),
             ),
         ),
     ];
+    let link = app
+        .world(host)
+        .and_then(|w| w.link.as_ref().map(|l| (l, w.dimmed())))
+        .filter(|_| group.is_none());
+    if group.is_none() {
+        fields.push(field(
+            "Machine",
+            match link {
+                _ if host.is_local() => one("this machine", theme::text()),
+                Some((l, _)) => one(
+                    l.hostname.as_ref().map_or_else(
+                        || "another machine".to_string(),
+                        |h| format!("another machine ({h})"),
+                    ),
+                    theme::text(),
+                ),
+                None => one("another machine", theme::hint()),
+            },
+        ));
+    }
+    // Another machine's connection, in full (wrapped: a failure's reason
+    // can be long), before its sessions.
+    let machine_lines: Vec<Line<'static>> = match link {
+        Some((l, dimmed)) => {
+            let bw = usize::from(p.body.width).max(1);
+            let mut out = Vec::new();
+            for (label, value) in super::hosts::fields(app, host, l, dimmed) {
+                let mut sp = Spans::default();
+                sp.push(fit(label, 13), theme::text());
+                sp.push(" ", theme::text());
+                sp.extend(value);
+                out.extend(super::wrap(&[sp.line()], bw));
+            }
+            out.push(Line::from(""));
+            out
+        }
+        None => Vec::new(),
+    };
     f.render_widget(
         Paragraph::new(header_lines(title, fields, p.header)),
         p.header,
@@ -496,13 +659,17 @@ fn render_group(
     // Members (all of them, also while collapsed); the keys for the group
     // are in the footer.
     let bw = usize::from(area.width);
-    let room = usize::from(area.height);
+    let room = usize::from(area.height).saturating_sub(machine_lines.len());
     let members: Vec<&Session> = app
-        .sessions
-        .iter()
-        .filter(|s| s.group.as_deref() == name)
-        .collect();
-    let mut lines: Vec<Line<'static>> = Vec::with_capacity(room);
+        .world(host)
+        .map(|w| {
+            w.sessions
+                .iter()
+                .filter(|s| group.is_none_or(|g| s.group.as_deref() == g))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut lines: Vec<Line<'static>> = machine_lines;
     let show = if members.len() > room {
         room.saturating_sub(1)
     } else {
@@ -517,7 +684,7 @@ fn render_group(
         right.push(s.status.to_string(), theme::status_word(s.status));
         right.push(" · ", theme::muted());
         right.push(
-            format_age(app.activity_ms(s), app.now.wall_ms),
+            format_age(app.activity_ms(host, s), app.now_for(host)),
             theme::secondary(),
         );
         let title_w = bw.saturating_sub(l.width + right.width + 2);
@@ -533,7 +700,15 @@ fn render_group(
         ));
     }
     if members.is_empty() {
-        lines.push(Line::styled(" No sessions in this group.", theme::hint()));
+        let loaded = app.world(host).is_some_and(|w| w.loaded);
+        let text = if group.is_some() {
+            " No sessions in this group."
+        } else if link.is_some() && !loaded {
+            " Its sessions show once it is connected."
+        } else {
+            " No sessions on this machine."
+        };
+        lines.push(Line::styled(text, theme::hint()));
     }
     f.render_widget(Paragraph::new(lines), area);
 }

@@ -1,0 +1,113 @@
+# scene host_failed_details (src/tui/view/tests/golden.rs)
+== 120x30
+  0 | ● ● ○ agent-swarm  ◉ 1 waiting · ● 1 running · ○ 1 idle · ✕ 1 error · ■ 1 stopped         pass 2.3ms · tmux ✓ · v##### |
+  1 |  All 5   ◉ 1   ● 1   ○ 1   ✕ 1   ■ 1                                                                                   |
+  2 | SESSIONS 5 ────────────────────────────────────┬─ PREVIEW ─────────────────────────────────────────────────────────────|
+  3 | ▾ local                    ◉ 1 ✕ 1 ● 1 ○ 1 ■ 1 │ ▾ edge                                                                |
+  4 |   ▾ (ungrouped) (1)                        ✕ 1 │                                                                       |
+  5 |   └─ ✕ 日本語のタイトルはとても長いで…  claude │ Sessions      0                                                       |
+  6 |   ▾ work (3)                           ◉ 1 ● 1 │ State         expanded                                                |
+  7 |   ├─ ● api                              claude │ Machine       another machine                                         |
+  8 |   │  └─ ◉ api-tests  turn complete      claude │                                                                       |
+  9 |   └─ ○ a really long session title tha… claude │                                                                       |
+ 10 |   ▾ personal (1)                               │                                                                       |
+ 11 |   └─ ■ docs                             claude │ Sessions ──────────────────────────────────────────────────────────── |
+ 12 | ▾ edge  ⚠ login failed · ⏎ retries             │ SSH           admin@edge.example.org                                  |
+ 13 |                                                │ State         ⚠ login failed · ⏎ retries                              |
+ 14 |                                                │ Reason        admin@edge.example.org: Permission denied               |
+ 15 |                                                │ (publickey,password); the key was not accepted                        |
+ 16 |                                                │ Fix           run `agent-swarm host connect edge` in a terminal (it   |
+ 17 |                                                │ may ask you to type)                                                  |
+ 18 |                                                │ Last contact  never (since this start)                                |
+ 19 |                                                │ Groups        1 chosen                                                |
+ 20 |                                                │                                                                       |
+ 21 |                                                │  Its sessions show once it is connected.                              |
+ 22 |                                                │                                                                       |
+ 23 |                                                │                                                                       |
+ 24 |                                                │                                                                       |
+ 25 |                                                │                                                                       |
+ 26 |                                                │                                                                       |
+ 27 |                                                │                                                                       |
+ 28 |────────────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────|
+ 29 |  ⏎  connect   Space  fold  │   /  filter   ⇥  status   w  waiting   A  archived                  │   ?  keys   q  quit |
+-- styles
+  0 1 Green/-  3 Yellow/-  7-17 Blue/-+BOLD  20-22 Yellow/-  31-33 DarkGray/-  34-36 Green/-  45-47 DarkGray/-  56-58 DarkGray/-  59-61 Red/-  68-73 DarkGray/-  91-100 -/-+DIM  101-103 DarkGray/-  109 Green/-  110-112 DarkGray/-  113-118 -/-+DIM
+  1 1-7 -/-+BOLD+REVERSED  10-13 Yellow/-  16-19 Green/-  28-31 Red/-  34-37 DarkGray/-
+  2 1-8 Blue/-+BOLD  12-50 DarkGray/-  51-57 Blue/-+BOLD  59-119 DarkGray/-
+  3 1-7 Blue/-+BOLD  28-30 Yellow/-  32-34 Red/-  36-38 Green/-  44-46 DarkGray/-  48 DarkGray/-  50-55 Blue/-+BOLD
+  4 3-4 Blue/-+BOLD  5-15 Blue/-+BOLD+ITALIC  44-46 Red/-  48 DarkGray/-
+  5 3-5 DarkGray/-  6 Red/-+BOLD  8 -/-+UNDERLINED  10 -/-+UNDERLINED  12 -/-+UNDERLINED  14 -/-+UNDERLINED  16 -/-+UNDERLINED  18 -/-+UNDERLINED  20 -/-+UNDERLINED  22 -/-+UNDERLINED  24 -/-+UNDERLINED  26 -/-+UNDERLINED  28 -/-+UNDERLINED  30 -/-+UNDERLINED  32 -/-+UNDERLINED  34 -/-+UNDERLINED  36 -/-+UNDERLINED  38 -/-+UNDERLINED  41-46 Magenta/-  48 DarkGray/-  64 -/-+BOLD
+  6 3-8 Blue/-+BOLD  40-42 Yellow/-  44-46 Green/-  48 DarkGray/-
+  7 3-5 DarkGray/-  6 Green/-  8-10 -/-+BOLD  41-46 Magenta/-  48 DarkGray/-
+  8 3-8 DarkGray/-  9 Yellow/-+BOLD  11-19 -/-+BOLD  22-34 -/-+DIM  41-46 Magenta/-  48 DarkGray/-
+  9 3-5 DarkGray/-  41-46 Magenta/-  48 DarkGray/-
+ 10 3-12 Blue/-+BOLD  48 DarkGray/-
+ 11 3-6 DarkGray/-  41-46 Magenta/-  48 DarkGray/-  50-57 -/-+BOLD  59-118 DarkGray/-
+ 12 1-2 Blue/-+BOLD  3-6 -/-+BOLD+REVERSED  7-8 -/-+REVERSED  9-22 -/-+BOLD+REVERSED  23-34 -/-+ITALIC+REVERSED  35-47 -/-+REVERSED  48 DarkGray/-
+ 13 48 DarkGray/-  64-77 Red/-+BOLD  78-89 -/-+DIM+ITALIC
+ 14 48 DarkGray/-  64-104 Red/-
+ 15 48 DarkGray/-  50-95 Red/-
+ 16 48 DarkGray/-  64-116 -/-+DIM+ITALIC
+ 17 48 DarkGray/-  50-69 -/-+DIM+ITALIC
+ 18 48 DarkGray/-  64-87 -/-+DIM
+ 19 48 DarkGray/-
+ 20 48 DarkGray/-
+ 21 48 DarkGray/-  50-89 -/-+DIM+ITALIC
+ 22 48 DarkGray/-
+ 23 48 DarkGray/-
+ 24 48 DarkGray/-
+ 25 48 DarkGray/-
+ 26 48 DarkGray/-
+ 27 48 DarkGray/-
+ 28 0-119 DarkGray/-
+ 29 1-3 Blue/-+BOLD+REVERSED  14-20 Blue/-+BOLD+REVERSED  26-30 DarkGray/-  31-33 Blue/-+BOLD+REVERSED  43-45 Blue/-+BOLD+REVERSED  55-57 Blue/-+BOLD+REVERSED  68-70 Blue/-+BOLD+REVERSED  96-100 DarkGray/-  101-103 Blue/-+BOLD+REVERSED  104-108 -/-+DIM  111-113 Blue/-+BOLD+REVERSED  114-118 -/-+DIM
+== 80x24
+  0 | agent-swarm  ◉ 1 ● 1 ○ 1 ✕ 1 ■ 1                               tmux ✓ · v##### |
+  1 |  All 5   ◉ 1   ● 1   ○ 1   ✕ 1   ■ 1                                           |
+  2 | SESSIONS 5 ────────────────────┬─ PREVIEW ─────────────────────────────────────|
+  3 | ▾ local    ◉ 1 ✕ 1 ● 1 ○ 1 ■ 1 │ ▾ edge                                        |
+  4 |   ▾ (ungrouped) (1)        ✕ 1 │                                               |
+  5 |   └─ ✕ 日本語のタイト…  claude │ Sessions  0                                   |
+  6 |   ▾ work (3)           ◉ 1 ● 1 │ State     expanded                            |
+  7 |   ├─ ● api              claude │ Machine   another machine                     |
+  8 |   │  └─ ◉ api-tests     claude │ Sessions ──────────────────────────────────── |
+  9 |   └─ ○ a really long s… claude │ SSH           admin@edge.example.org          |
+ 10 |   ▾ personal (1)               │ State         ⚠ login failed · ⏎ retries      |
+ 11 |   └─ ■ docs             claude │ Reason        admin@edge.example.org:         |
+ 12 | ▾ edge  ⚠ login failed         │ Permission denied (publickey,password); the   |
+ 13 |                                │ key was not accepted                          |
+ 14 |                                │ Fix           run `agent-swarm host connect   |
+ 15 |                                │ edge` in a terminal (it may ask you to type)  |
+ 16 |                                │ Last contact  never (since this start)        |
+ 17 |                                │ Groups        1 chosen                        |
+ 18 |                                │                                               |
+ 19 |                                │  Its sessions show once it is connected.      |
+ 20 |                                │                                               |
+ 21 |                                │                                               |
+ 22 |────────────────────────────────┴───────────────────────────────────────────────|
+ 23 |  ⏎  connect   Space  fold  │   /  filter   ⇥  status     │   ?  keys   q  quit |
+-- styles
+  0 1-11 Blue/-+BOLD  14-16 Yellow/-  17 DarkGray/-  18-20 Green/-  21 DarkGray/-  25 DarkGray/-  26-28 Red/-  29-32 DarkGray/-  69 Green/-  70-72 DarkGray/-  73-78 -/-+DIM
+  1 1-7 -/-+BOLD+REVERSED  10-13 Yellow/-  16-19 Green/-  28-31 Red/-  34-37 DarkGray/-
+  2 1-8 Blue/-+BOLD  12-34 DarkGray/-  35-41 Blue/-+BOLD  43-79 DarkGray/-
+  3 1-7 Blue/-+BOLD  12-14 Yellow/-  16-18 Red/-  20-22 Green/-  28-30 DarkGray/-  32 DarkGray/-  34-39 Blue/-+BOLD
+  4 3-4 Blue/-+BOLD  5-15 Blue/-+BOLD+ITALIC  28-30 Red/-  32 DarkGray/-
+  5 3-5 DarkGray/-  6 Red/-+BOLD  8 -/-+UNDERLINED  10 -/-+UNDERLINED  12 -/-+UNDERLINED  14 -/-+UNDERLINED  16 -/-+UNDERLINED  18 -/-+UNDERLINED  20 -/-+UNDERLINED  22 -/-+UNDERLINED  25-30 Magenta/-  32 DarkGray/-  44 -/-+BOLD
+  6 3-8 Blue/-+BOLD  24-26 Yellow/-  28-30 Green/-  32 DarkGray/-
+  7 3-5 DarkGray/-  6 Green/-  8-10 -/-+BOLD  25-30 Magenta/-  32 DarkGray/-
+  8 3-8 DarkGray/-  9 Yellow/-+BOLD  11-19 -/-+BOLD  25-30 Magenta/-  32 DarkGray/-  34-41 -/-+BOLD  43-78 DarkGray/-
+  9 3-5 DarkGray/-  25-30 Magenta/-  32 DarkGray/-
+ 10 3-12 Blue/-+BOLD  32 DarkGray/-  48-61 Red/-+BOLD  62-73 -/-+DIM+ITALIC
+ 11 3-6 DarkGray/-  25-30 Magenta/-  32 DarkGray/-  48-70 Red/-
+ 12 1-2 Blue/-+BOLD  3-6 -/-+BOLD+REVERSED  7-8 -/-+REVERSED  9-22 -/-+BOLD+REVERSED  23-31 -/-+REVERSED  32 DarkGray/-  34-76 Red/-
+ 13 32 DarkGray/-  34-53 Red/-
+ 14 32 DarkGray/-  48-76 -/-+DIM+ITALIC
+ 15 32 DarkGray/-  34-77 -/-+DIM+ITALIC
+ 16 32 DarkGray/-  48-71 -/-+DIM
+ 17 32 DarkGray/-
+ 18 32 DarkGray/-
+ 19 32 DarkGray/-  34-73 -/-+DIM+ITALIC
+ 20 32 DarkGray/-
+ 21 32 DarkGray/-
+ 22 0-79 DarkGray/-
+ 23 1-3 Blue/-+BOLD+REVERSED  14-20 Blue/-+BOLD+REVERSED  26-30 DarkGray/-  31-33 Blue/-+BOLD+REVERSED  43-45 Blue/-+BOLD+REVERSED  56-60 DarkGray/-  61-63 Blue/-+BOLD+REVERSED  64-68 -/-+DIM  71-73 Blue/-+BOLD+REVERSED  74-78 -/-+DIM

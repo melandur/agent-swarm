@@ -139,7 +139,7 @@ fn action_rows(app: &App, v: &KeysView, w: usize) -> (Vec<Line<'static>>, usize)
         for (i, d) in keys::ACTIONS
             .iter()
             .enumerate()
-            .filter(|(_, d)| d.scope == scope)
+            .filter(|(_, d)| d.scope == scope && app.action_listed(d.cmd))
         {
             let selected = i == v.selected;
             if selected {

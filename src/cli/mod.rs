@@ -2,7 +2,9 @@
 
 pub mod args;
 pub mod doctor;
+pub mod host;
 pub mod output;
+pub mod remote;
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
@@ -20,7 +22,9 @@ use crate::core::paths::Paths;
 use crate::core::util::{now_ms, short_id, write_atomic};
 use crate::core::{Context, ForkOptions, ListFilter, NewSession, gc};
 
-use args::{AddArgs, Cli, Cmd, ConfigCmd, GroupCmd, ImportCmd, InboxCmd, NotifyCmd, SessionCmd};
+use args::{
+    AddArgs, ApiCmd, Cli, Cmd, ConfigCmd, GroupCmd, ImportCmd, InboxCmd, NotifyCmd, SessionCmd,
+};
 
 /// Rust ignores SIGPIPE, so writing to a closed pipe (`agent-swarm list |
 /// head`) makes `print!` panic. End like any other command-line tool
@@ -47,6 +51,11 @@ pub fn main() -> ExitCode {
     die_quietly_on_broken_pipe();
     let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let is_hook = raw.get(1).is_some_and(|a| a == "hook");
+    // `-H <name>` before the subcommand: run it on another machine. Without
+    // it (and always for `hook`) the parser below decides as before.
+    if let Some(fwd) = remote::pre_parse(&raw) {
+        return remote::main(fwd);
+    }
     let cli = match Cli::try_parse_from(&raw) {
         Ok(c) => c,
         Err(e) => {
@@ -129,6 +138,10 @@ fn print_json(v: &impl serde::Serialize) -> Result<()> {
 
 fn run(cli: Cli) -> Result<ExitCode> {
     let json = cli.json;
+    if let Some(h) = &cli.host {
+        // (`-H` before the subcommand is handled by `remote::pre_parse`.)
+        bail!("-H/--host must come before the subcommand: `agent-swarm -H {h} <command> ...`");
+    }
     let Some(cmd) = cli.command else {
         let ctx = load_ctx()?;
         startup_gc(&ctx);
@@ -169,6 +182,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::Notify(c) => cmd_notify(c, json),
         Cmd::Doctor { reset_perf } => doctor::run(json, reset_perf),
         Cmd::Import(ic) => cmd_import(ic, json),
+        Cmd::Api(a) => cmd_api(a),
+        Cmd::Host(h) => host::run(h, json),
         Cmd::Hook { .. } => Ok(ExitCode::SUCCESS),
         other => {
             let ctx = load_ctx()?;
@@ -247,12 +262,14 @@ fn dispatch(ctx: &Context, cmd: Cmd, json: bool) -> Result<ExitCode> {
                 Duration::from_secs(l.wait_secs),
             )?;
             if json {
+                // (also when the start failed: the session was created)
                 print_json(&json!({
                     "session": out.session,
                     "message_sent": out.message_sent,
                     "note": out.note,
+                    "start_error": out.start_error,
                 }))?;
-            } else {
+            } else if out.start_error.is_none() {
                 println!(
                     "launched {} ({})",
                     out.session.title,
@@ -261,6 +278,11 @@ fn dispatch(ctx: &Context, cmd: Cmd, json: bool) -> Result<ExitCode> {
                 if out.message_sent {
                     println!("message sent");
                 }
+            }
+            if let Some(e) = &out.start_error {
+                log::error!("launch: {e}");
+                eprintln!("agent-swarm: {e}");
+                return Ok(ExitCode::FAILURE);
             }
             if let Some(n) = &out.note {
                 eprintln!("agent-swarm: {n}");
@@ -354,7 +376,7 @@ fn dispatch(ctx: &Context, cmd: Cmd, json: bool) -> Result<ExitCode> {
             let s = ctx.resolve(&target)?;
             ctx.remove_session(&s.id, force)?;
             if json {
-                print_json(&json!({ "removed": s.id }))?;
+                print_json(&json!({ "removed": s.id, "title": s.title }))?;
             } else {
                 println!("removed {} ({})", s.title, short_id(&s.id));
             }
@@ -404,6 +426,8 @@ fn dispatch(ctx: &Context, cmd: Cmd, json: bool) -> Result<ExitCode> {
         | Cmd::Notify(_)
         | Cmd::Doctor { .. }
         | Cmd::Import(_)
+        | Cmd::Api(_)
+        | Cmd::Host(_)
         | Cmd::Hook { .. } => {
             bail!("internal error: command dispatched twice")
         }
@@ -449,14 +473,26 @@ fn cmd_session(ctx: &Context, sc: SessionCmd, json: bool) -> Result<ExitCode> {
                 output::clean(&s.qualified_title()),
                 short_id(&s.id)
             );
-            let s = if no_start {
-                s
+            let (s, start_error) = if no_start {
+                (s, None)
             } else {
-                ctx.start_session(&s.id)
-                    .map_err(|e| anyhow!("{forked}, but starting it failed: {e}"))?
+                match ctx.start_session(&s.id) {
+                    Ok(started) => (started, None),
+                    // The fork exists: with --json it is printed too.
+                    Err(e) if json => (ctx.get_session(&s.id).unwrap_or(s), Some(e.to_string())),
+                    Err(e) => bail!("{forked}, but starting it failed: {e}"),
+                }
             };
             if json {
-                print_json(&s)?;
+                let mut v = serde_json::to_value(&s)?;
+                if let Some(obj) = v.as_object_mut() {
+                    obj.insert("source".into(), json!({ "id": src.id, "title": src.title }));
+                    obj.insert("start_error".into(), json!(start_error));
+                }
+                print_json(&v)?;
+                if let Some(e) = start_error {
+                    bail!("{forked}, but starting it failed: {e}");
+                }
             } else if no_start {
                 println!("{forked}");
             } else {
@@ -602,7 +638,7 @@ fn cmd_session(ctx: &Context, sc: SessionCmd, json: bool) -> Result<ExitCode> {
             let s = ctx.resolve(&target)?;
             let changed = ctx.acknowledge(&s.id)?;
             if json {
-                print_json(&json!({ "acknowledged": changed }))?;
+                print_json(&json!({ "acknowledged": changed, "session": s.id, "title": s.title }))?;
             } else if changed {
                 println!("acknowledged {}", s.title);
             } else {
@@ -629,17 +665,19 @@ fn cmd_recover(ctx: &Context, a: &args::RecoverArgs, json: bool) -> Result<ExitC
     use crate::core::recover::{self, Outcome, RecoverOptions};
     let opts = RecoverOptions {
         dry_run: a.dry_run,
-        group: a
+        group: None,
+        groups: a
             .group
-            .as_deref()
-            .map(|g| crate::core::manager::normalize_group(g).to_string()),
+            .iter()
+            .map(|g| crate::core::manager::normalize_group(g).to_string())
+            .collect(),
         limit: a.limit,
         spacing: a.spacing,
         verify: a.verify,
     };
     if !a.dry_run && !a.yes {
         // Show the plan first, then ask (never restart without consent).
-        let cands = recover::candidates(ctx, opts.group.as_deref(), true)?;
+        let cands = recover::candidates_in(ctx, &opts.chosen_groups(), true)?;
         let n = cands.iter().filter(|c| c.skip.is_none()).count();
         let n = a.limit.map_or(n, |l| n.min(l));
         if n == 0 {
@@ -699,6 +737,8 @@ fn cmd_recover(ctx: &Context, a: &args::RecoverArgs, json: bool) -> Result<ExitC
                 Outcome::Failed => "failed",
                 Outcome::Skipped => "left stopped",
                 Outcome::NotAttempted => "not attempted",
+                // (only read back from another machine; never produced here)
+                Outcome::Unknown => "unknown",
             };
             let detail = match (it.outcome, &it.previous_end) {
                 (Outcome::WouldRestart, Some(p)) => format!("{} (ended: {p})", it.detail),
@@ -884,6 +924,29 @@ fn cmd_import(ic: ImportCmd, json: bool) -> Result<ExitCode> {
         );
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `api snapshot`: always exactly one marker line on stdout, also when the
+/// config or the database cannot be used (the error is in the snapshot);
+/// exit 1 when the snapshot carries an error.
+fn cmd_api(c: ApiCmd) -> Result<ExitCode> {
+    use crate::core::api::{self, GroupSelection, Snapshot};
+    let ApiCmd::Snapshot { groups, all_groups } = c;
+    let sel = GroupSelection::from_flags(&groups, all_groups);
+    let snap = match load_ctx() {
+        Ok(ctx) => {
+            let s = api::build(&ctx, &sel);
+            ctx.flush_perf();
+            s
+        }
+        Err(e) => Snapshot::failed(format!("{e:#}")),
+    };
+    println!("{}", snap.to_line());
+    Ok(if snap.error.is_some() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 fn cmd_config(c: ConfigCmd, json: bool) -> Result<ExitCode> {

@@ -108,6 +108,13 @@ impl Serialize for Cause {
     }
 }
 
+impl<'de> serde::Deserialize<'de> for Cause {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Cause::parse(&s).ok_or_else(|| serde::de::Error::custom(format!("unknown cause '{s}'")))
+    }
+}
+
 /// How the launch's tmux pane ended, as observed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaneEnd {
@@ -358,19 +365,24 @@ pub fn classify(
 }
 
 /// One stored death (a row of `session_deaths`).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, serde::Deserialize)]
 pub struct DeathRecord {
+    #[serde(default)]
     pub id: i64,
     pub session_id: String,
+    #[serde(default)]
     pub launch_gen: i64,
     pub cause: Cause,
     pub exit_status: Option<i32>,
     pub exit_signal: Option<i32>,
     pub started_at: Option<i64>,
     pub died_at: Option<i64>,
+    #[serde(default)]
     pub detected_at: i64,
     pub uptime_ms: Option<i64>,
+    #[serde(default)]
     pub fast: bool,
+    #[serde(default)]
     pub summary: String,
     /// Last lines of the pane (None when not captured, e.g. server gone).
     pub tail: Option<String>,
@@ -724,5 +736,56 @@ mod tests {
             assert_eq!(Cause::parse(c.as_str()), Some(c));
         }
         assert_eq!(Cause::parse("nope"), None);
+    }
+
+    /// The snapshot API reads a death record back as written; only the
+    /// session and the cause are needed, the rest defaults; an unknown
+    /// cause word is an error (read strictly, see `api::PROTO`).
+    #[test]
+    fn a_death_record_round_trips_and_needs_only_its_session_and_cause() {
+        let full = DeathRecord {
+            id: 1,
+            session_id: "s".into(),
+            launch_gen: 2,
+            cause: Cause::Signal,
+            exit_status: Some(3),
+            exit_signal: Some(9),
+            started_at: Some(4),
+            died_at: Some(5),
+            detected_at: 6,
+            uptime_ms: Some(7),
+            fast: true,
+            summary: "killed".into(),
+            tail: Some("a\nb".into()),
+            unit: Some("u.scope".into()),
+            server_unit: Some("s.scope".into()),
+        };
+        let v = serde_json::to_value(&full).unwrap();
+        assert_eq!(serde_json::from_value::<DeathRecord>(v).unwrap(), full);
+        for c in Cause::ALL {
+            let v = serde_json::json!({"session_id": "s", "cause": c.as_str(), "new": 1});
+            let d: DeathRecord = serde_json::from_value(v).unwrap();
+            assert_eq!(d.cause, c);
+            assert_eq!(
+                (d.id, d.launch_gen, d.detected_at, d.fast),
+                (0, 0, 0, false)
+            );
+            assert_eq!(
+                (d.summary.as_str(), d.tail, d.exit_status),
+                ("", None, None)
+            );
+        }
+        for v in [
+            serde_json::json!({"session_id": "s"}),
+            serde_json::json!({"cause": "signal"}),
+            serde_json::json!({"session_id": "s", "cause": "oom"}),
+            serde_json::json!({"session_id": "s", "cause": "Signal"}),
+            serde_json::json!({"session_id": "s", "cause": 1}),
+        ] {
+            assert!(
+                serde_json::from_value::<DeathRecord>(v.clone()).is_err(),
+                "{v}"
+            );
+        }
     }
 }

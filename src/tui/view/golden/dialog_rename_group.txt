@@ -1,0 +1,63 @@
+# scene dialog_rename_group (src/tui/view/tests/golden.rs)
+== 100x30
+  0 | agent-swarm  ◉ 1 waiting · ● 1 running · ○ 1 idle · ✕ 1 error · ■ 1 stopped        tmux ✓ · v##### |
+  1 |  All 5   ◉ 1   ● 1   ○ 1   ✕ 1   ■ 1                                                               |
+  2 | SESSIONS 5 ────────────────────────────┬─ PREVIEW ─────────────────────────────────────────────────|
+  3 | ▾ (ungrouped) (1)                  ✕ 1 │ ▾ work                                            ◉ 1 ● 1 |
+  4 | └─ ✕ 日本語のタイトルはとても…  claude │                                                           |
+  5 | ▾ work (3)                     ◉ 1 ● 1 │ Sessions      3 · ◉ 1 waiting · ● 1 running · ○ 1 idle    |
+  6 | ├─ ● api                        claude │ State         expanded                                    |
+  7 | │  └─ ◉ api-tests               claude │                                                           |
+  8 | └─ ○ a really long session tit… claude │                                                           |
+  9 | ▾ personal (1)                         │                                                           |
+ 10 | └─ ■ docs                       claude │                                                           |
+ 11 |                 ┏ Rename group 'work' ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓──────────────── |
+ 12 |                 ┃                                                                ┃    running · 5s |
+ 13 |                 ┃ ▌ name  work                                                   ┃    waiting · 5s |
+ 14 |                 ┃                                                                ┃t po…  idle · 5s |
+ 15 |                 ┃ Enter save · Esc cancel                                        ┃                 |
+ 16 |                 ┃                                                                ┃                 |
+ 17 |                 ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                 |
+ 18 |                                        │                                                           |
+ 19 |                                        │                                                           |
+ 20 |                                        │                                                           |
+ 21 |                                        │                                                           |
+ 22 |                                        │                                                           |
+ 23 |                                        │                                                           |
+ 24 |                                        │                                                           |
+ 25 |                                        │                                                           |
+ 26 |                                        │                                                           |
+ 27 |                                        │                                                           |
+ 28 |────────────────────────────────────────┴───────────────────────────────────────────────────────────|
+ 29 |  ⏎  fold   n  new session here  │   /  filter   ⇥  status   w  waiting       │   ?  keys   q  quit |
+-- styles
+  0 0-99 -/-+DIM
+  1 0-99 -/-+DIM
+  2 0-99 -/-+DIM
+  3 0-99 -/-+DIM
+  4 0-6 -/-+DIM  8 -/-+DIM  10 -/-+DIM  12 -/-+DIM  14 -/-+DIM  16 -/-+DIM  18 -/-+DIM  20 -/-+DIM  22 -/-+DIM  24 -/-+DIM  26 -/-+DIM  28 -/-+DIM  30-99 -/-+DIM
+  5 0-99 -/-+DIM
+  6 0-99 -/-+DIM
+  7 0-99 -/-+DIM
+  8 0-99 -/-+DIM
+  9 0-99 -/-+DIM
+ 10 0-99 -/-+DIM
+ 11 0-16 -/-+DIM  17 Blue/-  18-38 Blue/-+BOLD  39-82 Blue/-  83-99 -/-+DIM
+ 12 0-16 -/-+DIM  17 Blue/-  82 Blue/-  83-99 -/-+DIM
+ 13 0-16 -/-+DIM  17 Blue/-  19-25 Blue/-+BOLD  26-80 -/-+REVERSED  82 Blue/-  83-99 -/-+DIM
+ 14 0-16 -/-+DIM  17 Blue/-  82 Blue/-  83-99 -/-+DIM
+ 15 0-16 -/-+DIM  17 Blue/-  19-41 -/-+DIM  82 Blue/-  83-99 -/-+DIM
+ 16 0-16 -/-+DIM  17 Blue/-  82 Blue/-  83-99 -/-+DIM
+ 17 0-16 -/-+DIM  17-82 Blue/-  83-99 -/-+DIM
+ 18 0-99 -/-+DIM
+ 19 0-99 -/-+DIM
+ 20 0-99 -/-+DIM
+ 21 0-99 -/-+DIM
+ 22 0-99 -/-+DIM
+ 23 0-99 -/-+DIM
+ 24 0-99 -/-+DIM
+ 25 0-99 -/-+DIM
+ 26 0-99 -/-+DIM
+ 27 0-99 -/-+DIM
+ 28 0-99 -/-+DIM
+ 29 0-99 -/-+DIM

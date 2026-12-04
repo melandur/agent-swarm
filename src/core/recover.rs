@@ -29,7 +29,12 @@ use crate::core::tmux::TmuxSnapshot;
 #[derive(Debug, Clone)]
 pub struct RecoverOptions {
     pub dry_run: bool,
+    /// Only this group (exactly as `-g <group>` always meant).
     pub group: Option<String>,
+    /// Only these groups (`recover -g a -g b`; `""` is the ungrouped
+    /// sessions, as in `api snapshot --group`). With `group` as well: the
+    /// sessions of any of them. Neither: every session.
+    pub groups: Vec<String>,
     /// Restart at most this many sessions.
     pub limit: Option<usize>,
     /// Pause between two starts.
@@ -43,6 +48,7 @@ impl Default for RecoverOptions {
         RecoverOptions {
             dry_run: false,
             group: None,
+            groups: Vec::new(),
             limit: None,
             spacing: Duration::from_secs(2),
             verify: Duration::from_secs(10),
@@ -61,7 +67,7 @@ pub struct Candidate {
 }
 
 /// What happened to one candidate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
     /// Dry run: would be restarted.
@@ -80,10 +86,16 @@ pub enum Outcome {
     Skipped,
     /// Not attempted: `--limit` reached.
     NotAttempted,
+    /// Read back from another machine's report (`tui::remote_actions`):
+    /// an outcome word this version does not know (a newer agent-swarm
+    /// there). Never written by this version; neither success nor failure.
+    #[serde(other)]
+    Unknown,
 }
 
-/// One line of the report.
-#[derive(Debug, Clone, Serialize)]
+/// One line of the report (read back by another machine's TUI: see
+/// `tui::remote_actions`).
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct RecoverItem {
     pub id: String,
     pub title: String,
@@ -93,7 +105,8 @@ pub struct RecoverItem {
     pub previous_end: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct RecoverReport {
     pub dry_run: bool,
     pub items: Vec<RecoverItem>,
@@ -106,7 +119,8 @@ impl RecoverReport {
 }
 
 /// What the TUI banner shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct RecoverSummary {
     /// Sessions `recover` would restart.
     pub count: usize,
@@ -122,12 +136,52 @@ pub fn wanted_but_down<'a>(
     snap: &TmuxSnapshot,
     group: Option<&str>,
 ) -> Vec<&'a Session> {
+    wanted_but_down_where(sessions, snap, &in_group(group))
+}
+
+/// [`wanted_but_down`] among the sessions `keep` accepts. Pure.
+pub fn wanted_but_down_where<'a>(
+    sessions: &'a [Session],
+    snap: &TmuxSnapshot,
+    keep: &dyn Fn(&Session) -> bool,
+) -> Vec<&'a Session> {
     sessions
         .iter()
         .filter(|s| s.desired_running && s.archived_at.is_none() && !s.status.is_live())
         .filter(|s| !snap.pane_live(&s.tmux_session))
-        .filter(|s| group.is_none_or(|g| s.group.as_deref() == Some(g)))
+        .filter(|s| keep(s))
         .collect()
+}
+
+/// The filter of a `-g <group>` option (`None`: every session).
+fn in_group(group: Option<&str>) -> impl Fn(&Session) -> bool + '_ {
+    move |s: &Session| group.is_none_or(|g| s.group.as_deref() == Some(g))
+}
+
+/// The filter of repeated `-g` options: a session in any of `groups`
+/// (`""`: no group; names are compared trimmed, as
+/// [`crate::core::api::GroupSelection`] does); none given: every session.
+pub fn in_groups(groups: &[String]) -> impl Fn(&Session) -> bool + '_ {
+    move |s: &Session| {
+        groups.is_empty() || {
+            let g = s.group.as_deref().unwrap_or("").trim();
+            groups.iter().any(|x| x.trim() == g)
+        }
+    }
+}
+
+impl RecoverOptions {
+    /// `group` and `groups` together (empty: every session).
+    pub fn chosen_groups(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::with_capacity(self.groups.len() + 1);
+        for g in self.group.iter().chain(&self.groups) {
+            let g = g.trim().to_string();
+            if !out.contains(&g) {
+                out.push(g);
+            }
+        }
+        out
+    }
 }
 
 /// Why a session with these recent deaths (newest first) is not restarted.
@@ -146,7 +200,7 @@ pub fn skip_reason(s: &Session, recent: &[DeathRecord]) -> Option<String> {
 fn candidates_from(
     ctx: &Context,
     report: &PassReport,
-    group: Option<&str>,
+    keep: &dyn Fn(&Session) -> bool,
 ) -> Result<Vec<Candidate>> {
     // An unreliable view (tmux failed, or a server this process cannot
     // reach still runs sessions) must never lead to a second start.
@@ -156,7 +210,7 @@ fn candidates_from(
             report.tmux_error.as_deref().unwrap_or("unknown error")
         )));
     };
-    let down = wanted_but_down(&report.sessions, snap, group);
+    let down = wanted_but_down_where(&report.sessions, snap, keep);
     let ids: Vec<&str> = down.iter().map(|s| s.id.as_str()).collect();
     let mut recent = ctx.db.recent_deaths(&ids, 2)?;
     // A dry pass did not write its deaths: put them in front.
@@ -206,19 +260,40 @@ pub fn candidates(ctx: &Context, group: Option<&str>, dry_run: bool) -> Result<V
     } else {
         ctx.status_engine().pass()?
     };
-    candidates_from(ctx, &report, group)
+    candidates_from(ctx, &report, &in_group(group))
+}
+
+/// [`candidates`] in any of `groups` (see [`in_groups`]; empty: every
+/// session).
+pub fn candidates_in(ctx: &Context, groups: &[String], dry_run: bool) -> Result<Vec<Candidate>> {
+    let report = if dry_run {
+        ctx.status_pass_dry()?
+    } else {
+        ctx.status_engine().pass()?
+    };
+    candidates_from(ctx, &report, &in_groups(groups))
 }
 
 /// Banner data for a pass report (cheap: one small query, and only when
 /// something is down).
 pub fn summary(ctx: &Context, report: &PassReport, group: Option<&str>) -> Result<RecoverSummary> {
+    summary_where(ctx, report, &in_group(group))
+}
+
+/// [`summary`] among the sessions `keep` accepts (the groups of a machine
+/// shown on another one, see [`crate::core::api`]).
+pub fn summary_where(
+    ctx: &Context,
+    report: &PassReport,
+    keep: &dyn Fn(&Session) -> bool,
+) -> Result<RecoverSummary> {
     let (Some(snap), None) = (&report.snapshot, &report.tmux_error) else {
         return Ok(RecoverSummary::default());
     };
-    if wanted_but_down(&report.sessions, snap, group).is_empty() {
+    if wanted_but_down_where(&report.sessions, snap, keep).is_empty() {
         return Ok(RecoverSummary::default());
     }
-    let cands = candidates_from(ctx, report, group)?;
+    let cands = candidates_from(ctx, report, keep)?;
     let ok: Vec<&Candidate> = cands.iter().filter(|c| c.skip.is_none()).collect();
     Ok(RecoverSummary {
         count: ok.len(),
@@ -237,7 +312,7 @@ pub fn recover(
     opts: &RecoverOptions,
     progress: &mut dyn FnMut(&RecoverItem),
 ) -> Result<RecoverReport> {
-    let cands = candidates(ctx, opts.group.as_deref(), opts.dry_run)?;
+    let cands = candidates_in(ctx, &opts.chosen_groups(), opts.dry_run)?;
     let mut report = RecoverReport {
         dry_run: opts.dry_run,
         items: Vec::new(),
@@ -362,6 +437,12 @@ fn verify(ctx: &Context, started: &Session, window: Duration) -> Result<(Outcome
 
 /// Counts of a report for a one-line summary.
 pub fn report_line(r: &RecoverReport) -> String {
+    report_line_with(r, &|n| format!("{n} over --limit"))
+}
+
+/// [`report_line`] with the sessions not attempted worded by
+/// `not_attempted` (given their number, at least 1).
+pub fn report_line_with(r: &RecoverReport, not_attempted: &dyn Fn(usize) -> String) -> String {
     let mut parts: Vec<String> = Vec::new();
     let n = |o: Outcome| r.count(o);
     if r.dry_run {
@@ -387,8 +468,14 @@ pub fn report_line(r: &RecoverReport) -> String {
             n(Outcome::Skipped)
         ));
     }
+    if n(Outcome::Unknown) > 0 {
+        parts.push(format!(
+            "{} with an outcome this version does not know",
+            n(Outcome::Unknown)
+        ));
+    }
     if n(Outcome::NotAttempted) > 0 {
-        parts.push(format!("{} over --limit", n(Outcome::NotAttempted)));
+        parts.push(not_attempted(n(Outcome::NotAttempted)));
     }
     parts.join(", ")
 }
@@ -471,6 +558,54 @@ mod tests {
     }
 
     #[test]
+    fn several_groups_and_the_ungrouped_ones() {
+        let mut all = Vec::new();
+        for (id, g) in [("a", Some("work")), ("b", Some("other")), ("c", None)] {
+            let mut s = sample(id, id);
+            s.desired_running = true;
+            s.group = g.map(str::to_string);
+            all.push(s);
+        }
+        let snap = TmuxSnapshot::default();
+        let ids = |groups: &[&str]| -> Vec<String> {
+            let groups: Vec<String> = groups.iter().map(|g| g.to_string()).collect();
+            wanted_but_down_where(&all, &snap, &in_groups(&groups))
+                .iter()
+                .map(|s| s.id.clone())
+                .collect()
+        };
+        // none: every session
+        assert_eq!(ids(&[]), ["a", "b", "c"]);
+        // one: exactly what the single-group filter of `-g work` gives
+        let old: Vec<String> = wanted_but_down(&all, &snap, Some("work"))
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        assert_eq!(ids(&["work"]), old);
+        assert_eq!(ids(&["work"]), ["a"]);
+        // "" is the ungrouped sessions; several: any of them
+        assert_eq!(ids(&[""]), ["c"]);
+        assert_eq!(ids(&["work", ""]), ["a", "c"]);
+        assert_eq!(ids(&["work", "other", ""]), ["a", "b", "c"]);
+        // names compared trimmed, as `api snapshot --group` does
+        assert_eq!(ids(&[" other "]), ["b"]);
+        // a group nobody is in: nothing
+        assert!(ids(&["nope"]).is_empty());
+    }
+
+    #[test]
+    fn chosen_groups_join_group_and_groups() {
+        let mut o = RecoverOptions::default();
+        assert!(o.chosen_groups().is_empty());
+        o.group = Some("a".into());
+        assert_eq!(o.chosen_groups(), ["a"]);
+        o.groups = vec!["b".into(), " a ".into(), String::new(), String::new()];
+        assert_eq!(o.chosen_groups(), ["a", "b", ""]);
+        o.group = None;
+        assert_eq!(o.chosen_groups(), ["b", "a", ""]);
+    }
+
+    #[test]
     fn two_fast_deaths_in_a_row_are_left_alone() {
         let mut s = sample("s", "s");
         s.launch_gen = 5;
@@ -509,5 +644,46 @@ mod tests {
             items: vec![mk(Outcome::WouldRestart), mk(Outcome::NotAttempted)],
         };
         assert_eq!(report_line(&r), "1 would be restarted, 1 over --limit");
+        assert_eq!(
+            report_line_with(&r, &|n| format!("{n} left")),
+            "1 would be restarted, 1 left"
+        );
+    }
+
+    /// Review X3: another machine's report may carry an outcome word this
+    /// version does not know; it is read as `Unknown`, nothing else fails.
+    #[test]
+    fn an_unknown_outcome_word_is_read_as_unknown() {
+        let o: Outcome = serde_json::from_str("\"teleported\"").unwrap();
+        assert_eq!(o, Outcome::Unknown);
+        for (word, o) in [
+            ("would_restart", Outcome::WouldRestart),
+            ("up", Outcome::Up),
+            ("started_unconfirmed", Outcome::StartedUnconfirmed),
+            ("died", Outcome::Died),
+            ("failed", Outcome::Failed),
+            ("skipped", Outcome::Skipped),
+            ("not_attempted", Outcome::NotAttempted),
+        ] {
+            let json = format!("\"{word}\"");
+            assert_eq!(serde_json::from_str::<Outcome>(&json).unwrap(), o);
+            // what this version writes is unchanged
+            assert_eq!(serde_json::to_string(&o).unwrap(), json);
+        }
+        // not a word at all: still an error
+        assert!(serde_json::from_str::<Outcome>("5").is_err());
+        let item: RecoverItem = serde_json::from_str(
+            r#"{"id": "a", "title": "t", "outcome": "new_word", "detail": "", "previous_end": null}"#,
+        )
+        .unwrap();
+        assert_eq!(item.outcome, Outcome::Unknown);
+        let r = RecoverReport {
+            dry_run: false,
+            items: vec![item.clone(), item],
+        };
+        assert_eq!(
+            report_line(&r),
+            "0 up, 2 with an outcome this version does not know"
+        );
     }
 }

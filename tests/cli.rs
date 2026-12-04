@@ -2,6 +2,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
+#[path = "common/ssh.rs"]
+mod ssh_fixture;
 
 use std::io::Write;
 use std::process::Stdio;
@@ -884,4 +886,66 @@ fn session_show_decides_running_by_the_pane_not_the_status_word() {
              to start it again)"
         )
     );
+}
+
+/// Sessions in `work`, `other` and no group that were running when their
+/// tmux server went away (so `recover` has them as candidates).
+fn three_dead_sessions() -> Env {
+    let env = Env::new();
+    let work = env.work.to_string_lossy().into_owned();
+    env.run(&["add", &work, "-t", "w1", "-g", "work"]);
+    env.run(&["add", &work, "-t", "o1", "-g", "other"]);
+    env.run(&["add", &work, "-t", "loose"]);
+    for t in ["w1", "o1", "loose"] {
+        env.run(&["session", "start", t]);
+    }
+    assert!(env.tmux(&["kill-server"]).status.success());
+    env.run(&["list"]); // the status pass that records the deaths
+    env
+}
+
+/// `recover` at a terminal with several `-g` (and `""`, the sessions
+/// without a group) shows the plan of just those groups and asks; "n"
+/// restarts nothing, "y" restarts exactly those; a group with nothing to
+/// recover does not ask.
+#[test]
+fn recover_at_a_terminal_asks_for_the_chosen_groups_only() {
+    let env = three_dead_sessions();
+    let bin = ssh_fixture::q(common::BIN);
+    let shell = format!(
+        "{bin} recover -g nobody; echo \"RC0=$?\"\n\
+         {bin} recover -g ' work ' -g '' --spacing 0; echo \"RC1=$?\"\n\
+         {bin} recover -g work -g '' --spacing 0; echo \"RC2=$?\"\n"
+    );
+    let t = ssh_fixture::Terminal::run(&env, "xterm-256color", &shell);
+    let s = t.wait_for("Restart 2 session(s), one every ", secs(20));
+    assert!(s.contains("nothing to recover\nRC0=0"), "{s}");
+    let plan: String = s
+        .split("These sessions were meant to be running:")
+        .nth(1)
+        .unwrap()
+        .to_string();
+    assert!(plan.contains("w1") && plan.contains("loose"), "{s}");
+    assert!(!plan.contains("o1"), "{s}");
+    t.keys(&["n", "Enter"], false);
+    let s = t.wait_for("RC1=", secs(20));
+    assert!(s.contains("nothing restarted\nRC1=0"), "{s}");
+    assert_eq!(env.show("w1")["status"], "stopped");
+    // the second prompt
+    let deadline = Instant::now() + secs(20);
+    while t.screen().matches("Restart 2 session(s)").count() < 2 {
+        assert!(Instant::now() < deadline, "{}", t.screen());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    t.keys(&["y", "Enter"], false);
+    let s = t.wait_for("RC2=", secs(30));
+    assert!(s.contains("RC2=0"), "{s}");
+    for title in ["w1", "loose"] {
+        let v = env.show(title);
+        assert!(
+            env.tmux_has(v["tmux_session"].as_str().unwrap()),
+            "{title}: {s}"
+        );
+    }
+    assert_eq!(env.show("o1")["status"], "stopped");
 }

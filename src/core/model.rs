@@ -3,7 +3,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Session status. Stored lowercase in the database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -77,6 +77,18 @@ impl Serialize for Status {
     }
 }
 
+/// A value read from its word (`as_str`), for the snapshot API.
+fn from_word<'de, D: Deserializer<'de>, T: FromStr<Err = String>>(d: D) -> Result<T, D::Error> {
+    let s = String::deserialize(d)?;
+    s.parse().map_err(serde::de::Error::custom)
+}
+
+impl<'de> Deserialize<'de> for Status {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        from_word(d)
+    }
+}
+
 /// Who set the current status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StatusSource {
@@ -126,6 +138,12 @@ impl Serialize for StatusSource {
     }
 }
 
+impl<'de> Deserialize<'de> for StatusSource {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        from_word(d)
+    }
+}
+
 /// What runs in a session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Tool {
@@ -168,8 +186,16 @@ impl Serialize for Tool {
     }
 }
 
-/// One managed session (a row of the `sessions` table).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+impl<'de> Deserialize<'de> for Tool {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Tool::from_stored(&String::deserialize(d)?))
+    }
+}
+
+/// One managed session (a row of the `sessions` table). Read back
+/// leniently (the snapshot API): unknown fields are ignored, and fields
+/// that are not needed to identify a session default when missing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
     pub title: String,
@@ -183,29 +209,36 @@ pub struct Session {
     /// "permission_prompt", "turn-complete", ...).
     pub status_detail: Option<String>,
     /// Milliseconds since epoch.
+    #[serde(default)]
     pub status_updated_at: i64,
     /// Incremented on every status write; used for compare-and-set.
+    #[serde(default)]
     pub status_rev: i64,
     pub tmux_session: String,
     /// Claude conversation id (`--session-id` / `--resume`).
     pub tool_session_id: Option<String>,
     /// True once the conversation has content and can be `--resume`d.
+    #[serde(default)]
     pub tool_resumable: bool,
     pub parent_id: Option<String>,
+    #[serde(default)]
     pub created_at: i64,
     pub last_activity_at: Option<i64>,
     pub archived_at: Option<i64>,
     /// Incremented on every start; hook commands carry it so hooks from a
     /// previous process of the same session (e.g. a late SessionEnd during
     /// restart) are ignored.
+    #[serde(default)]
     pub launch_gen: i64,
     /// The session is meant to be running: set by start, cleared by an
     /// explicit stop or archive and by a clean exit (status 0). `recover`
     /// restarts sessions that have it but are not running.
+    #[serde(default)]
     pub desired_running: bool,
     /// The launch generation whose end has been dealt with (recorded as a
     /// death, or stopped by the user). `launch_gen > ended_gen` means the
     /// current launch is still open: its end has not been recorded yet.
+    #[serde(default)]
     pub ended_gen: i64,
     /// When the current (or last) launch started, ms.
     pub started_at: Option<i64>,
@@ -279,13 +312,17 @@ impl Session {
 }
 
 /// A session group (flat names; a `/` may be used as a visual hierarchy).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Group {
     pub name: String,
+    #[serde(default)]
     pub sort_order: i64,
+    #[serde(default)]
     pub collapsed: bool,
+    #[serde(default)]
     pub created_at: i64,
     /// Number of sessions in the group (filled by list queries).
+    #[serde(default)]
     pub session_count: i64,
 }
 
@@ -329,5 +366,133 @@ mod tests {
             serde_json::to_string(&Status::Waiting).unwrap(),
             "\"waiting\""
         );
+    }
+
+    /// Every field of a session set to something other than its default.
+    fn full_session_json() -> serde_json::Value {
+        serde_json::json!({
+            "id": "0a1b2c3d-1111-4222-8333-444455556666",
+            "title": "t",
+            "path": "/w",
+            "group": "g",
+            "tool": "aider",
+            "account": "work",
+            "status": "waiting",
+            "status_source": "hook",
+            "status_detail": "permission_prompt",
+            "status_updated_at": 5,
+            "status_rev": 6,
+            "tmux_session": "as-0a1b2c3d",
+            "tool_session_id": "c0ffee00-0000-4000-8000-000000000000",
+            "tool_resumable": true,
+            "parent_id": "p",
+            "created_at": 7,
+            "last_activity_at": 8,
+            "archived_at": 9,
+            "launch_gen": 10,
+            "desired_running": true,
+            "ended_gen": 11,
+            "started_at": 12,
+            "launch_boot_id": "b",
+            "launch_server_start": 13,
+            "launch_unit": "u.scope",
+            "launch_server_unit": "s.scope",
+            "launch_pane_id": "%1",
+            "launch_pane_pid": 14,
+            "launch_pane_start": 15,
+            "fork_from": "f"
+        })
+    }
+
+    /// The snapshot API reads a session back as written: every field
+    /// survives the round trip, a custom tool included.
+    #[test]
+    fn a_session_round_trips_through_json() {
+        let v = full_session_json();
+        let s: Session = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(s.tool, Tool::Custom("aider".into()));
+        assert_eq!(s.status, Status::Waiting);
+        assert_eq!(s.status_source, StatusSource::Hook);
+        assert_eq!(serde_json::to_value(&s).unwrap(), v);
+        let back: Session = serde_json::from_value(serde_json::to_value(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+    }
+
+    /// Lenient where api.rs says so: unknown fields are ignored, every
+    /// field not needed to identify a session may be missing (defaults:
+    /// 0, false, none); strict on what is needed and on status words.
+    #[test]
+    fn a_session_is_read_leniently_but_its_status_words_strictly() {
+        let mut v = full_session_json();
+        v["from_a_newer_version"] = serde_json::json!({"x": 1});
+        serde_json::from_value::<Session>(v).unwrap();
+        let minimal = serde_json::json!({
+            "id": "i", "title": "t", "path": "/w", "tool": "shell",
+            "status": "idle", "status_source": "tmux", "tmux_session": "as-i"
+        });
+        let s: Session = serde_json::from_value(minimal.clone()).unwrap();
+        assert_eq!(s.tool, Tool::Shell);
+        assert_eq!((s.status_updated_at, s.status_rev, s.created_at), (0, 0, 0));
+        assert_eq!((s.launch_gen, s.ended_gen), (0, 0));
+        assert!(!s.tool_resumable && !s.desired_running);
+        assert_eq!((s.group, s.parent_id, s.fork_from), (None, None, None));
+        for key in [
+            "id",
+            "title",
+            "path",
+            "tool",
+            "status",
+            "status_source",
+            "tmux_session",
+        ] {
+            let mut v = minimal.clone();
+            v.as_object_mut().unwrap().remove(key);
+            assert!(
+                serde_json::from_value::<Session>(v).is_err(),
+                "without {key}"
+            );
+        }
+        for (key, bad) in [
+            ("status", serde_json::json!("Idle")),
+            ("status", serde_json::json!("paused")),
+            ("status", serde_json::json!(3)),
+            ("status_source", serde_json::json!("")),
+            ("status_source", serde_json::json!("remote")),
+            ("tool", serde_json::json!(null)),
+        ] {
+            let mut v = minimal.clone();
+            v[key] = bad.clone();
+            assert!(
+                serde_json::from_value::<Session>(v).is_err(),
+                "{key} = {bad}"
+            );
+        }
+    }
+
+    /// A group needs only its name; the rest defaults, and it round trips.
+    #[test]
+    fn a_group_is_read_with_only_its_name_and_round_trips() {
+        let g: Group =
+            serde_json::from_value(serde_json::json!({"name": "w", "extra": 1})).unwrap();
+        assert_eq!(
+            g,
+            Group {
+                name: "w".into(),
+                sort_order: 0,
+                collapsed: false,
+                created_at: 0,
+                session_count: 0
+            }
+        );
+        let full = Group {
+            name: "a/b".into(),
+            sort_order: -2,
+            collapsed: true,
+            created_at: 3,
+            session_count: 4,
+        };
+        let back: Group = serde_json::from_value(serde_json::to_value(&full).unwrap()).unwrap();
+        assert_eq!(back, full);
+        assert!(serde_json::from_value::<Group>(serde_json::json!({"sort_order": 1})).is_err());
     }
 }

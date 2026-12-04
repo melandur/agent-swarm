@@ -677,3 +677,60 @@ fn same_titled_sessions_in_two_groups_run_side_by_side() {
     env.run(&["session", "stop", "beta/other"]);
     assert!(!env.tmux_has(ta) && !env.tmux_has(tb));
 }
+
+/// `recover -g` repeats (what the TUI runs on another machine for the
+/// groups shown from there): `-g work -g ""` restarts what was running in
+/// `work` and in no group; one `-g` is the one group; none is everything.
+#[test]
+fn recover_takes_several_groups_and_the_ungrouped_ones() {
+    let env = Env::new();
+    let work = env.work.to_string_lossy().into_owned();
+    env.run(&["add", &work, "-t", "w1", "-g", "work"]);
+    env.run(&["add", &work, "-t", "o1", "-g", "other"]);
+    env.run(&["add", &work, "-t", "loose"]);
+    for t in ["w1", "o1", "loose"] {
+        env.run(&["session", "start", t]);
+    }
+    assert!(env.tmux(&["kill-server"]).status.success());
+    env.run(&["list"]); // the status pass that records the deaths
+    let titles = |v: &Value| -> Vec<String> {
+        let mut t: Vec<String> = v["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["title"].as_str().unwrap().to_string())
+            .collect();
+        t.sort();
+        t
+    };
+    let dry = |groups: &[&str]| -> Vec<String> {
+        let mut a = vec!["recover", "--dry-run"];
+        for g in groups {
+            a.extend(["-g", g]);
+        }
+        titles(&env.json(&a))
+    };
+    assert_eq!(dry(&[]), ["loose", "o1", "w1"]);
+    assert_eq!(dry(&["work"]), ["w1"]);
+    assert_eq!(dry(&["other"]), ["o1"]);
+    assert_eq!(dry(&[""]), ["loose"]);
+    assert_eq!(dry(&["work", ""]), ["loose", "w1"]);
+    assert_eq!(dry(&["work", "work"]), ["w1"]);
+    assert_eq!(dry(&[" work ", "other", ""]), ["loose", "o1", "w1"]);
+    assert!(dry(&["nobody"]).is_empty());
+    // without --yes and without a terminal: refused, nothing started
+    let e = env.run_fail(&["recover", "-g", "work", "-g", ""]);
+    assert!(e.contains("recover would restart 2 session(s)"), "{e}");
+
+    let done = env.json(&["recover", "--yes", "--spacing", "0", "-g", "work", "-g", ""]);
+    assert_eq!(titles(&done), ["loose", "w1"]);
+    for i in done["items"].as_array().unwrap() {
+        assert_eq!(i["outcome"], "up", "{i:#}");
+    }
+    for t in ["w1", "loose"] {
+        assert!(env.tmux_has(env.show(t)["tmux_session"].as_str().unwrap()));
+    }
+    // `other` was not touched; it is what is left
+    assert_eq!(env.show("o1")["status"], "stopped");
+    assert_eq!(dry(&[]), ["o1"]);
+}

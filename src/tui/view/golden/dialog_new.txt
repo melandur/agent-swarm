@@ -1,0 +1,143 @@
+# scene dialog_new (src/tui/view/tests/golden.rs)
+== 120x30
+  0 | ● ● ○ agent-swarm  ◉ 1 waiting · ● 1 running · ○ 1 idle · ✕ 1 error · ■ 1 stopped         pass 2.3ms · tmux ✓ · v##### |
+  1 |  All 5   ◉ 1   ● 1   ○ 1   ✕ 1   ■ 1                                                                                   |
+  2 | SESSIONS 5 ────────────────────────────────────┬─ PREVIEW ─────────────────────────────────────────────────────────────|
+  3 | ▾ (ungrouped) (1)                          ✕ 1 │ 日本語のタイトルはとても長いです本当に長い  ✕ error           claude  |
+  4 | └─ ✕ 日本語のタイトルはとても長いです…  claude │                                                                       |
+  5 | ▾ work (3)                             ◉ 1 ● 1 │ Status        ✕ error · 1m ago                                        |
+  6 | ├─ ● api            ┏ New session ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓ す本当に長い        |
+  7 | │  └─ ◉ api-tests  t┃                                                                            ┃                     |
+  8 | └─ ○ a really long s┃ ▌ Name      optional: defaults to the directory name                       ┃                     |
+  9 | ▾ personal (1)      ┃                                                                            ┃                     |
+ 10 | └─ ■ docs           ┃   Path      /work/日本語のタイトルはとても長いです本当に長い               ┃                     |
+ 11 |                     ┃                                                                            ┃──────────────────── |
+ 12 |                     ┃   Group     none                                                           ┃                     |
+ 13 |                     ┃                                                                            ┃                     |
+ 14 |                     ┃   Tool        claude                                                       ┃                     |
+ 15 |                     ┃                                                                            ┃                     |
+ 16 |                     ┃   Account     default                                                      ┃                     |
+ 17 |                     ┃                                                                            ┃                     |
+ 18 |                     ┃   Start       yes                                                          ┃                     |
+ 19 |                     ┃                                                                            ┃                     |
+ 20 |                     ┃                                                                            ┃                     |
+ 21 |                     ┃ Tab/↑↓ field · ←→ change · Enter create · Esc cancel                       ┃                     |
+ 22 |                     ┃                                                                            ┃                     |
+ 23 |                     ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛                     |
+ 24 |                                                │                                                                       |
+ 25 |                                                │                                                                       |
+ 26 |                                                │                                                                       |
+ 27 |                                                │                                                                       |
+ 28 |────────────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────|
+ 29 |  ⏎  start+attach   s  start   n  new   d  delete  │   /  filter   ⇥  status   w  waiting         │   ?  keys   q  quit |
+-- styles
+  0 0-119 -/-+DIM
+  1 0-119 -/-+DIM
+  2 0-119 -/-+DIM
+  3 0-50 -/-+DIM  52 -/-+DIM  54 -/-+DIM  56 -/-+DIM  58 -/-+DIM  60 -/-+DIM  62 -/-+DIM  64 -/-+DIM  66 -/-+DIM  68 -/-+DIM  70 -/-+DIM  72 -/-+DIM  74 -/-+DIM  76 -/-+DIM  78 -/-+DIM  80 -/-+DIM  82 -/-+DIM  84 -/-+DIM  86 -/-+DIM  88 -/-+DIM  90 -/-+DIM  92-119 -/-+DIM
+  4 0-6 -/-+DIM  8 -/-+DIM  10 -/-+DIM  12 -/-+DIM  14 -/-+DIM  16 -/-+DIM  18 -/-+DIM  20 -/-+DIM  22 -/-+DIM  24 -/-+DIM  26 -/-+DIM  28 -/-+DIM  30 -/-+DIM  32 -/-+DIM  34 -/-+DIM  36 -/-+DIM  38-119 -/-+DIM
+  5 0-119 -/-+DIM
+  6 0-20 -/-+DIM  21 Green/-  22-34 Green/-+BOLD  35-98 Green/-  99-100 -/-+DIM  102 -/-+DIM  104 -/-+DIM  106 -/-+DIM  108 -/-+DIM  110 -/-+DIM  112-119 -/-+DIM
+  7 0-20 -/-+DIM  21 Green/-  98 Green/-  99-119 -/-+DIM
+  8 0-20 -/-+DIM  21 Green/-  23-32 Blue/-+BOLD  34 -/-+REVERSED  35-74 -/-+DIM+ITALIC+REVERSED  75-96 -/-+REVERSED  98 Green/-  99-119 -/-+DIM
+  9 0-20 -/-+DIM  21 Green/-  98 Green/-  99-119 -/-+DIM
+ 10 0-20 -/-+DIM  21 Green/-  34-41 -/-+UNDERLINED  43 -/-+UNDERLINED  45 -/-+UNDERLINED  47 -/-+UNDERLINED  49 -/-+UNDERLINED  51 -/-+UNDERLINED  53 -/-+UNDERLINED  55 -/-+UNDERLINED  57 -/-+UNDERLINED  59 -/-+UNDERLINED  61 -/-+UNDERLINED  63 -/-+UNDERLINED  65 -/-+UNDERLINED  67 -/-+UNDERLINED  69 -/-+UNDERLINED  71 -/-+UNDERLINED  73 -/-+UNDERLINED  75 -/-+UNDERLINED  77 -/-+UNDERLINED  79 -/-+UNDERLINED  81 -/-+UNDERLINED  83-96 -/-+UNDERLINED  98 Green/-  99-119 -/-+DIM
+ 11 0-20 -/-+DIM  21 Green/-  98 Green/-  99-119 -/-+DIM
+ 12 0-20 -/-+DIM  21 Green/-  34 -/-+UNDERLINED  35-38 -/-+DIM+ITALIC+UNDERLINED  39-96 -/-+UNDERLINED  98 Green/-  99-119 -/-+DIM
+ 13 0-20 -/-+DIM  21 Green/-  98 Green/-  99-119 -/-+DIM
+ 14 0-20 -/-+DIM  21 Green/-  34-96 -/-+UNDERLINED  98 Green/-  99-119 -/-+DIM
+ 15 0-20 -/-+DIM  21 Green/-  98 Green/-  99-119 -/-+DIM
+ 16 0-20 -/-+DIM  21 Green/-  34-96 -/-+UNDERLINED  98 Green/-  99-119 -/-+DIM
+ 17 0-20 -/-+DIM  21 Green/-  98 Green/-  99-119 -/-+DIM
+ 18 0-20 -/-+DIM  21 Green/-  34-96 -/-+UNDERLINED  98 Green/-  99-119 -/-+DIM
+ 19 0-20 -/-+DIM  21 Green/-  98 Green/-  99-119 -/-+DIM
+ 20 0-20 -/-+DIM  21 Green/-  98 Green/-  99-119 -/-+DIM
+ 21 0-20 -/-+DIM  21 Green/-  23-74 -/-+DIM  98 Green/-  99-119 -/-+DIM
+ 22 0-20 -/-+DIM  21 Green/-  98 Green/-  99-119 -/-+DIM
+ 23 0-20 -/-+DIM  21-98 Green/-  99-119 -/-+DIM
+ 24 0-119 -/-+DIM
+ 25 0-119 -/-+DIM
+ 26 0-119 -/-+DIM
+ 27 0-119 -/-+DIM
+ 28 0-119 -/-+DIM
+ 29 0-119 -/-+DIM
+== 80x24
+  0 | agent-swarm  ◉ 1 ● 1 ○ 1 ✕ 1 ■ 1                               tmux ✓ · v##### |
+  1 |  All 5   ◉ 1   ● 1   ○ 1   ✕ 1   ■ 1                                           |
+  2 | SESSIONS 5 ────────────────────┬─ PREVIEW ─────────────────────────────────────|
+  3 | ┏ New session ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓ |
+  4 | ┃                                                                            ┃ |
+  5 | ┃ ▌ Name      optional: defaults to the directory name                       ┃ |
+  6 | ┃                                                                            ┃ |
+  7 | ┃   Path      /work/日本語のタイトルはとても長いです本当に長い               ┃ |
+  8 | ┃                                                                            ┃ |
+  9 | ┃   Group     none                                                           ┃ |
+ 10 | ┃                                                                            ┃ |
+ 11 | ┃   Tool        claude                                                       ┃ |
+ 12 | ┃                                                                            ┃ |
+ 13 | ┃   Account     default                                                      ┃ |
+ 14 | ┃                                                                            ┃ |
+ 15 | ┃   Start       yes                                                          ┃ |
+ 16 | ┃                                                                            ┃ |
+ 17 | ┃                                                                            ┃ |
+ 18 | ┃ Tab/↑↓ field · ←→ change · Enter create · Esc cancel                       ┃ |
+ 19 | ┃                                                                            ┃ |
+ 20 | ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛ |
+ 21 |                                │                                               |
+ 22 |────────────────────────────────┴───────────────────────────────────────────────|
+ 23 |  ⏎  start+attach   s  start   n  new  │   /  filter      │   ?  keys   q  quit |
+-- styles
+  0 0-79 -/-+DIM
+  1 0-79 -/-+DIM
+  2 0-79 -/-+DIM
+  3 0 -/-+DIM  1 Green/-  2-14 Green/-+BOLD  15-78 Green/-  79 -/-+DIM
+  4 0 -/-+DIM  1 Green/-  78 Green/-  79 -/-+DIM
+  5 0 -/-+DIM  1 Green/-  3-12 Blue/-+BOLD  14 -/-+REVERSED  15-54 -/-+DIM+ITALIC+REVERSED  55-76 -/-+REVERSED  78 Green/-  79 -/-+DIM
+  6 0 -/-+DIM  1 Green/-  78 Green/-  79 -/-+DIM
+  7 0 -/-+DIM  1 Green/-  14-21 -/-+UNDERLINED  23 -/-+UNDERLINED  25 -/-+UNDERLINED  27 -/-+UNDERLINED  29 -/-+UNDERLINED  31 -/-+UNDERLINED  33 -/-+UNDERLINED  35 -/-+UNDERLINED  37 -/-+UNDERLINED  39 -/-+UNDERLINED  41 -/-+UNDERLINED  43 -/-+UNDERLINED  45 -/-+UNDERLINED  47 -/-+UNDERLINED  49 -/-+UNDERLINED  51 -/-+UNDERLINED  53 -/-+UNDERLINED  55 -/-+UNDERLINED  57 -/-+UNDERLINED  59 -/-+UNDERLINED  61 -/-+UNDERLINED  63-76 -/-+UNDERLINED  78 Green/-  79 -/-+DIM
+  8 0 -/-+DIM  1 Green/-  78 Green/-  79 -/-+DIM
+  9 0 -/-+DIM  1 Green/-  14 -/-+UNDERLINED  15-18 -/-+DIM+ITALIC+UNDERLINED  19-76 -/-+UNDERLINED  78 Green/-  79 -/-+DIM
+ 10 0 -/-+DIM  1 Green/-  78 Green/-  79 -/-+DIM
+ 11 0 -/-+DIM  1 Green/-  14-76 -/-+UNDERLINED  78 Green/-  79 -/-+DIM
+ 12 0 -/-+DIM  1 Green/-  78 Green/-  79 -/-+DIM
+ 13 0 -/-+DIM  1 Green/-  14-76 -/-+UNDERLINED  78 Green/-  79 -/-+DIM
+ 14 0 -/-+DIM  1 Green/-  78 Green/-  79 -/-+DIM
+ 15 0 -/-+DIM  1 Green/-  14-76 -/-+UNDERLINED  78 Green/-  79 -/-+DIM
+ 16 0 -/-+DIM  1 Green/-  78 Green/-  79 -/-+DIM
+ 17 0 -/-+DIM  1 Green/-  78 Green/-  79 -/-+DIM
+ 18 0 -/-+DIM  1 Green/-  3-54 -/-+DIM  78 Green/-  79 -/-+DIM
+ 19 0 -/-+DIM  1 Green/-  78 Green/-  79 -/-+DIM
+ 20 0 -/-+DIM  1-78 Green/-  79 -/-+DIM
+ 21 0-79 -/-+DIM
+ 22 0-79 -/-+DIM
+ 23 0-79 -/-+DIM
+== 50x14
+  0 |┏ New session ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓|
+  1 |┃                                                ┃|
+  2 |┃ ▌ Name      optional: defaults to the directo… ┃|
+  3 |┃   Path      イトルはとても長いです本当に長い   ┃|
+  4 |┃   Group     none                               ┃|
+  5 |┃   Tool        claude                           ┃|
+  6 |┃   Account     default                          ┃|
+  7 |┃   Start       yes                              ┃|
+  8 |┃                                                ┃|
+  9 |┃                                                ┃|
+ 10 |┃ Tab/↑↓ field · ←→ change · Enter create · Esc  ┃|
+ 11 |┃                                                ┃|
+ 12 |┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛|
+ 13 |  ⏎  start+attach   n  new  │   ?  keys   q  quit |
+-- styles
+  0 0 Green/-  1-13 Green/-+BOLD  14-49 Green/-
+  1 0 Green/-  49 Green/-
+  2 0 Green/-  2-11 Blue/-+BOLD  13 -/-+REVERSED  14-47 -/-+DIM+ITALIC+REVERSED  49 Green/-
+  3 0 Green/-  13-14 -/-+UNDERLINED  16 -/-+UNDERLINED  18 -/-+UNDERLINED  20 -/-+UNDERLINED  22 -/-+UNDERLINED  24 -/-+UNDERLINED  26 -/-+UNDERLINED  28 -/-+UNDERLINED  30 -/-+UNDERLINED  32 -/-+UNDERLINED  34 -/-+UNDERLINED  36 -/-+UNDERLINED  38 -/-+UNDERLINED  40 -/-+UNDERLINED  42 -/-+UNDERLINED  44 -/-+UNDERLINED  46-47 -/-+UNDERLINED  49 Green/-
+  4 0 Green/-  13 -/-+UNDERLINED  14-17 -/-+DIM+ITALIC+UNDERLINED  18-47 -/-+UNDERLINED  49 Green/-
+  5 0 Green/-  13-47 -/-+UNDERLINED  49 Green/-
+  6 0 Green/-  13-47 -/-+UNDERLINED  49 Green/-
+  7 0 Green/-  13-47 -/-+UNDERLINED  49 Green/-
+  8 0 Green/-  49 Green/-
+  9 0 Green/-  49 Green/-
+ 10 0 Green/-  2-47 -/-+DIM  49 Green/-
+ 11 0 Green/-  49 Green/-
+ 12 0-49 Green/-
+ 13 0-49 -/-+DIM
