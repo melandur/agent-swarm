@@ -73,12 +73,23 @@ const LOG_LEVEL_OPTS: [&str; 2] = ["-o", "LogLevel=INFO"];
 /// line fails ("Cannot execute command-line and remote command").
 const NO_REMOTE_COMMAND_OPTS: [&str; 2] = ["-o", "RemoteCommand=none"];
 
-/// First on every call: none of the port forwards of the user's ssh config
-/// on agent-swarm's own connections. A `LocalForward` there would otherwise
+/// First on every call: none of the forwards of the user's ssh config on
+/// agent-swarm's own connections. A `LocalForward` there would otherwise
 /// be bound by the shared connection (and its port taken from the user's
 /// own ssh), and with `ExitOnForwardFailure yes` a direct login fails while
-/// another ssh holds the port.
-const CLEAR_FORWARDS_OPTS: [&str; 2] = ["-o", "ClearAllForwardings=yes"];
+/// another ssh holds the port. No agent and no X11 forwarding either
+/// (`ClearAllForwardings` clears only port forwards): agent-swarm needs
+/// neither, and with `ForwardAgent yes` the other machine could use this
+/// machine's ssh-agent for as long as the shared connection is open (its
+/// polls, every few seconds, would ask for it again and again).
+const CLEAR_FORWARDS_OPTS: [&str; 6] = [
+    "-o",
+    "ClearAllForwardings=yes",
+    "-o",
+    "ForwardAgent=no",
+    "-o",
+    "ForwardX11=no",
+];
 
 /// The guard, on every call made over the shared connection (commands and
 /// `-O check` / `-O exit`), before `[ssh] args` (ssh keeps the first value
@@ -589,6 +600,27 @@ impl Ssh {
         a.push(if tty { "-tt" } else { "-T" }.into());
         a.extend(["--".into(), host.dest.clone(), line.to_string()]);
         a
+    }
+
+    /// A direct login that may ask nothing (`BatchMode=yes`, no connection
+    /// sharing), running `true` there, under `[ssh] connect_timeout_ms`:
+    /// `host setup` asks whether a key lets this user in, and whether the
+    /// host key is known, before anything is saved. The output is ssh's
+    /// (255 and its stderr when the login failed, see [`classify`]). The
+    /// host key must be known already (`StrictHostKeyChecking=ask`, which
+    /// never asks here): an `accept-new` or `no` in the user's ssh config
+    /// would take an unknown key without anybody seeing its fingerprint,
+    /// and `no` would even log in past a changed one.
+    pub fn probe_login(&self, host: &Remote) -> Result<Output, SshError> {
+        let mut a = strings(&LOG_LEVEL_OPTS);
+        a.extend(strings(&[
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "StrictHostKeyChecking=ask",
+        ]));
+        a.extend(self.direct_args(host, "true", false));
+        self.exec(host, "probe", &a, None, self.connect_timeout)
     }
 
     /// `-O check`, under a short timeout. No socket file: `Closed` without
@@ -1725,13 +1757,56 @@ pub fn remote_command(bin: &str, args: &[String]) -> String {
     } else if let Some(rest) = bin.strip_prefix("~/") {
         format!("\"$HOME\"/{}", remote_quote(rest))
     } else {
-        remote_quote(bin)
+        let q = remote_quote(bin);
+        // A plain word first on the line is read as an assignment when it
+        // holds `=` (`x=y/agent-swarm` would run the first argument), and
+        // a keyword as the keyword: quoted, either is the program's name.
+        if q == bin && (bin.contains('=') || SHELL_KEYWORDS.contains(&bin)) {
+            format!("'{bin}'")
+        } else {
+            q
+        }
     };
     std::iter::once(prog)
         .chain(args.iter().map(|a| remote_quote(a)))
         .collect::<Vec<_>>()
         .join(" ")
 }
+
+/// Words that sh, bash, zsh or fish read as a keyword first on a command
+/// line (those that [`remote_quote`] would leave plain).
+const SHELL_KEYWORDS: &[&str] = &[
+    "and",
+    "begin",
+    "builtin",
+    "case",
+    "command",
+    "coproc",
+    "do",
+    "done",
+    "elif",
+    "else",
+    "end",
+    "esac",
+    "exec",
+    "fi",
+    "for",
+    "foreach",
+    "function",
+    "if",
+    "in",
+    "nocorrect",
+    "noglob",
+    "not",
+    "or",
+    "repeat",
+    "select",
+    "switch",
+    "then",
+    "time",
+    "until",
+    "while",
+];
 
 /// One word of a remote command line, quoted so that POSIX shells and fish
 /// read it the same: runs of ordinary characters in single quotes, and

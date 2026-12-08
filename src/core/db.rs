@@ -1434,6 +1434,32 @@ impl Db {
         })
     }
 
+    /// Store the value of `from` under `to` instead (replacing what `to`
+    /// held). With no value at `from`, `to` is removed too: afterwards `to`
+    /// holds what `from` held, and nothing else. Returns whether `from` had
+    /// a value.
+    pub fn move_meta(&self, from: &str, to: &str) -> Result<bool> {
+        if from == to {
+            return Ok(self.get_meta(from)?.is_some());
+        }
+        self.write(|tx| {
+            let value: Option<String> = tx
+                .query_row("SELECT value FROM meta WHERE key = ?1", [from], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            tx.execute("DELETE FROM meta WHERE key = ?1", [to])?;
+            if let Some(v) = &value {
+                tx.execute(
+                    "INSERT INTO meta(key, value) VALUES (?1, ?2)",
+                    params![to, v],
+                )?;
+                tx.execute("DELETE FROM meta WHERE key = ?1", [from])?;
+            }
+            Ok(value.is_some())
+        })
+    }
+
     /// The value of `key`, storing `value` first when there is none (the
     /// first writer wins). Returns the stored value.
     pub fn meta_or_insert(&self, key: &str, value: &str) -> Result<String> {
@@ -2230,6 +2256,26 @@ pub(crate) mod tests {
         db.set_meta("k", "v").unwrap();
         db.set_meta("k", "w").unwrap();
         assert_eq!(db.get_meta("k").unwrap().as_deref(), Some("w"));
+    }
+
+    #[test]
+    fn meta_moves_to_another_key() {
+        let db = Db::open_in_memory().unwrap();
+        db.set_meta("tui.host.a", "A").unwrap();
+        db.set_meta("tui.host.b", "B").unwrap();
+        db.set_meta("other", "O").unwrap();
+        // moved, replacing what was there
+        assert!(db.move_meta("tui.host.a", "tui.host.b").unwrap());
+        assert_eq!(db.get_meta("tui.host.a").unwrap(), None);
+        assert_eq!(db.get_meta("tui.host.b").unwrap().as_deref(), Some("A"));
+        // nothing to move: the target is cleared (no stale value stays)
+        db.set_meta("tui.host.c", "stale").unwrap();
+        assert!(!db.move_meta("tui.host.none", "tui.host.c").unwrap());
+        assert_eq!(db.get_meta("tui.host.c").unwrap(), None);
+        // onto itself: kept
+        assert!(db.move_meta("tui.host.b", "tui.host.b").unwrap());
+        assert_eq!(db.get_meta("tui.host.b").unwrap().as_deref(), Some("A"));
+        assert_eq!(db.get_meta("other").unwrap().as_deref(), Some("O"));
     }
 
     /// Many threads, each with its own connection, writing concurrently:

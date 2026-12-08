@@ -24,6 +24,7 @@ use serde_json::json;
 use super::args::{HostAddArgs, HostCmd, HostConnectArgs, HostGroupsArgs};
 
 pub mod install;
+pub mod setup;
 use super::output::{self, clean};
 use super::print_json;
 use crate::core::api::{self, GroupSelection, Snapshot};
@@ -48,7 +49,9 @@ pub fn run(c: HostCmd, json: bool) -> Result<ExitCode> {
     let ssh = Ssh::new(&cfg.ssh, &paths.runtime_dir);
     match c {
         HostCmd::Add(a) => add(&paths, &a, json),
+        HostCmd::Setup(a) => setup::setup(&paths, &cfg, &ssh, &a, json),
         HostCmd::Rm { name } => rm(&paths, &cfg, &ssh, &name, json),
+        HostCmd::Rename { old, new } => rename(&paths, &cfg, &ssh, &old, &new, json),
         HostCmd::List => list(&cfg, &ssh, json),
         HostCmd::Check { names } => check(&cfg, &ssh, &names, json),
         HostCmd::Connect(a) => connect(&cfg, &ssh, &a, json),
@@ -185,18 +188,23 @@ fn add(paths: &Paths, a: &HostAddArgs, json: bool) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn rm(paths: &Paths, cfg: &Config, ssh: &Ssh, name: &str, json: bool) -> Result<ExitCode> {
-    let host = remote_of(cfg, name)?;
-    // Without the entry no agent-swarm command could close it any more. A
-    // control path that is refused (too long, or a character ssh would
+/// Close the connection to `host` before its entry goes or takes another
+/// name: the connection is found by the name (its control socket is
+/// `<runtime>/ssh/<name>.sock`), so afterwards no agent-swarm command could
+/// close it any more. Returns whether one was open. `again` is the command
+/// to run again (`rm lab`), named in the error, which says that
+/// nothing was changed.
+fn close_first(ssh: &Ssh, host: &Remote, again: &str) -> Result<bool> {
+    let name = &host.name;
+    // A control path that is refused (too long, or a character ssh would
     // misread) was never used: no connection can exist there.
-    let was_connected = match ssh.control_path(&host) {
+    match ssh.control_path(host) {
         Err(e) => {
-            log::info!("host rm {name}: no connection can exist ({e})");
-            false
+            log::info!("host {again}: no connection can exist ({e})");
+            Ok(false)
         }
-        Ok(cp) => match ssh.disconnect(&host) {
-            Ok(was) => was,
+        Ok(cp) => match ssh.disconnect(host) {
+            Ok(was) => Ok(was),
             // A runtime directory that is not private is refused before
             // ssh runs. With no socket file of this machine in it, nothing
             // can be open that this command could close (looking at the
@@ -205,21 +213,26 @@ fn rm(paths: &Paths, cfg: &Config, ssh: &Ssh, name: &str, json: bool) -> Result<
                 if std::fs::symlink_metadata(&cp)
                     .is_err_and(|m| m.kind() == std::io::ErrorKind::NotFound) =>
             {
-                log::info!("host rm {name}: no socket file, nothing to close ({e})");
-                false
+                log::info!("host {again}: no socket file, nothing to close ({e})");
+                Ok(false)
             }
             // The error says what to do about the directory; the same
             // command again cannot help before that is done.
             Err(e @ SshError::Runtime(_)) => bail!(
                 "could not close the connection to {name}: {e}; the entry was kept (fix that, \
-                 then run `agent-swarm host rm {name}` again)"
+                 then run `agent-swarm host {again}` again)"
             ),
             Err(e) => bail!(
                 "could not close the connection to {name}: {e}; the entry was kept (try \
-                 `agent-swarm host rm {name}` again)"
+                 `agent-swarm host {again}` again)"
             ),
         },
-    };
+    }
+}
+
+fn rm(paths: &Paths, cfg: &Config, ssh: &Ssh, name: &str, json: bool) -> Result<ExitCode> {
+    let host = remote_of(cfg, name)?;
+    let was_connected = close_first(ssh, &host, &format!("rm {name}"))?;
     if !config::remove_host(&paths.config_file(), &paths.config_lock_file(), name)? {
         bail!("{}", unknown_host(cfg, name));
     }
@@ -247,6 +260,107 @@ fn rm(paths: &Paths, cfg: &Config, ssh: &Ssh, name: &str, json: bool) -> Result<
         println!("removed host {name}");
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// `host rename`: what this machine keeps under a machine's name goes to
+/// the new one: its entry (`[hosts.<name>]`), its cached snapshot and the
+/// TUI's folds of it. Its connection is closed first ([`close_first`]).
+/// The machine's sessions and groups are kept there, in its own database:
+/// the name here is not part of them.
+fn rename(
+    paths: &Paths,
+    cfg: &Config,
+    ssh: &Ssh,
+    old: &str,
+    new: &str,
+    json: bool,
+) -> Result<ExitCode> {
+    let host = remote_of(cfg, old)?;
+    // Checked before the connection is closed (and again by the write,
+    // under its lock): a rename that cannot be done closes nothing.
+    if new == old {
+        bail!("host {old} is already called that");
+    }
+    if let Some(p) = config::host_name_problem(new) {
+        bail!("{p}");
+    }
+    if cfg.hosts.contains_key(new) {
+        bail!("there is already a host named '{new}'");
+    }
+    let was_connected = close_first(ssh, &host, &format!("rename {old} {new}"))?;
+    config::rename_host(&paths.config_file(), &paths.config_lock_file(), old, new)?;
+    let cache_moved = move_cache(paths, old, new);
+    let view_moved = move_view(paths, old, new);
+    if json {
+        print_json(&json!({
+            "renamed": old,
+            "to": new,
+            "disconnected": was_connected,
+            "cache_moved": cache_moved,
+            "view_moved": view_moved,
+        }))?;
+    } else {
+        if was_connected {
+            println!("disconnected and renamed host {old} to {new}");
+            println!("connect it again with `agent-swarm host connect {new}`");
+        } else {
+            println!("renamed host {old} to {new}");
+        }
+        println!("note: a TUI that is running shows it as {old} until it starts again");
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Move the cached snapshot of `old` to `new`. With none of `old`, one of
+/// `new` (left from a machine of that name, removed while its cache could
+/// not be) is removed: another machine's sessions must not be shown under
+/// this one's name. Returns whether one was moved; a failure is a warning
+/// (the TUI then shows nothing of it until it connects).
+fn move_cache(paths: &Paths, old: &str, new: &str) -> bool {
+    let (from, to) = (paths.host_cache_file(old), paths.host_cache_file(new));
+    let warn = |what: &str, e: std::io::Error| {
+        eprintln!("agent-swarm: warning: could not {what}: {e}");
+    };
+    match std::fs::rename(&from, &to) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::remove_file(&to) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => warn(&format!("remove {}", to.display()), e),
+            }
+            false
+        }
+        Err(e) => {
+            warn(&format!("move {} to {}", from.display(), to.display()), e);
+            false
+        }
+    }
+}
+
+/// Move the TUI's view state of `old` (its row's fold and its groups'
+/// folds, in this machine's `meta` table) to `new`; with none of `old`,
+/// one of `new` (left from a removed machine of that name) is dropped. No
+/// database yet: nothing to move (none is created). Returns whether one
+/// was moved; a failure is a warning (the folds start open).
+fn move_view(paths: &Paths, old: &str, new: &str) -> bool {
+    let db_file = paths.db_file();
+    if !db_file.exists() {
+        return false;
+    }
+    let moved = crate::core::Db::open(&db_file).and_then(|db| {
+        db.move_meta(
+            &crate::tui::app::view_key(old),
+            &crate::tui::app::view_key(new),
+        )
+    });
+    match moved {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("agent-swarm: warning: could not move the TUI's folds of {old}: {e}");
+            false
+        }
+    }
 }
 
 /// One row of `host list --json`.
@@ -517,9 +631,19 @@ pub const FOUND_MARKER: &str = "@agent-swarm-found@ ";
 /// find, behind [`FOUND_MARKER`], `~/` for the home ones. Run with `sh -c`
 /// (no single quote or backslash in it: it is the same in fish).
 const FIND_SCRIPT: &str = "m=@agent-swarm-found@; \
-     p=$(command -v agent-swarm 2>/dev/null) && [ -n \"$p\" ] && echo \"$m $p\"; \
+     p=$(command -v agent-swarm 2>/dev/null) && [ -n \"$p\" ] && { printf \"%s %s\" \"$m\" \"$p\"; echo; }; \
      for d in .local/bin .cargo/bin; do [ -x \"$HOME/$d/agent-swarm\" ] && echo \"$m ~/$d/agent-swarm\"; done; \
      [ -x /usr/local/bin/agent-swarm ] && echo \"$m /usr/local/bin/agent-swarm\"; exit 0";
+
+/// How far the other machine's clock (`there`, the time in its answer) is
+/// ahead of this one (negative: behind), against the middle of the call
+/// (`before` to `after`, this machine's times). Saturating: the time is
+/// the other machine's word, and no number in it may end this command.
+pub fn clock_offset_ms(there: i64, before: i64, after: i64) -> i64 {
+    let mid = i128::from(before) + (i128::from(after) - i128::from(before)) / 2;
+    let d = i128::from(there) - mid;
+    i64::try_from(d).unwrap_or(if d < 0 { i64::MIN } else { i64::MAX })
+}
 
 /// The hint for a machine without agent-swarm at `bin`, from what
 /// [`FIND_SCRIPT`] printed: only the lines with [`FOUND_MARKER`] (also
@@ -580,12 +704,12 @@ fn check_connected(ssh: &Ssh, host: &Remote, chosen: Option<&HostGroups>, r: &mu
             r.hostname = Some(clean(&s.host.hostname).into_owned());
             r.version = Some(clean(&s.version).into_owned());
             r.proto = Some(s.proto);
-            let offset = s.host.now_ms - (before + (after - before) / 2);
+            let offset = clock_offset_ms(s.host.now_ms, before, after);
             r.clock_offset_ms = Some(offset);
-            if offset.abs() > CLOCK_NOTE_MS {
+            if offset.unsigned_abs() > CLOCK_NOTE_MS.unsigned_abs() {
                 r.notes.push(format!(
                     "its clock is {} s {} this one",
-                    offset.abs() / 1000,
+                    offset.unsigned_abs() / 1000,
                     if offset > 0 { "ahead of" } else { "behind" }
                 ));
             }

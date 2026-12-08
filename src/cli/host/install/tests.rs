@@ -851,6 +851,73 @@ fn an_elf_program_for_another_machine_is_refused() {
     assert!(refuse_other_machine(&elf(1, 1, 62), f, "n", "Linux", "x86_64").is_err());
 }
 
+/// A key given by mistake for the program is never sent; a program (ELF,
+/// whatever its rodata holds) or a script is.
+#[test]
+fn a_key_is_never_sent_for_the_program() {
+    let f = std::path::Path::new("/src/k");
+    for head in [
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n",
+        "\n  -----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n",
+        "-----BEGIN CERTIFICATE-----\n",
+        "PuTTY-User-Key-File-3: ssh-ed25519\n",
+        "a note\n-----BEGIN EC PRIVATE KEY-----\n",
+    ] {
+        let e = refuse_key_file(head.as_bytes(), f).unwrap_err();
+        assert_eq!(e, "/src/k is a key, not a program: nothing was sent");
+    }
+    let mut program = elf(2, 1, 62);
+    program.extend_from_slice(b"-----BEGIN OPENSSH PRIVATE KEY-----");
+    assert!(refuse_key_file(&program, f).is_ok());
+    assert!(refuse_key_file(b"#!/bin/sh\necho hi\n", f).is_ok());
+    assert!(refuse_key_file(b"", f).is_ok());
+}
+
+/// [`Careful`]'s refusal of an older version: why, the old file unchanged,
+/// and how to do it anyway.
+#[test]
+fn an_older_version_refused_says_so() {
+    let plat = Platform {
+        kernel: "Linux".into(),
+        machine: "x86_64".into(),
+        home: "/h".into(),
+        found: None,
+    };
+    let old = Present::File {
+        sum: (1, 2),
+        script: false,
+        executable: true,
+    };
+    let f = Failure {
+        older: Some(("0.0.8".into(), "0.0.9".into())),
+        ..Failure::new(String::new())
+    };
+    let t = failure_text(
+        "lab",
+        &plat,
+        "/h/bin/.as.tmp",
+        "~/bin/as",
+        &old,
+        "/src/as",
+        f,
+        NewFile::Removed,
+    );
+    assert_eq!(
+        t,
+        "/src/as is agent-swarm 0.0.8, older than the 0.0.9 there, and is not put over it \
+         (`agent-swarm host install lab` does that); the old file is unchanged; the new file \
+         ~/bin/.as.tmp was removed"
+    );
+    // `host install` and `host update` refuse nothing of this
+    assert_eq!(
+        Careful::default(),
+        Careful {
+            only_agent_swarm: false,
+            no_older: false
+        }
+    );
+}
+
 #[test]
 fn the_version_answer() {
     let pretty = "{\n  \"name\": \"agent-swarm\",\n  \"version\": \"0.2.0\"\n}\n";

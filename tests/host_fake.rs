@@ -1175,6 +1175,161 @@ fn host_rm_keeps_the_entry_when_closing_fails() {
     assert!(!r.rt.path().join("ssh/nugget.sock").exists());
 }
 
+/// A machine with `shell` in `home`, `build` in `work` and `notes`
+/// without a group.
+fn lab_env() -> Env {
+    let r = Env::new();
+    let w = r.work.to_string_lossy().into_owned();
+    r.run(&["add", &w, "-t", "shell", "-g", "home"]);
+    r.run(&["add", &w, "-t", "build", "-g", "work"]);
+    r.run(&["add", &w, "-t", "notes"]);
+    r
+}
+
+const LAB: &str = "[hosts.lab]\nbin = \"~/bin/agent-swarm\"\n";
+
+/// What a machine holds, as that machine lists it: its sessions (id,
+/// title, group) and its groups.
+fn held(remote: &Env) -> (Vec<(String, String, String)>, Value) {
+    let mut sessions: Vec<(String, String, String)> = remote
+        .json(&["list"])
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| {
+            let f = |k: &str| s[k].as_str().unwrap_or("").to_string();
+            (f("id"), f("title"), f("group"))
+        })
+        .collect();
+    sessions.sort();
+    (sessions, remote.json(&["group", "list"]))
+}
+
+/// `host rename`: what this machine keeps under the name (the entry, the
+/// cached snapshot, the TUI's folds) goes to the new name; the connection,
+/// found by the name, is closed first; that machine's own sessions and
+/// groups do not change, and a refused rename changes nothing.
+#[test]
+fn host_rename_moves_what_is_kept_here_and_changes_nothing_there() {
+    let hosts = format!(
+        "{LAB}groups = [\"home\"]\n\n# the other one\n[hosts.cluster]\nssh = \"me@cluster\"\n"
+    );
+    let r = rig_with(lab_env(), 60, 10_000, &hosts);
+    let v = &r.viewer;
+    let there = held(&r.remote);
+    assert_eq!(there.0.len(), 3, "{there:?}");
+    v.run(&["host", "connect", "lab", "--no-hold"]);
+    let listed = titles(&v.json(&["-H", "lab", "list"]));
+    assert_eq!(listed, ["build", "notes", "shell"]);
+    let cache = |n: &str| v.paths().host_cache_file(n);
+    std::fs::create_dir_all(cache("lab").parent().unwrap()).unwrap();
+    std::fs::write(cache("lab"), "cached").unwrap();
+    let db = || agent_swarm::core::Db::open(&v.paths().db_file()).unwrap();
+    let view = r#"{"collapsed":["home"],"folded":true}"#;
+    db().set_meta("tui.host.lab", view).unwrap();
+
+    // refused before anything is closed or written
+    let text = r.config_text();
+    for (args, needle) in [
+        (
+            &["host", "rename", "lab", "cluster"][..],
+            "already a host named 'cluster'",
+        ),
+        (&["host", "rename", "lab", "lab"], "already called that"),
+        (&["host", "rename", "lab", "local"], "reserved"),
+        (&["host", "rename", "lab", "a.b"], "letters, digits"),
+        (&["host", "rename", "ghost", "x"], "no host named 'ghost'"),
+    ] {
+        let e = err(&code(v, args, 1));
+        assert!(e.contains(needle), "{args:?}: {e}");
+    }
+    code(v, &["host", "rename", "lab"], 2);
+    assert_eq!(r.config_text(), text);
+    assert!(r.connected("lab"));
+    assert!(cache("lab").exists());
+
+    let o = v.run(&["host", "rename", "lab", "office"]);
+    assert_eq!(
+        o,
+        "disconnected and renamed host lab to office\n\
+         connect it again with `agent-swarm host connect office`\n\
+         note: a TUI that is running shows it as lab until it starts again\n"
+    );
+    assert!(!r.rt.path().join("ssh/lab.sock").exists());
+    let text = r.config_text();
+    assert!(
+        text.contains(
+            "[hosts.office]\nbin = \"~/bin/agent-swarm\"\ngroups = [\"home\"]\n\n\
+             # the other one\n[hosts.cluster]\nssh = \"me@cluster\"\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("lab"), "{text}");
+    assert!(!cache("lab").exists());
+    assert_eq!(std::fs::read_to_string(cache("office")).unwrap(), "cached");
+    assert_eq!(db().get_meta("tui.host.lab").unwrap(), None);
+    assert_eq!(
+        db().get_meta("tui.host.office").unwrap().as_deref(),
+        Some(view)
+    );
+    // the old name is gone; the new one reaches the same machine, which
+    // holds what it held
+    let e = err(&code(v, &["-H", "lab", "list"], 1));
+    assert!(
+        e.contains("no host named 'lab' (configured: cluster, office)"),
+        "{e}"
+    );
+    v.run(&["host", "connect", "office", "--no-hold"]);
+    assert_eq!(titles(&v.json(&["-H", "office", "list"])), listed);
+    assert_eq!(held(&r.remote), there);
+
+    // a name whose cache and folds were left by a removed machine: the
+    // renamed one does not take them over
+    std::fs::write(cache("spare"), "another machine's").unwrap();
+    db().set_meta("tui.host.spare", r#"{"folded":true}"#)
+        .unwrap();
+    let j = v.json(&["host", "rename", "cluster", "spare"]);
+    assert_eq!(
+        j,
+        serde_json::json!({"renamed": "cluster", "to": "spare", "disconnected": false,
+                           "cache_moved": false, "view_moved": false})
+    );
+    assert!(!cache("spare").exists());
+    assert_eq!(db().get_meta("tui.host.spare").unwrap(), None);
+    // with --json, a connected one
+    let j = v.json(&["host", "rename", "office", "lab"]);
+    assert_eq!(
+        j,
+        serde_json::json!({"renamed": "office", "to": "lab", "disconnected": true,
+                           "cache_moved": true, "view_moved": true})
+    );
+    assert!(!r.connected("lab"));
+    assert_eq!(held(&r.remote), there);
+}
+
+/// A rename whose connection cannot be closed changes nothing: under the
+/// new name nothing could close it any more.
+#[test]
+fn host_rename_keeps_the_name_when_closing_fails() {
+    let r = rig_with(lab_env(), 60, 10_000, LAB);
+    let v = &r.viewer;
+    v.run(&["host", "connect", "lab", "--no-hold"]);
+    let text = r.config_text();
+    r.fake.set("exit-fails", true);
+    let e = err(&code(v, &["host", "rename", "lab", "office"], 1));
+    assert!(e.contains("could not close the connection to lab"), "{e}");
+    assert!(
+        e.contains("the entry was kept (try `agent-swarm host rename lab office` again)"),
+        "{e}"
+    );
+    assert_eq!(r.config_text(), text);
+    assert!(r.connected("lab"));
+    r.fake.set("exit-fails", false);
+    v.run(&["host", "rename", "lab", "office"]);
+    assert!(!r.rt.path().join("ssh/lab.sock").exists());
+    assert!(r.config_text().contains("[hosts.office]"));
+}
+
 /// G8: a `-H` command that does not read stdin leaves it alone, so a loop
 /// that reads lines handles every one (ssh reads its stdin whether or not
 /// the remote command does).

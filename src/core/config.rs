@@ -402,6 +402,10 @@ impl Default for SshConfig {
     }
 }
 
+/// The longest `[hosts.<name>] bin` (a path; it is part of every command
+/// line sent there).
+pub const HOST_BIN_MAX: usize = 4096;
+
 /// `[hosts.<name>]`: another machine running its own agent-swarm.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -905,6 +909,12 @@ impl Config {
             if h.bin.chars().any(char::is_control) {
                 return Err(format!(
                     "[hosts.{name}] bin must not contain control characters"
+                ));
+            }
+            // It is part of every command line sent there.
+            if h.bin.len() > HOST_BIN_MAX {
+                return Err(format!(
+                    "[hosts.{name}] bin is too long (at most {HOST_BIN_MAX} bytes)"
                 ));
             }
             // `command -v -x` (the install's lookup) reads it as an option;
@@ -1813,6 +1823,57 @@ pub fn remove_host(path: &Path, lock: &Path, name: &str) -> Result<bool> {
     Ok(found)
 }
 
+/// Rename `[hosts.<old>]` to `[hosts.<new>]` in the config file: the
+/// entry keeps its keys, its comments and its place in the file. Refused
+/// when there is no `old`, when `new` is taken, and for a `new` that is no
+/// valid name ([`host_name_problem`]).
+pub fn rename_host(path: &Path, lock: &Path, old: &str, new: &str) -> Result<()> {
+    rewrite_config(path, lock, |text| rename_host_text(text, old, new))
+}
+
+/// [`rename_host`] on text.
+pub fn rename_host_text(text: &str, old: &str, new: &str) -> std::result::Result<String, String> {
+    use toml_edit::Item;
+    if let Some(p) = host_name_problem(new) {
+        return Err(p);
+    }
+    let cfg = Config::parse(text)?;
+    if !cfg.hosts.contains_key(old) {
+        return Err(format!("no host named '{old}' ([hosts.{old}])"));
+    }
+    if cfg.hosts.contains_key(new) {
+        return Err(format!("there is already a host named '{new}'"));
+    }
+    let mut doc = parse_doc(text)?;
+    let hosts = doc
+        .as_table_mut()
+        .get_mut("hosts")
+        .and_then(Item::as_table_like_mut)
+        .ok_or_else(|| "[hosts] is not a table".to_string())?;
+    // Every entry is taken out and put back in its order, that one under
+    // its new name: one written without a header of its own (an inline
+    // table, dotted keys) keeps its line among the others, one with a
+    // header its place in the file (its position goes with it), and each
+    // its comments (in its own decor and in its key's).
+    let names: Vec<String> = hosts.iter().map(|(k, _)| k.to_string()).collect();
+    let mut entries = Vec::with_capacity(names.len());
+    for name in names {
+        let key = hosts.key(&name).cloned();
+        if let Some(item) = hosts.remove(&name) {
+            entries.push((name, key, item));
+        }
+    }
+    for (name, key, item) in entries {
+        let name = if name == old { new.to_string() } else { name };
+        hosts.insert(&name, item);
+        if let (Some(key), Some(mut k)) = (key, hosts.key_mut(&name)) {
+            *k.leaf_decor_mut() = key.leaf_decor().clone();
+            *k.dotted_decor_mut() = key.dotted_decor().clone();
+        }
+    }
+    still_valid(doc.to_string())
+}
+
 /// Set `[hosts.<name>] groups` (`None` removes the key: not chosen yet).
 /// The host must exist. Group names are trimmed and duplicates dropped,
 /// first one kept.
@@ -1859,6 +1920,31 @@ pub fn set_host_bin_text(text: &str, name: &str, bin: &str) -> std::result::Resu
         Some(TableValue::Str(bin.trim().to_string())),
     )];
     still_valid(edit_table_at(text, &["hosts", name], &edits)?)
+}
+
+/// Set `[hosts.<name>] connect` (the default, `manual`, removes the key).
+/// The host must exist: a lone `connect` would make an entry of the name
+/// alone.
+pub fn set_host_connect(path: &Path, lock: &Path, name: &str, mode: ConnectMode) -> Result<()> {
+    rewrite_config(path, lock, |text| set_host_connect_text(text, name, mode))
+}
+
+/// [`set_host_connect`] on text.
+pub fn set_host_connect_text(
+    text: &str,
+    name: &str,
+    mode: ConnectMode,
+) -> std::result::Result<String, String> {
+    let cfg = Config::parse(text)?;
+    if !cfg.hosts.contains_key(name) {
+        return Err(format!("no host named '{name}' ([hosts.{name}])"));
+    }
+    let value = (mode != ConnectMode::default()).then(|| TableValue::Str(mode.as_str().into()));
+    still_valid(edit_table_at(
+        text,
+        &["hosts", name],
+        &[("connect".to_string(), value)],
+    )?)
 }
 
 /// Group names trimmed, duplicates dropped (first kept).
@@ -2503,6 +2589,14 @@ interval_ms = 500
         // bin, interval, connect, unknown keys
         bad("[hosts.h]\nbin = \" \"", "bin must not be empty");
         bad("[hosts.h]\nbin = \"a\\nb\"", "control");
+        bad(
+            &format!("[hosts.h]\nbin = \"/{}\"", "a".repeat(HOST_BIN_MAX)),
+            "too long",
+        );
+        ok(&format!(
+            "[hosts.h]\nbin = \"/{}\"",
+            "a".repeat(HOST_BIN_MAX - 1)
+        ));
         ok("[hosts.h]\nbin = \"/opt/agent swarm/bin\"");
         bad("[hosts.h]\ninterval_ms = 499", "interval_ms");
         ok("[hosts.h]\ninterval_ms = 500");
@@ -2766,6 +2860,106 @@ idle_exit_s = 5
         assert!(e.contains("control"), "{e}");
         assert!(set_host_bin_text("[hosts\n", "a", "/b").is_err());
         assert!(set_host_bin_text("", "a", "/b").is_err());
+    }
+
+    /// Two machines among other settings, with comments.
+    const TWO_HOSTS: &str = "# my config\ndefault_tool = \"shell\"\n\n[tmux]\nhistory_limit = 100 # short\n\n# the box in the lab\n[hosts.lab]\nssh = \"lab\"\n# shown here\ngroups = [\"home\"]   # just this one\n\n[hosts.cluster]\nconnect = \"auto\"\n\n[keys]\nquit = \"Q\"\n# end\n";
+
+    #[test]
+    fn renaming_a_host_keeps_its_keys_comments_and_place() {
+        let out = rename_host_text(TWO_HOSTS, "lab", "office").unwrap();
+        assert_eq!(out, TWO_HOSTS.replace("[hosts.lab]", "[hosts.office]"));
+        let (before, after) = (
+            Config::parse(TWO_HOSTS).unwrap(),
+            Config::parse(&out).unwrap(),
+        );
+        assert_eq!(after.hosts["office"], before.hosts["lab"]);
+        assert_eq!(after.hosts["cluster"], before.hosts["cluster"]);
+        assert!(!after.hosts.contains_key("lab"));
+        // the last one, and back again: the file as it was
+        let out = rename_host_text(&out, "cluster", "spare").unwrap();
+        let out = rename_host_text(&out, "spare", "cluster").unwrap();
+        let out = rename_host_text(&out, "office", "lab").unwrap();
+        assert_eq!(out, TWO_HOSTS);
+        // written without headers of their own: dotted keys (under
+        // `[hosts]` and at the top), an inline table; the order stays
+        let text = "[hosts]\n# first\na.ssh = \"x\"  # a's\nb.bin = \"/b\"\n";
+        let out = rename_host_text(text, "a", "z").unwrap();
+        assert_eq!(
+            out,
+            "[hosts]\n# first\nz.ssh = \"x\"  # a's\nb.bin = \"/b\"\n"
+        );
+        let text = "hosts.a.ssh = \"x\"\nhosts.b.ssh = \"y\"\n";
+        let out = rename_host_text(text, "a", "z").unwrap();
+        assert_eq!(out, "hosts.z.ssh = \"x\"\nhosts.b.ssh = \"y\"\n");
+        let text = "hosts = { a = { ssh = \"x\" }, b = { bin = \"/b\" } }\n";
+        let out = rename_host_text(text, "a", "z").unwrap();
+        let c = Config::parse(&out).unwrap();
+        assert_eq!(c.hosts["z"].ssh.as_deref(), Some("x"));
+        assert_eq!(c.hosts["b"].bin, "/b");
+        assert!(out.find("z =").unwrap() < out.find("b =").unwrap(), "{out}");
+        // a quoted name in the header
+        let out = rename_host_text("[hosts.\"a\"]\nssh = \"x\"\n", "a", "z").unwrap();
+        assert_eq!(out, "[hosts.z]\nssh = \"x\"\n");
+        // refused: no such host, a taken, reserved or bad new name, a
+        // file that does not parse
+        let e = rename_host_text(TWO_HOSTS, "nope", "z").unwrap_err();
+        assert!(e.contains("no host named 'nope'"), "{e}");
+        let e = rename_host_text(TWO_HOSTS, "lab", "cluster").unwrap_err();
+        assert!(e.contains("already a host named 'cluster'"), "{e}");
+        let e = rename_host_text(TWO_HOSTS, "lab", "lab").unwrap_err();
+        assert!(e.contains("already a host named 'lab'"), "{e}");
+        for (bad, needle) in [
+            ("local", "reserved"),
+            ("Local", "reserved"),
+            ("a.b", "letters, digits"),
+            ("-x", "must not start with '-'"),
+            ("", "must not be empty"),
+        ] {
+            let e = rename_host_text(TWO_HOSTS, "lab", bad).unwrap_err();
+            assert!(e.contains(needle), "{bad:?}: {e}");
+        }
+        assert!(rename_host_text("[hosts\n", "a", "z").is_err());
+        assert!(rename_host_text("", "a", "z").is_err());
+    }
+
+    #[test]
+    fn set_host_connect_needs_the_entry() {
+        let out = set_host_connect_text(TWO_HOSTS, "lab", ConnectMode::Auto).unwrap();
+        assert_eq!(
+            Config::parse(&out).unwrap().hosts["lab"].connect,
+            ConnectMode::Auto
+        );
+        // the default removes the key: the file as it was
+        let out = set_host_connect_text(&out, "lab", ConnectMode::Manual).unwrap();
+        assert_eq!(out, TWO_HOSTS);
+        // no entry: refused, no entry of the name alone is made
+        let e = set_host_connect_text(TWO_HOSTS, "gone", ConnectMode::Auto).unwrap_err();
+        assert!(e.contains("no host named 'gone'"), "{e}");
+    }
+
+    #[test]
+    fn rename_host_writes_through_symlinks_and_leaves_the_file_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let lock = data.path().join("config.lock");
+        let target = dir.path().join("dotfiles.toml");
+        std::fs::write(&target, TWO_HOSTS).unwrap();
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        rename_host(&link, &lock, "lab", "office").unwrap();
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let hosts = Config::load(&link).unwrap().hosts;
+        assert_eq!(hosts.keys().collect::<Vec<_>>(), ["cluster", "office"]);
+        let before = std::fs::read_to_string(&target).unwrap();
+        assert!(rename_host(&link, &lock, "lab", "x").is_err());
+        assert!(rename_host(&link, &lock, "office", "cluster").is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), before);
     }
 
     #[test]

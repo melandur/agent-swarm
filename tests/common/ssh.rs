@@ -175,6 +175,21 @@ pub fn remote_wrapper_running(remote: &Env, path: &Path, bin: &Path) {
 /// program the remote login shell: it gets `-c <command line>`.
 /// `hang-run`: every command call (no `-O`, not an opener) stays until
 /// killed, while `-O check` still answers.
+/// Direct logins (no shared connection, as `host setup` makes them):
+/// `unreachable` fails them with "Connection refused"; `changed-hostkey`
+/// with ssh's "REMOTE HOST IDENTIFICATION HAS CHANGED" warning;
+/// `unknown-hostkey` fails one that may ask nothing (`BatchMode=yes`) with
+/// "Host key verification failed" until one that may ask ran (that one
+/// accepts the key, unless `hostkey-reject`: declined at ssh's question).
+/// Like ssh, the first `StrictHostKeyChecking` counts: `accept-new` and
+/// `no` take an unknown key without asking (`no` also logs in past a
+/// changed one), `yes` never takes one. `PreferredAuthentications=none`
+/// ends a login after the host key (no session, as with ssh).
+/// `refuse-key`: one that may ask nothing is refused ("Permission
+/// denied") while the remote home has no `.ssh/authorized_keys`;
+/// `refuse-batch`: always (a key with a passphrase no agent holds). One
+/// that may ask gets in (as with a password). Every direct login is
+/// logged to `direct` ([`FakeSsh::direct`]).
 /// `slow-connect` (for `tests/hosts_fake.rs`; see [`FakeSsh::slow_connect`])
 /// makes opening a connection take the tenths of a second written in it,
 /// and logs `begin <dest>` / `end <dest>` to `connects`
@@ -184,8 +199,10 @@ pub fn remote_wrapper_running(remote: &Env, path: &Path, bin: &Path) {
 /// appended to `calls`. Added for `host install` and `doctor`: `-V` prints a
 /// version line (on stderr, like ssh), and the file `remote-path` (see
 /// [`FakeSsh::set_remote_path`]) is the remote command's `PATH`; without it
-/// the command inherits the caller's `PATH`, which may hold the real
-/// `~/.local/bin`.
+/// the command gets the caller's `PATH` without the directories under the
+/// real home (no real `~/.local/bin` or `~/.cargo/bin`). A command that
+/// names those, or a `remote-path` that holds them, is refused (exit 254):
+/// no test reaches the real installation through this fake.
 pub struct FakeSsh {
     pub dir: tempfile::TempDir,
     /// The script, for `[ssh] binary`.
@@ -199,7 +216,7 @@ const FAKE_SSH: &str = r#"
 [ "$1" = "--probe" ] && exit 0
 [ "$1" = "-V" ] && { echo "OpenSSH_fake, test fixture" >&2; exit 0; }
 printf '%s\n' "$*" >> "$dir/calls"
-cp=""; master=""; op=""; opt=""; tty=no
+cp=""; master=""; batch=""; shk=""; pref=""; op=""; opt=""; tty=no
 while [ $# -gt 0 ]; do
   case "$1" in
     -o) opt=$2; shift 2 ;;
@@ -218,6 +235,9 @@ while [ $# -gt 0 ]; do
   case "$opt" in
     ControlPath=*) [ -n "$cp" ] || cp=${opt#ControlPath=} ;;
     ControlMaster=*) [ -n "$master" ] || master=${opt#ControlMaster=} ;;
+    BatchMode=*) [ -n "$batch" ] || batch=${opt#BatchMode=} ;;
+    StrictHostKeyChecking=*) [ -n "$shk" ] || shk=${opt#StrictHostKeyChecking=} ;;
+    PreferredAuthentications=*) [ -n "$pref" ] || pref=${opt#PreferredAuthentications=} ;;
   esac
 done
 [ $# -ge 1 ] || { echo "fake ssh: no destination" >&2; exit 254; }
@@ -307,6 +327,48 @@ if [ "$master" = yes ]; then
   fi
   echo open > "$cp"; exit 0
 fi
+# A direct login (`host setup`), logged to `direct` first: `unreachable`
+# fails as a closed port does; `changed-hostkey` as a host key that is not
+# the known one (like ssh, `StrictHostKeyChecking no` logs in past it);
+# `unknown-hostkey` until a login that may ask (no BatchMode) has
+# "accepted" it (with `hostkey-reject` that login is declined at ssh's
+# question), or one with `StrictHostKeyChecking accept-new` or `no` took
+# it without asking; `PreferredAuthentications=none` then ends the login
+# (no session); `refuse-key` until the remote has an authorized_keys file,
+# `refuse-batch` always (a login that may ask gets in: the password)
+if [ "$cp" = none ]; then
+  kind=ask; [ "$batch" = yes ] && kind=yes; [ "$pref" = none ] && kind=hostkey
+  echo "$kind $*" >> "$dir/direct"
+  if [ -e "$dir/unreachable" ]; then
+    echo "ssh: connect to host $dest port 22: Connection refused" >&2; exit 255
+  fi
+  if [ -e "$dir/changed-hostkey" ]; then
+    echo "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@" >&2
+    echo "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @" >&2
+    echo "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@" >&2
+    if [ "$shk" != no ]; then echo "Host key verification failed." >&2; exit 255; fi
+    echo "Password authentication is disabled to avoid man-in-the-middle attacks." >&2
+  fi
+  if [ -e "$dir/unknown-hostkey" ] && [ ! -e "$dir/hostkey-accepted" ]; then
+    case "${shk:-ask}" in
+      accept-new|no) ;;
+      *)
+        if [ "$batch" = yes ] || [ "$shk" = yes ] || [ -e "$dir/hostkey-reject" ]; then
+          echo "No ED25519 host key is known for $dest and you have requested strict checking." >&2
+          echo "Host key verification failed." >&2; exit 255
+        fi ;;
+    esac
+    : > "$dir/hostkey-accepted"
+    echo "Warning: Permanently added '$dest' (ED25519) to the list of known hosts." >&2
+  fi
+  if [ "$pref" = none ]; then
+    echo "$dest: Permission denied (publickey,password)." >&2; exit 255
+  fi
+  if [ "$batch" = yes ] && { [ -e "$dir/refuse-batch" ] || \
+     { [ -e "$dir/refuse-key" ] && [ ! -s "$remote_home/.ssh/authorized_keys" ]; }; }; then
+    echo "$dest: Permission denied (publickey,keyboard-interactive)." >&2; exit 255
+  fi
+fi
 if [ "$cp" != none ] && ! is_open; then
   # the guard: never a login
   echo "Connection closed by UNKNOWN port 65535" >&2; exit 255
@@ -318,7 +380,15 @@ if [ -e "$dir/refuse-session" ]; then
 fi
 [ -e "$dir/noise" ] && echo "Welcome to the fake remote!"
 HOME=$remote_home; export HOME
-[ -e "$dir/remote-path" ] && { PATH=$(cat "$dir/remote-path"); export PATH; }
+if [ -e "$dir/remote-path" ]; then PATH=$(cat "$dir/remote-path"); else PATH=$safe_path; fi
+export PATH
+if [ -n "$real_home" ]; then
+  case "$*:$PATH" in
+    *"$real_home/.local/"*|*"$real_home/.cargo/"*)
+      echo "fake ssh: refusing a command that reaches the real installation under $real_home" >&2
+      exit 254 ;;
+  esac
+fi
 cd "$HOME" || exit 255
 # `login-shell`: the remote login shell is the program named in that file
 # (it gets `-c <command line>`, and stdin as it is)
@@ -357,12 +427,28 @@ impl FakeSsh {
         let remote_bin = home.join("bin/agent-swarm");
         remote_wrapper(remote, &remote_bin);
         let binary = dir.path().join("ssh");
+        // The real installation is never reached through this fake: the
+        // remote command's default `PATH` is the caller's without the
+        // directories under the real home (`~/.local/bin`, `~/.cargo/bin`),
+        // and a command that names those is refused.
+        let real_home = std::env::var("HOME")
+            .ok()
+            .filter(|h| h.starts_with('/') && !h.trim_end_matches('/').is_empty())
+            .map(|h| h.trim_end_matches('/').to_string())
+            .unwrap_or_default();
+        let safe_path: Vec<String> =
+            std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                .map(|d| d.to_string_lossy().into_owned())
+                .filter(|d| real_home.is_empty() || !d.starts_with(&format!("{real_home}/")))
+                .collect();
         write_script(
             &binary,
             &format!(
-                "#!/bin/sh\ndir={}\nremote_home={}\n{FAKE_SSH}",
+                "#!/bin/sh\ndir={}\nremote_home={}\nreal_home={}\nsafe_path={}\n{FAKE_SSH}",
                 q(&dir.path().to_string_lossy()),
-                q(&home.to_string_lossy())
+                q(&home.to_string_lossy()),
+                q(&real_home),
+                q(&safe_path.join(":"))
             ),
         );
         std::fs::write(
@@ -433,6 +519,17 @@ impl FakeSsh {
     /// in by itself (its effective ControlMaster was `yes` or `ask`).
     pub fn logins(&self) -> Vec<String> {
         std::fs::read_to_string(self.dir.path().join("logins"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Every direct login (no shared connection): `yes ` (it could ask
+    /// nothing), `hostkey ` (it only checks the host key:
+    /// `PreferredAuthentications=none`) or `ask `, then the command line.
+    pub fn direct(&self) -> Vec<String> {
+        std::fs::read_to_string(self.dir.path().join("direct"))
             .unwrap_or_default()
             .lines()
             .map(str::to_string)

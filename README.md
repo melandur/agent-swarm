@@ -414,7 +414,9 @@ Running `agent-swarm` without a subcommand opens the [TUI](#the-tui);
 | `notify test [--event done\|input\|error]` | Show a notification as `[notify]` is set up (whatever `events` and `when_attached` say). Exit 1 if the sound or popup could not start. |
 | `-H <host> <command> ...` | Run any command (but `host`, `completion`, `hook`, `api`) on another machine, with its exit status; `-H` comes before the subcommand. See [Other machines](#other-machines). |
 | `host add <name> [--ssh dest] [--bin path] [--group g]... [--all-groups] [--connect auto\|manual]` | Add `[hosts.<name>]` to the config (no network). Refused when the name is taken, is `local` (reserved for this machine), is not letters, digits, `-` and `_` (at most 32) or starts with `-`, for a destination that starts with `-` or contains whitespace, and for a `bin` that starts with `-`. |
+| `host setup [name] [--ssh dest] [--bin path] [--from file\|dir] [--key file] [--group g]... [--all-groups] [--connect auto\|manual] [--yes]` | Set up a machine from start to end, asking at each step (see [Setting up a machine](#setting-up-a-machine-host-setup)). Exit 1 when something is still missing at the end. No `--json`. |
 | `host rm <name>` | Close its connection, remove its entry and its cached snapshot (`<cache>/hosts/<name>.json`). When the connection cannot be closed, the entry is kept (exit 1; without it no agent-swarm command could close that connection): try again, or, when the message says that the runtime dir or its `ssh/` is not private, fix that first. When the runtime dir cannot hold its control socket at all (the path is too long, or has a character ssh would misread), or is not private and holds no socket file of that machine, no connection can be open and the entry is removed. |
+| `host rename <old> <new>` | Give a machine another name here: `[hosts.<old>]` becomes `[hosts.<new>]` (its settings and comments stay, and its place in the file), and its cached snapshot and the TUI's folds of it go to the new name. The new name is checked as `host add` checks one. Its connection is closed first, as `host rm` does (it is found by the name); when it cannot be closed nothing is renamed (exit 1). That machine's sessions and groups do not change: they are kept there, not under the name. A TUI that is running shows the new name after its next start. |
 | `host list` | The machines: destination, connected or not (asks the local control socket only), `connect`, the groups shown here. Over a connection that is already open it also asks that machine's agent-swarm for its version (normally at most 2 s; a connection that breaks during that call adds one more check of the connection; quiet when it does not answer) and says when it differs from this one (`--json`: `version`, present when it answered; `connected` is `null` when the local check failed). When the local check itself fails (`unknown`, `null`), the reason is said on stderr, each different reason once with the machines it holds for (a runtime directory that is not private: one line for all of them, with what to do); the table, the JSON and the exit status (0) stay the same. |
 | `host check [name]...` | Reach the machines (all without a name): round trip, agent-swarm version and snapshot format there, its clock when it differs by more than 2 s, its groups with counts (`*`: shown here), a chosen group it does not have, and what is wrong with a hint (no agent-swarm at `bin`: where it found one instead). Exit 1 if a check fails. `--json`. Text from the other machine is printed with control characters written out (`\u{1b}`), never acted on. |
 | `host connect <name>... \| --all [--no-hold]` | Open the shared connection(s), one at a time (each may ask for a key touch), print that they are open, and keep them in use until Ctrl-C (or SIGTERM, SIGHUP); then close the ones opened here and leave those that were open before. `--no-hold` returns at once; the connections then close by themselves after `[ssh] idle_exit_s` without use. A signal while it is still connecting leaves the machines not tried yet untried: they are named on stderr ("not tried") and listed as `skipped` in the `--json` object (`connected`, `failed`, `skipped`, `holding`). Exit 1 if one could not be opened, was not tried, a held one was lost (also when Ctrl-C ends it afterwards), or one opened here could not be closed at the end (said on stderr: `closing <name>: ...`), 0 otherwise. |
@@ -476,12 +478,21 @@ stored in this machine's database. The CLI reaches them with `-H` and
 the `host` commands; the TUI shows them and acts on their sessions as
 well (see [Other machines in the TUI](#other-machines-in-the-tui)).
 
+**Each machine keeps its own groups and sessions.** They are stored on
+that machine, in its own database, and only shown here: two machines can
+each have a group `home` with a session `shell`, and nothing is merged.
+The TUI lists each machine's under that machine's row, and a fold, a
+dialog or an action applies to that machine's alone. A machine's name
+(`[hosts.<name>]`) is only what this machine calls it: `host rename`
+changes it without touching anything there.
+
 What the other machine needs: agent-swarm itself (`agent-swarm host
 install <name>` puts it there, see below; or built there, a name on its
 `PATH` or a path in `bin`), `sh`, and a POSIX-like login shell (sh, bash,
 zsh, dash) or fish. No daemon, nothing listening.
 
 ```sh
+agent-swarm host setup nugget                       # guided: login, key, install, groups, check (below)
 agent-swarm host add nugget                         # ssh destination "nugget": an alias from ~/.ssh/config
 agent-swarm host add uplink --ssh me@uplink --bin '~/.local/bin/agent-swarm'
 agent-swarm host check nugget                       # reachable? agent-swarm there? its groups
@@ -537,6 +548,93 @@ older version. The other machines' own configs do not change.
   the data directory, created 0600 and left there; nothing is added next
   to the config file); it waits at most 2 s for another agent-swarm that
   is writing.
+
+### Setting up a machine: `host setup`
+
+```sh
+agent-swarm host setup uplink --ssh me@login1.example.org
+```
+
+One command takes a fresh machine to usable, in eight steps. Each step
+looks first and only changes what is missing, and asks before it does,
+so running it again finishes or repairs a setup:
+
+1. **The machine**: its name here and SSH destination (asked when not
+   given; the destination defaults to the name). An existing
+   `[hosts.<name>]` is set up further; one with another destination is
+   refused.
+2. **Logging in**: a direct login that may ask nothing (`BatchMode=yes`)
+   and takes only a host key known already (`StrictHostKeyChecking=ask`,
+   whatever your ssh settings say: their `accept-new` or `no` would take
+   a key nobody saw). A host key not known yet: one login that only
+   checks it. ssh shows its fingerprint and asks you (compare it with the
+   one the machine's admins publish; if ssh also says that keys of
+   another type are known for that host, answer no), and nothing is
+   authenticated (`PreferredAuthentications=none`): no password is typed
+   there and no session opens. Declined there, or when ssh cannot save
+   the key (`UserKnownHostsFile /dev/null`, a `known_hosts` it cannot
+   write), the setup stops and shows what ssh said. A changed or revoked
+   host key stops it too, also when your settings would log in past it
+   (`StrictHostKeyChecking no`), and so does an unreachable machine. No
+   key login: it offers to put your public key into
+   `~/.ssh/authorized_keys` there, in one login that asks for the
+   password and takes only the host key checked before
+   (`StrictHostKeyChecking=yes`). The key is `--key` (a file of at most
+   64 KiB), else the `.pub` of the first key pair of `~/.ssh/id_ed25519`,
+   `id_ed25519_sk`, `id_ecdsa`, `id_ecdsa_sk`, `id_rsa`, else the public
+   half of the first of those private keys that has no `.pub`
+   (`ssh-keygen -y`, which asks for its passphrase if it has one; nothing
+   is written), else a `.pub` without its private key, only when you say
+   so (the default is no: the key may be in an agent or on a security
+   key, or deleted and not meant to let anybody in any more), else one
+   made now with `ssh-keygen -t ed25519` (`~/.ssh` is made first, 0700;
+   the key is made in a directory of its own there and then linked into
+   place, so never over a file, also not one that appeared while
+   ssh-keygen asked). Only a file that looks like one public key is sent,
+   and the error about one that does not quotes nothing of it. There, a
+   key that is already in the file (also behind options such as
+   `from="…"`, after tabs or several blanks, with another comment or a CR
+   after it; not a line commented out with `#`) is not added again, and a
+   last line without a newline gets one first; the key is written in one
+   go, so two setups at the same time do not mix their lines. Declined,
+   every connect asks for the password instead. None of these logins
+   forwards your ssh-agent or X11 (no agent-swarm connection does).
+3. **The entry** `[hosts.<name>]` is saved, or a new `bin` of one that
+   exists: only now (nothing is saved when the login step stops).
+4. **The shared connection** is opened.
+5. **tmux and Claude Code there**: the system, `tmux -V` and `claude` on
+   the `PATH` that commands over ssh get. No tmux is a problem; no claude
+   is a note (shell sessions work without it; install Claude Code there
+   and log in once).
+6. **agent-swarm there**: found elsewhere than `bin`
+   (`~/.local/bin`, …): `bin` is set to it, when it is a plain path
+   (absolute or under `~/`, no blanks or invisible characters) and the
+   program there answers `version` as agent-swarm. Missing or too old:
+   installed or replaced as `host install` does (`--from` as there).
+   Another version is replaced only when it is older (the default answer;
+   with `--from`, whose version is known only once it answered there, the
+   default is yes and the question names the file); a newer one is kept
+   unless you answer yes. Two things the setup never does on a default
+   answer, `--yes` included: replace a file that does not answer
+   `version` as agent-swarm (nothing is sent), or put an older version
+   over a newer one (it is sent and asked its version, then removed
+   again; the old file stays). `host install` does both when you want
+   them. What was installed is checked once more and never installed
+   again, also when it is another version than this one (`--from` a
+   release of its own).
+7. **What is shown here**: its groups are listed and you choose `all`
+   (also later ones; the default) or names separated by commas (`-` is
+   the ungrouped sessions), unless `--group`/`--all-groups` was given or
+   a choice was made before. Then whether the TUI connects at start
+   (`--connect`; default no).
+8. **The check**: `host check`'s report, then what to run next. Exit 1
+   and a list of what is still missing when something is.
+
+Logins only happen with a person at a terminal (stdin and stderr). Without
+one it needs `--yes` and then takes the default answer to every question;
+a step that would need a login (a host key to accept, a password) stops
+it instead. `--yes` at a terminal also takes the defaults, but ssh's own
+questions (the host key, the password) are still yours to answer.
 
 ### Running a command there: `-H`
 
@@ -643,11 +741,16 @@ without asking. A connection nothing uses closes by itself after
   Write a `-o` option plainly, `Name=value` or `Name value`: a name of
   letters and digits, with nothing but spaces or tabs before it (so
   `"-o User=me"` as one word is fine); other forms are refused.
-* **Your ssh config's port forwards** (`LocalForward`, `RemoteForward`,
-  `DynamicForward`) are not set up by agent-swarm's connections (they
-  pass `-o ClearAllForwardings=yes`): the shared connection never takes a
-  forwarded port from your own `ssh nugget`. Your own ssh sessions still
-  set them up.
+* **Your ssh config's forwards** are not set up by agent-swarm's
+  connections, which pass `-o ClearAllForwardings=yes -o ForwardAgent=no
+  -o ForwardX11=no` first: no port forward (`LocalForward`,
+  `RemoteForward`, `DynamicForward`; the shared connection never takes a
+  forwarded port from your own `ssh nugget`), and neither your ssh-agent
+  nor your X display reaches the other machine, whose sessions (started
+  over these connections) could otherwise use your keys while it is
+  connected. Your own ssh sessions still set them up; a session there
+  that needs a key for `git push` needs a key of its own there (or a
+  credential helper).
 * **No escape character** in a terminal (attach, a `recover` that asks):
   a line that starts with `~` reaches the session there (ssh's default
   would end the attach at `~.` after Enter). Detach with that machine's
@@ -862,7 +965,8 @@ script without one it fails with "not connected" and never logs in.
   needs. A program for another machine type (by its ELF header) is
   refused before anything is sent when that machine is Linux on x86_64 or
   aarch64; for any other kind of machine the run check there decides,
-  after the file was sent (a file that does not run is removed again).
+  after the file was sent (a file that does not run is removed again). A
+  key file (`-----BEGIN …`, PuTTY's) given by mistake is never sent.
 * **Where it goes.** `[hosts.<name>] bin` with a `/`: that path (`~/` is
   the home there; the directory must exist). A bare name: where that
   machine's shell finds it, else `~/.local/bin/<bin>` there (the directory
@@ -1969,8 +2073,8 @@ refuses to resume a conversation another process holds (it names the pid).
   get no stdin, or go to the background. agent-swarm does not override
   these on the command line, because ssh older than 8.7 does not know
   them and would refuse every call. Use another `Host` alias for it.
-* `host add`, `host rm`, `host groups`, `host install` (when it sets
-  `bin`) and the TUI rewrite the config file (only what changed,
+* `host add`, `host setup`, `host rm`, `host rename`, `host groups`,
+  `host install` (when it sets `bin`) and the TUI rewrite the config file (only what changed,
   atomically) under a lock (a `flock` on `<data>/config.lock`, a file of
   its own in the data directory, created 0600 and never through a
   symbolic link; it waits at most 2 s, then writes anyway; a lock file

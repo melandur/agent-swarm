@@ -473,6 +473,91 @@ fn equal_ids_and_group_names_on_two_machines_stay_apart() {
     assert_eq!(h.app.local.groups[0].name, "work");
 }
 
+/// Separate machines with the same names in them: this machine and two
+/// others, `lab` and `cluster`, each with a group `home` that holds a
+/// running `shell` (the same id on each). Three groups and three sessions,
+/// each under its own machine's row; a fold applies to that machine's
+/// group alone, an action to that machine's session alone; a machine
+/// given another name here keeps its folds.
+#[test]
+fn the_same_group_and_session_on_three_machines_stay_apart() {
+    let shell = || vec![sess("a", "shell", Some("home"), Status::Running)];
+    let connect = |h: &mut H, name: &str, view: Option<&str>| {
+        assert!(h.app.add_remote(name, name, GroupSelection::All, view));
+        for kind in [
+            HostEventKind::State(HostState::Connected),
+            HostEventKind::Snapshot(Box::new(Fetched {
+                snapshot: snap(&shell(), &[group("home")], 0),
+                groups: GroupSelection::All,
+                call: Duration::from_millis(40),
+                rtt: Duration::from_millis(12),
+                clock: None,
+                received_ms: h.now.wall_ms,
+            })),
+        ] {
+            let host = name.to_string();
+            h.app
+                .update(Msg::host_event(HostEvent { host, kind }), h.now);
+        }
+    };
+    let (lab, cluster) = (HostId::remote("lab"), HostId::remote("cluster"));
+    let mut h = H::new(shell(), vec![group("home")]);
+    connect(&mut h, "lab", None);
+    connect(&mut h, "cluster", None);
+    let all = [
+        "@local", "#home", "shell", "@cluster", "#home", "shell", "@lab", "#home", "shell",
+    ];
+    assert_eq!(h.titles(), all);
+    for host in [&HostId::Local, &lab, &cluster] {
+        let w = h.app.world(host).unwrap();
+        assert_eq!(w.groups.len(), 1, "{host}");
+        assert_eq!(w.sessions.len(), 1, "{host}");
+    }
+
+    // lab's `home` folded: only lab's, stored as lab's view
+    h.select_row(|r| matches!(r, Row::Group { host, .. } if *host == lab));
+    let fx = h.key('h');
+    assert_eq!(
+        h.titles(),
+        [
+            "@local", "#home", "shell", "@cluster", "#home", "shell", "@lab", "+home"
+        ]
+    );
+    let v = views(&fx);
+    assert_eq!(v.len(), 1, "{fx:?}");
+    assert_eq!(v[0].0, "tui.host.lab");
+    assert_eq!(
+        parse_view(v[0].1).1,
+        HashSet::from([Some("home".to_string())])
+    );
+    let lab_view = v[0].1.to_string();
+
+    // cluster's `shell` stopped: sent to cluster alone
+    h.select_row(|r| matches!(r, Row::Session { host, .. } if *host == cluster));
+    let fx = h.key('x');
+    let r = requests(&fx);
+    assert_eq!(r.len(), 1, "{fx:?}");
+    assert_eq!(
+        (&r[0].host, &r[0].action),
+        (&cluster, &Action::Stop("a".into()))
+    );
+    assert!(h.app.pending_of(&cluster, "a").is_some());
+    assert!(h.app.pending_of(&lab, "a").is_none());
+    assert!(h.app.pending_of(&HostId::Local, "a").is_none());
+
+    // after `host rename lab office` (which moves the stored view) and a
+    // restart: the same machine under its new name, its fold kept
+    let mut h = H::new(shell(), vec![group("home")]);
+    connect(&mut h, "office", Some(&lab_view));
+    connect(&mut h, "cluster", None);
+    assert_eq!(
+        h.titles(),
+        [
+            "@local", "#home", "shell", "@cluster", "#home", "shell", "@office", "+home"
+        ]
+    );
+}
+
 // ----- the new-session dialog's machine field ----------------------------------------
 
 #[test]

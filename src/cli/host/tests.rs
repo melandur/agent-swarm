@@ -244,6 +244,42 @@ fn the_find_script_reads_the_same_in_fish_and_runs_in_sh() {
         "{out}"
     );
     assert!(!out.contains(".local/bin"), "{out}");
+
+    // a path the shell finds is printed as it is: an `echo` there could
+    // read a backslash in it as an escape (`\c` ends dash's echo)
+    let odd = home.path().join("odd\\cdir");
+    std::fs::create_dir_all(&odd).unwrap();
+    std::fs::write(odd.join("agent-swarm"), "#!/bin/sh\n").unwrap();
+    std::fs::set_permissions(
+        odd.join("agent-swarm"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let o = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!(
+            "sh -c {}",
+            crate::core::ssh::remote_quote(FIND_SCRIPT)
+        ))
+        .env("HOME", home.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", odd.display()))
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    let want = format!("@agent-swarm-found@ {}/agent-swarm", odd.display());
+    assert!(out.lines().any(|l| l == want), "{out}");
+}
+
+#[test]
+fn clock_offsets_never_overflow() {
+    assert_eq!(clock_offset_ms(1_500, 1_000, 2_000), 0);
+    assert_eq!(clock_offset_ms(4_000, 1_000, 2_000), 2_500);
+    assert_eq!(clock_offset_ms(0, 1_000, 2_000), -1_500);
+    // whatever the other machine says
+    assert_eq!(clock_offset_ms(i64::MIN, 1_000, 2_000), i64::MIN);
+    assert_eq!(clock_offset_ms(i64::MAX, -1_000, -1_000), i64::MAX);
+    assert_eq!(clock_offset_ms(i64::MIN, i64::MAX, i64::MAX), i64::MIN);
+    assert_eq!(clock_offset_ms(0, i64::MIN, i64::MAX), 1);
 }
 
 #[test]

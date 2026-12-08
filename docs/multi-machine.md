@@ -290,8 +290,12 @@ struct that builds argument lists, runs the program under a hard timeout
   word); anything else is refused when the config is loaded, with a
   message that names the word and points to `-o Option=value` (a jump
   host: `-o ProxyJump=...`) or the ssh config file.
-* Our own `-o` options come first: `ClearAllForwardings=yes` on every
-  call (none of the user's port forwards on our connections),
+* Our own `-o` options come first: `ClearAllForwardings=yes`,
+  `ForwardAgent=no` and `ForwardX11=no` on every call (none of the user's
+  port forwards on our connections, and neither the user's ssh-agent nor
+  X display for the other machine; `ClearAllForwardings` clears only port
+  forwards; no `GSSAPIDelegateCredentials=no`: an ssh built without
+  GSSAPI prints an "Unsupported option" error for it on every call),
   `LogLevel=INFO` on every call whose stderr is read (`-O check|exit`,
   the guarded background call, the non-interactive opener),
   `RemoteCommand=none` on every call that runs a command or opens a
@@ -2289,3 +2293,55 @@ the README lists them under "What changed for everybody":
   and left there. Nothing is added next to the config file.
 * `[keys]` knows two more actions (`connect`, `host_groups`); without
   machines they have no default key and are not listed.
+
+Added after phase 4 (2026-12-08): `host setup` (`src/cli/host/setup.rs`),
+a guided setup that chains `host add`, the connect, `host install`,
+`host groups` and `host check`, and adds what came before them: a
+direct login probe that may ask nothing (`Ssh::probe_login`), accepting
+an unknown host key in one interactive login (ssh asks), and putting the
+user's public key into `~/.ssh/authorized_keys` there in one interactive
+login. It logs in only with a person at a terminal; without one it needs
+`--yes` and stops at any step that would need a login. The fake `ssh`
+gained `unknown-hostkey`, `refuse-key` and the `direct` log for it
+(`tests/host_setup.rs`).
+
+Then, from a security review of it (2026-12-08):
+
+* Every call passes `ForwardAgent=no` and `ForwardX11=no` next to
+  `ClearAllForwardings=yes` (which clears only port forwards).
+* The probe pins `StrictHostKeyChecking=ask` (an `accept-new` or `no` in
+  the user's config would take an unseen key; `no` logs in past a changed
+  one, so a changed or revoked key is looked for before success too).
+  The login that shows an unknown host key pins `BatchMode=no`,
+  `StrictHostKeyChecking=ask` and `PreferredAuthentications=none`: the
+  host key is checked in the key exchange, then nothing authenticates,
+  so no password is typed there and no session gets the terminal. Its
+  stdin and stdout are null, its stderr read (at most 64 KiB) and shown
+  when the key stays unknown. The key copy pins
+  `StrictHostKeyChecking=yes` (the password goes only to the host key
+  checked before); its stdout is read up to 64 KiB.
+* The key: a `.pub` counts only next to its private key; a lone `.pub`
+  is offered after the rest, default no. `--key` must be a file (a FIFO
+  would block) of at most 64 KiB. A new key is made in a 0700 directory
+  of its own in `~/.ssh` and hard-linked into place (`EEXIST` never
+  replaces a file that appeared meanwhile; the private half is taken
+  back when the public half cannot be placed). `HOME` must be absolute.
+* `authorized_keys` there: the key is compared word by word (tabs,
+  several blanks; only blanks after the body, as sshd skips them) and
+  written with one `printf`, so two copies at the same time do not mix.
+* `install::Careful` (only `host setup` uses it): a file at `bin` that
+  does not answer `version` as agent-swarm is not replaced (nothing is
+  sent), and a new file that answers an older version than the one there
+  is removed before the rename, unless the person answered yes against
+  the default. `--from` a key file is refused for every install.
+* A path found elsewhere is offered only when it is absolute or under
+  `~/`, at most 4096 bytes, without blanks or invisible characters, and
+  answers `version` as agent-swarm; `[hosts.<name>] bin` is at most 4096
+  bytes. A connection open under the name of a machine without an entry
+  is closed before the setup logs in. `connect` is written only into an
+  entry that exists (`config::set_host_connect`).
+* The fake `ssh` keeps the first `StrictHostKeyChecking` and
+  `PreferredAuthentications` as ssh does, and refuses any call that
+  would reach the real installation: a `PATH` without the directories
+  under the real `HOME`, and exit 254 for a command line under
+  `~/.local/` or `~/.cargo/` there.

@@ -346,9 +346,19 @@ pub struct PreCli {
 pub enum HostCmd {
     /// Add another machine ([hosts.<name>] in the config; no network).
     Add(HostAddArgs),
+    /// Set up a machine from start to end, asking at each step: its entry,
+    /// the host key, a key login, the connection, tmux and Claude Code
+    /// there, agent-swarm there (installed when missing), the groups shown
+    /// here, then a check. Run it again to finish or repair a setup.
+    Setup(HostSetupArgs),
+
     /// Remove a machine: disconnect, remove its entry and its cached
     /// snapshot.
     Rm { name: String },
+    /// Give a machine another name here: its entry, its cached snapshot
+    /// and the TUI's folds of it go to the new name (its connection is
+    /// closed first). Its sessions and groups there do not change.
+    Rename { old: String, new: String },
     /// The machines: destination, connected or not (a local check), the
     /// groups shown here.
     List,
@@ -430,6 +440,42 @@ fn parse_connect_mode(s: &str) -> Result<ConnectMode, String> {
         "manual" => Ok(ConnectMode::Manual),
         _ => Err(format!("expected auto or manual, found '{s}'")),
     }
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct HostSetupArgs {
+    /// Name here: letters, digits, '-' and '_' (at most 32); asked when
+    /// missing. An existing machine is set up further.
+    pub name: Option<String>,
+    /// SSH destination: an ssh alias or user@host (asked when missing;
+    /// default: the name).
+    #[arg(long, value_name = "DEST")]
+    pub ssh: Option<String>,
+    /// agent-swarm on that machine: a name on its PATH or a path (`~/`
+    /// allowed; quote it).
+    #[arg(long, value_name = "PATH")]
+    pub bin: Option<String>,
+    /// What to install there when it has no agent-swarm (as `host install
+    /// --from`).
+    #[arg(long, value_name = "PATH")]
+    pub from: Option<PathBuf>,
+    /// The public key to put there when a key login does not work yet
+    /// (default: ~/.ssh/id_ed25519.pub, id_ecdsa.pub or id_rsa.pub).
+    #[arg(long, value_name = "FILE")]
+    pub key: Option<PathBuf>,
+    /// A group of that machine shown here (repeatable; "" is its
+    /// ungrouped sessions).
+    #[arg(long = "group", value_name = "GROUP")]
+    pub groups: Vec<String>,
+    /// Show every group of that machine, also those created later.
+    #[arg(long, conflicts_with = "groups")]
+    pub all_groups: bool,
+    /// auto: the TUI connects when it starts.
+    #[arg(long, value_name = "auto|manual", value_parser = parse_connect_mode)]
+    pub connect: Option<ConnectMode>,
+    /// Take the default answer to every question (logins still ask).
+    #[arg(long, short = 'y')]
+    pub yes: bool,
 }
 
 #[derive(Debug, Clone, Args)]

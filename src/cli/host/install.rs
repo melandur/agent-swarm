@@ -923,6 +923,19 @@ enum Mode {
     Update,
 }
 
+/// What an install leaves alone, for `host setup`, which installs when its
+/// own look says so: `host install` and `host update` do what they are
+/// told (the default refuses nothing).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Careful {
+    /// Replace only a file that answers `version` as agent-swarm (checked
+    /// before anything is sent; the same file as the one sent passes).
+    pub only_agent_swarm: bool,
+    /// Never put an older version over the one there (checked once the
+    /// new file answered there, before it is renamed over the old one).
+    pub no_older: bool,
+}
+
 pub fn install(
     paths: &Paths,
     cfg: &Config,
@@ -938,6 +951,7 @@ pub fn install(
         &host,
         a.from.as_deref(),
         Mode::Install,
+        Careful::default(),
         json,
     );
     finish(&[r], json)
@@ -960,6 +974,7 @@ pub fn update(
             host,
             a.from.as_deref(),
             Mode::Update,
+            Careful::default(),
             json,
         ));
     }
@@ -977,7 +992,20 @@ fn finish(reports: &[Report], json: bool) -> Result<ExitCode> {
     })
 }
 
+/// `host install` of one machine for `host setup`: its line printed.
+pub(super) fn install_one(
+    paths: &Paths,
+    cfg: &Config,
+    ssh: &Ssh,
+    host: &Remote,
+    from: Option<&Path>,
+    careful: Careful,
+) -> Report {
+    one(paths, cfg, ssh, host, from, Mode::Install, careful, false)
+}
+
 /// One machine, its line printed (unless `json`) when it is done.
+#[allow(clippy::too_many_arguments)]
 fn one(
     paths: &Paths,
     cfg: &Config,
@@ -985,10 +1013,11 @@ fn one(
     host: &Remote,
     from: Option<&Path>,
     mode: Mode,
+    careful: Careful,
     json: bool,
 ) -> Report {
     let mut r = Report::new(&host.name);
-    if let Err(e) = run(paths, cfg, ssh, host, from, mode, json, &mut r) {
+    if let Err(e) = run(paths, cfg, ssh, host, from, mode, careful, json, &mut r) {
         log::warn!("host {}: {}: {e}", mode_word(mode), host.name);
         r.outcome = Outcome::Failed;
         r.error = Some(e);
@@ -1079,6 +1108,7 @@ fn run(
     host: &Remote,
     from: Option<&Path>,
     mode: Mode,
+    careful: Careful,
     json: bool,
     r: &mut Report,
 ) -> Result<(), String> {
@@ -1124,6 +1154,7 @@ fn run(
     let shown_src = r.source.clone().unwrap_or_else(|| src.path.clone());
     let bytes =
         std::fs::read(&src.path).map_err(|e| format!("reading {}: {e}", shown_src.display()))?;
+    refuse_key_file(&bytes, &shown_src)?;
     refuse_other_machine(&bytes, &shown_src, &host.name, &plat.kernel, &plat.machine)?;
     let sum = cksum(&bytes);
     r.bytes = Some(sum.1);
@@ -1157,8 +1188,26 @@ fn run(
             return after_replace(paths, ssh, host, &shown, "the same file is at", r);
         }
     }
+    if careful.only_agent_swarm && present != Present::Nothing && r.previous_version.is_none() {
+        let why = match r.previous_unknown {
+            Some(OldUnknown::NotAsked) => "it is not executable",
+            Some(OldUnknown::NotAgentSwarm) => "it answered as another program",
+            Some(OldUnknown::NoAnswer) | None => "it gave no answer",
+        };
+        return Err(format!(
+            "{} there does not answer `version` as agent-swarm ({why}): nothing was sent and it \
+             is unchanged (`agent-swarm host install {}` replaces it)",
+            clean(&shown),
+            host.name
+        ));
+    }
+    let not_older_than = if careful.no_older {
+        r.previous_version.as_deref()
+    } else {
+        None
+    };
     let tmp = temp_path(&dest.path);
-    let version = match place(ssh, host, &tmp, &dest, &bytes, sum) {
+    let version = match place(ssh, host, &tmp, &dest, &bytes, sum, not_older_than) {
         Ok(v) => v,
         Err(f) => {
             let what = shown_src.display().to_string();
@@ -1174,6 +1223,26 @@ fn run(
         clean(&dest.path)
     );
     after_replace(paths, ssh, host, &shown, "installed at", r)
+}
+
+/// Refuse a key file (PEM, `-----BEGIN …`, or PuTTY's) given by mistake
+/// for the program: it is never sent. (An ELF file is a program.)
+pub fn refuse_key_file(head: &[u8], file: &Path) -> Result<(), String> {
+    if elf_id(head).is_some() {
+        return Ok(());
+    }
+    let start = String::from_utf8_lossy(&head[..head.len().min(4096)]);
+    let t = start.trim_start();
+    if t.starts_with("-----BEGIN")
+        || t.starts_with("PuTTY-User-Key-File")
+        || start.contains("PRIVATE KEY-----")
+    {
+        return Err(format!(
+            "{} is a key, not a program: nothing was sent",
+            file.display()
+        ));
+    }
+    Ok(())
 }
 
 /// A symbolic link or a script (a wrapper that sets `AGENT_SWARM_*` and
@@ -1284,6 +1353,9 @@ struct Failure {
     /// The send's ssh client never started: nothing was sent, there is no
     /// new file.
     unsent: bool,
+    /// The new file answered an older version than the one there (new,
+    /// there): it was not renamed over it ([`Careful::no_older`]).
+    older: Option<(String, String)>,
 }
 
 impl Failure {
@@ -1295,12 +1367,15 @@ impl Failure {
             maybe_replaced: false,
             rename_unsettled: false,
             unsent: false,
+            older: None,
         }
     }
 }
 
 /// Send the file to `tmp`, compare its checksum, make it executable, check
-/// that it runs, rename it over the target: the version it answered.
+/// that it runs, rename it over the target: the version it answered. With
+/// `not_older_than` (the version there), a new file of an older version is
+/// not renamed.
 fn place(
     ssh: &Ssh,
     host: &Remote,
@@ -1308,6 +1383,7 @@ fn place(
     dest: &Destination,
     bytes: &[u8],
     sum: (u32, u64),
+    not_older_than: Option<&str>,
 ) -> Result<String, Failure> {
     send(ssh, host, tmp, dest, bytes, sum)?;
     script(
@@ -1324,6 +1400,14 @@ fn place(
         check: Some(e),
         ..Failure::new(String::new())
     })?;
+    if let Some(there) = not_older_than {
+        if super::setup::compare_versions(&version, there) == Some(std::cmp::Ordering::Less) {
+            return Err(Failure {
+                older: Some((version, there.to_string())),
+                ..Failure::new(String::new())
+            });
+        }
+    }
     let why = match script_out(ssh, host, REPLACE_SCRIPT, &[tmp, &dest.path], None, None) {
         Ok(out) if out.success() => return Ok(version),
         // 255 is ssh's own code: the call was cut off (the `sh` or `mv`
@@ -1506,6 +1590,15 @@ fn failure_text(
         "the old file is unchanged".to_string()
     };
     let why = match f.check {
+        _ if f.older.is_some() => {
+            let (new, there) = f.older.unwrap_or_default();
+            format!(
+                "{source} is agent-swarm {}, older than the {} there, and is not put over it \
+                 (`agent-swarm host install {name}` does that)",
+                clean(&new),
+                clean(&there)
+            )
+        }
         Some(RunCheckError::OtherMachine(why)) => {
             let hint = match Target::from_uname(&plat.kernel, &plat.machine) {
                 Some(t) => format!("a static build ({}) with --from", t.file_name()),

@@ -92,6 +92,10 @@ fn argument_lists_put_the_guard_first_and_the_destination_last() {
             "-o",
             "ClearAllForwardings=yes",
             "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ForwardX11=no",
+            "-o",
             "LogLevel=INFO",
             "-o",
             "ControlPath=/run/u/agent-swarm/ssh/nugget.sock",
@@ -110,7 +114,7 @@ fn argument_lists_put_the_guard_first_and_the_destination_last() {
         ]
     );
     assert_eq!(
-        strs(&s.control_args(&h, &cp, "exit"))[14..16],
+        strs(&s.control_args(&h, &cp, "exit"))[18..20],
         ["-O", "exit"]
     );
     assert_eq!(
@@ -118,6 +122,10 @@ fn argument_lists_put_the_guard_first_and_the_destination_last() {
         [
             "-o",
             "ClearAllForwardings=yes",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ForwardX11=no",
             "-o",
             "LogLevel=INFO",
             "-o",
@@ -155,6 +163,10 @@ fn argument_lists_put_the_guard_first_and_the_destination_last() {
             "-o",
             "ClearAllForwardings=yes",
             "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ForwardX11=no",
+            "-o",
             "LogLevel=INFO",
             "-o",
             "RemoteCommand=none",
@@ -175,13 +187,17 @@ fn argument_lists_put_the_guard_first_and_the_destination_last() {
         ]
     );
     let tty = s.guarded_args(&h, &cp, "x", true);
-    assert_eq!(strs(&tty)[14..16], ["-o", "EscapeChar=none"]);
-    assert_eq!(strs(&tty)[18], "-tt");
+    assert_eq!(strs(&tty)[18..20], ["-o", "EscapeChar=none"]);
+    assert_eq!(strs(&tty)[22], "-tt");
     assert_eq!(
         strs(&s.direct_args(&h, "x", true)),
         [
             "-o",
             "ClearAllForwardings=yes",
+            "-o",
+            "ForwardAgent=no",
+            "-o",
+            "ForwardX11=no",
             "-o",
             "RemoteCommand=none",
             "-o",
@@ -206,7 +222,7 @@ fn argument_lists_put_the_guard_first_and_the_destination_last() {
     );
     // no [ssh] args
     let bare = ssh_with("ssh", rt, &[]);
-    assert_eq!(bare.control_args(&h, &cp, "check").len(), 16);
+    assert_eq!(bare.control_args(&h, &cp, "check").len(), 20);
 }
 
 /// `-O check` and `-O exit` carry the guard before the user's arguments:
@@ -236,6 +252,10 @@ fn control_commands_put_the_guard_before_the_users_arguments() {
                 [
                     "-o",
                     "ClearAllForwardings=yes",
+                    "-o",
+                    "ForwardAgent=no",
+                    "-o",
+                    "ForwardX11=no",
                     "-o",
                     "LogLevel=INFO",
                     "-o",
@@ -294,6 +314,24 @@ fn remote_command_quotes_every_word_and_expands_home() {
         remote_command("/opt/a b/agent-swarm", &a(&["--group", "", "it's"])),
         "'/opt/a b/agent-swarm' --group '' 'it'\\''s'"
     );
+    // a program word the shell would read as an assignment or a keyword is
+    // quoted (`x=y/agent-swarm api` would run `api`); arguments stay plain
+    assert_eq!(
+        remote_command("x=y/agent-swarm", &a(&["api", "a=b"])),
+        "'x=y/agent-swarm' api a=b"
+    );
+    for kw in ["time", "if", "exec", "command", "noglob", "end"] {
+        assert_eq!(remote_command(kw, &a(&["x"])), format!("'{kw}' x"));
+    }
+    assert_eq!(remote_command("timer", &[]), "timer");
+    // run by sh: the quoted word is the program, not an assignment
+    let o = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(remote_command("x=y", &a(&["echo", "ran"])))
+        .output()
+        .unwrap();
+    assert!(!o.status.success(), "{o:?}");
+    assert!(o.stdout.is_empty(), "{o:?}");
 }
 
 /// Quoting that reads the same in POSIX shells and in fish: runs of
@@ -1701,7 +1739,18 @@ fn every_call_clears_forwards_first_and_terminals_have_no_escape_character() {
     ];
     for (what, a, tty) in lists {
         let a = strs(&a);
-        assert_eq!(a[..2], ["-o", "ClearAllForwardings=yes"], "{what}: {a:?}");
+        assert_eq!(
+            a[..6],
+            [
+                "-o",
+                "ClearAllForwardings=yes",
+                "-o",
+                "ForwardAgent=no",
+                "-o",
+                "ForwardX11=no"
+            ],
+            "{what}: {a:?}"
+        );
         let user = a.iter().position(|w| *w == "-F").unwrap();
         let esc = a.iter().position(|w| *w == "EscapeChar=none");
         if tty {
@@ -1715,6 +1764,8 @@ fn every_call_clears_forwards_first_and_terminals_have_no_escape_character() {
         for (i, w) in a.iter().enumerate() {
             if [
                 "ClearAllForwardings=yes",
+                "ForwardAgent=no",
+                "ForwardX11=no",
                 "LogLevel=INFO",
                 "RemoteCommand=none",
             ]
