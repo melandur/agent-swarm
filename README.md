@@ -416,7 +416,7 @@ Running `agent-swarm` without a subcommand opens the [TUI](#the-tui);
 | `host add <name> [--ssh dest] [--bin path] [--group g]... [--all-groups] [--connect auto\|manual]` | Add `[hosts.<name>]` to the config (no network). Refused when the name is taken, is `local` (reserved for this machine), is not letters, digits, `-` and `_` (at most 32) or starts with `-`, for a destination that starts with `-` or contains whitespace, and for a `bin` that starts with `-`. |
 | `host setup [name] [--ssh dest] [--bin path] [--from file\|dir] [--key file] [--group g]... [--all-groups] [--connect auto\|manual] [--yes]` | Set up a machine from start to end, asking at each step (see [Setting up a machine](#setting-up-a-machine-host-setup)). Exit 1 when something is still missing at the end. No `--json`. |
 | `host rm <name>` | Close its connection, remove its entry and its cached snapshot (`<cache>/hosts/<name>.json`). When the connection cannot be closed, the entry is kept (exit 1; without it no agent-swarm command could close that connection): try again, or, when the message says that the runtime dir or its `ssh/` is not private, fix that first. When the runtime dir cannot hold its control socket at all (the path is too long, or has a character ssh would misread), or is not private and holds no socket file of that machine, no connection can be open and the entry is removed. |
-| `host rename <old> <new>` | Give a machine another name here: `[hosts.<old>]` becomes `[hosts.<new>]` (its settings and comments stay, and its place in the file), and its cached snapshot and the TUI's folds of it go to the new name. The new name is checked as `host add` checks one. Its connection is closed first, as `host rm` does (it is found by the name); when it cannot be closed nothing is renamed (exit 1). That machine's sessions and groups do not change: they are kept there, not under the name. A TUI that is running shows the new name after its next start. |
+| `host rename <old> <new>` | Give a machine another name here: `[hosts.<old>]` becomes `[hosts.<new>]` (its settings and comments stay, and its place in the file), and its cached snapshot and the TUI's folds of it go to the new name. The new name is checked as `host add` checks one. Its connection is closed first, as `host rm` does (it is found by the name); when it cannot be closed nothing is renamed (exit 1). That machine's sessions and groups do not change: they are kept there, not under the name. A TUI that is running shows the new name within a second or two (see [Other machines in the TUI](#other-machines-in-the-tui)). |
 | `host list` | The machines: destination, connected or not (asks the local control socket only), `connect`, the groups shown here. Over a connection that is already open it also asks that machine's agent-swarm for its version (normally at most 2 s; a connection that breaks during that call adds one more check of the connection; quiet when it does not answer) and says when it differs from this one (`--json`: `version`, present when it answered; `connected` is `null` when the local check failed). When the local check itself fails (`unknown`, `null`), the reason is said on stderr, each different reason once with the machines it holds for (a runtime directory that is not private: one line for all of them, with what to do); the table, the JSON and the exit status (0) stay the same. |
 | `host check [name]...` | Reach the machines (all without a name): round trip, agent-swarm version and snapshot format there, its clock when it differs by more than 2 s, its groups with counts (`*`: shown here), a chosen group it does not have, and what is wrong with a hint (no agent-swarm at `bin`: where it found one instead). Exit 1 if a check fails. `--json`. Text from the other machine is printed with control characters written out (`\u{1b}`), never acted on. |
 | `host connect <name>... \| --all [--no-hold]` | Open the shared connection(s), one at a time (each may ask for a key touch), print that they are open, and keep them in use until Ctrl-C (or SIGTERM, SIGHUP); then close the ones opened here and leave those that were open before. `--no-hold` returns at once; the connections then close by themselves after `[ssh] idle_exit_s` without use. A signal while it is still connecting leaves the machines not tried yet untried: they are named on stderr ("not tried") and listed as `skipped` in the `--json` object (`connected`, `failed`, `skipped`, `holding`). Exit 1 if one could not be opened, was not tried, a held one was lost (also when Ctrl-C ends it afterwards), or one opened here could not be closed at the end (said on stderr: `closing <name>: ...`), 0 otherwise. |
@@ -792,6 +792,18 @@ not attach by itself, an action sent while another runs says that it
 waits, `v` while a recover runs says so, and a second SIGHUP after a
 first one does not cut the quit short.
 
+A running TUI follows `[hosts]`: when a machine is added, removed, renamed
+or changed in the config file (by `agent-swarm host add`, `host setup`,
+`host rm`, `host rename` or by hand), the TUI starts over in place within
+a second or two and says so in the status line. The screen stays, the
+selected session and the filters are kept, and open connections stay
+open. It waits while a dialog, the filter or another screen is open or an
+action still runs, and reloads when that is done. A file that is not valid
+is left alone until it changes again. Two things are not followed: a
+change of only a machine's `groups` (the TUI writes those itself; see
+below), and anything with `-g <group>`, which shows no machines. The other
+tables of the config file are read again at such a reload, not otherwise.
+
 The row says how the machine is:
 
 | Row text | Meaning |
@@ -918,8 +930,8 @@ action still runs or waits its turn saves the group it adds (for a
 rename, both names; for a delete of a group with sessions, also the
 ungrouped sessions), so that its result is shown at the next start; if
 it was never carried out, the name stays selected and the machine's
-details show it as missing. A running TUI does not read the config file
-again: its next save of a machine's groups (with `p`, after such an
+details show it as missing. A running TUI does not take over a change of
+a machine's `groups` made elsewhere: its next save of a machine's groups (with `p`, after such an
 action, or at quit) replaces the whole list and drops a change made
 meanwhile elsewhere (with `agent-swarm host groups` or in another TUI).
 
@@ -2093,7 +2105,8 @@ refuses to resume a conversation another process holds (it names the pid).
   different settings are not lost. The lock belongs to the data
   directory: two agent-swarm that write one config file with different
   `AGENT_SWARM_DATA_DIR` are not ordered. A machine's `groups` are replaced
-  whole: a running TUI does not read the config file again, so its next
+  whole: a running TUI does not take over a change of them made
+  elsewhere, so its next
   save of a machine's groups (`p`, groups following an action, or at
   quit) drops a change made meanwhile with `host groups` or in another
   TUI. Two `host groups --add` at the same moment can likewise lose one.

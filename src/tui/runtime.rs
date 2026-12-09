@@ -29,10 +29,10 @@
 //! file it writes is the config file, when the keybinding screen changes a
 //! key (`[keys]`, a small atomic write).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{self, IsTerminal};
 use std::panic::{self, AssertUnwindSafe, PanicHookInfo};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -48,7 +48,7 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use crate::core::api::GroupSelection;
-use crate::core::config::HostGroups;
+use crate::core::config::{Config, HostConfig, HostGroups};
 use crate::core::hosts::{self, HostCmd, Hosts};
 use crate::core::ssh::{Remote, Ssh, SshError};
 use crate::core::util::now_ms;
@@ -56,8 +56,9 @@ use crate::core::{Context, Error, ForkOptions, NewSession, PassExtras, perf, rec
 use crate::tui::TuiOptions;
 use crate::tui::ansi;
 use crate::tui::app::{
-    Action, ActionFailed, ActionOk, ActionOutcome, ActionRequest, App, CaptureRequest, Effect,
-    HostEffect, HostId, Msg, Now, PreviewError, PreviewUpdate, SessionKey, Settings, StatusUpdate,
+    Action, ActionFailed, ActionOk, ActionOutcome, ActionRequest, App, CaptureRequest, Carry,
+    Effect, HostEffect, HostId, Level, Msg, Now, PreviewError, PreviewUpdate, SessionKey, Settings,
+    StatusUpdate,
 };
 use crate::tui::clipboard;
 use crate::tui::remote_actions;
@@ -1653,7 +1654,7 @@ fn event_loop(
     rx: &Receiver<Envelope>,
     ctx: &Context,
     w: &Workers,
-) -> Result<()> {
+) -> Result<Ended> {
     let mut queue: VecDeque<Effect> = VecDeque::new();
     let mut unrendered_key: Option<Instant> = None;
     // The sound preview playing (the notification screen): the next one
@@ -1710,7 +1711,11 @@ fn event_loop(
             match fx {
                 Effect::Quit => {
                     stop_sound(&mut preview_sound);
-                    return Ok(());
+                    return Ok(Ended::Quit);
+                }
+                Effect::Reload => {
+                    stop_sound(&mut preview_sound);
+                    return Ok(Ended::Reload);
                 }
                 Effect::RefreshStatus => {
                     let _ = w.status.send(StatusCtl::Refresh);
@@ -1838,41 +1843,135 @@ fn host_effect(w: &Workers, fx: HostEffect) {
     }
 }
 
-/// Run the TUI until the user quits. Returns the signal that ended it, if
-/// one did (the terminal is restored either way).
-pub fn run(ctx: Context, opts: TuiOptions) -> Result<Option<i32>> {
-    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
-        bail!(
-            "the TUI needs an interactive terminal (stdin and stdout must be a tty); \
-             see `agent-swarm --help` for the command line interface"
-        );
+/// How the event loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Ended {
+    Quit,
+    /// [`Effect::Reload`]: start over with the config file as it is now.
+    Reload,
+}
+
+// ----- the config file ---------------------------------------------------------
+
+/// How often the config file is looked at for a change of `[hosts]`.
+const CONFIG_POLL: Duration = Duration::from_secs(1);
+
+/// What of `[hosts]` a running TUI cannot follow by itself: everything but
+/// the groups shown (the TUI writes those itself, and shows them as saved).
+fn watched_hosts(c: &Config) -> BTreeMap<String, HostConfig> {
+    c.hosts
+        .iter()
+        .map(|(name, h)| {
+            let h = HostConfig {
+                groups: None,
+                ..h.clone()
+            };
+            (name.clone(), h)
+        })
+        .collect()
+}
+
+/// When and how long the config file is (`None`: not there, or unreadable).
+fn config_stamp(file: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(file).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// Watch the config file: when its machines differ from `shown` (the ones
+/// this TUI started with), send [`Msg::ConfigChanged`] once and end. The
+/// file is read only when it changed (and once at the start: it may have
+/// changed since it was loaded); one that cannot be read or is not valid
+/// (half-written, a typo) is looked at again at its next change.
+fn config_watch_loop(
+    file: &Path,
+    shown: &BTreeMap<String, HostConfig>,
+    stop: &AtomicBool,
+    every: Duration,
+    tx: &Sender<Envelope>,
+) {
+    let mut seen = config_stamp(file);
+    let mut look = true;
+    loop {
+        if look {
+            match Config::load(file) {
+                Ok(c) if watched_hosts(&c) != *shown => {
+                    log::info!("tui: [hosts] in {} changed", file.display());
+                    let _ = tx.send(Envelope::new(Msg::ConfigChanged));
+                    return;
+                }
+                Ok(_) => {}
+                Err(e) => log::debug!("tui: the changed config is not used: {e:#}"),
+            }
+        }
+        let until = Instant::now() + every;
+        while Instant::now() < until {
+            if stop.load(Ordering::SeqCst) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50).min(every));
+        }
+        let now = config_stamp(file);
+        look = now != seen;
+        seen = now;
     }
+}
+
+/// The thread of [`config_watch_loop`]; it ends when this is dropped.
+struct ConfigWatch {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ConfigWatch {
+    fn start(ctx: &Context, tx: Sender<Envelope>) -> Result<ConfigWatch> {
+        let file = ctx.paths.config_file();
+        let shown = watched_hosts(&ctx.config);
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&stop);
+        let thread = spawn_worker("config", tx, move |tx| {
+            config_watch_loop(&file, &shown, &flag, CONFIG_POLL, tx);
+        })?;
+        Ok(ConfigWatch {
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for ConfigWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// The context for the config file as it is now (after [`Ended::Reload`]).
+fn reloaded(ctx: &Context) -> Result<Context> {
+    let config = Config::load(&ctx.paths.config_file())?;
+    Ok(Context::from_parts(ctx.paths.clone(), config)?)
+}
+
+/// A signal that arrived while nothing read `rx` (between two runs of the
+/// event loop).
+fn pending_signal(rx: &Receiver<Envelope>) -> Option<i32> {
+    rx.try_iter().find_map(|e| match e.msg {
+        Msg::Signal(sig) => Some(sig),
+        _ => None,
+    })
+}
+
+/// The state for one run of the event loop: the app as `ctx`'s config says,
+/// with what `carry` kept of the run before, and its machines.
+fn new_app(ctx: &Context, opts: &TuiOptions, workers: &Workers, carry: Option<Carry>) -> App {
+    let hosts = workers.machines.is_some();
     let mut settings = Settings::from_config(&ctx.config);
     settings.scope_group = opts.group.clone();
     settings.sounds = crate::core::notify::list_sounds(&ctx.paths)
         .into_iter()
         .map(|s| s.name)
         .collect();
-    let (tx, rx) = mpsc::channel::<Envelope>();
-    let hook = PanicHook::install();
-    // Before the terminal changes: a signal from here on restores it.
-    let signals = SignalWatch::start(tx.clone())?;
-    let mut term = Term::enter()?;
-    // The other machines: not with `-g` (one group of this machine).
-    let hosts = opts.group.is_none() && !ctx.config.hosts.is_empty();
-    let workers = match Workers::start(&ctx, &tx, opts.group, hosts) {
-        Ok(w) => w,
-        Err(e) => {
-            drop(term);
-            return Err(e);
-        }
-    };
-    drop(tx);
-    log::info!(
-        "tui started (socket {}, interval {} ms)",
-        ctx.tmux.socket_name(),
-        ctx.config.status.interval_ms
-    );
     let size = terminal::size().unwrap_or((80, 24));
     let mut app = App::new(settings, size, Now::current());
     // (the actions for other machines take their default keys only with
@@ -1881,38 +1980,143 @@ pub fn run(ctx: Context, opts: TuiOptions) -> Result<Option<i32>> {
         &ctx.config.keys,
         hosts,
     ));
-    if hosts {
-        for (name, h) in &ctx.config.hosts {
-            let view = ctx
-                .db
-                .get_meta(&crate::tui::app::view_key(name))
-                .unwrap_or_else(|e| {
-                    log::warn!("tui: reading the view state of {name} failed: {e:#}");
-                    None
-                });
-            app.add_remote(
-                name,
-                h.destination(name),
-                GroupSelection::from_config(h.groups.as_ref()),
-                view.as_deref(),
+    if let Some(c) = carry {
+        app.restore(c);
+    }
+    if !hosts {
+        return app;
+    }
+    for (name, h) in &ctx.config.hosts {
+        let view = ctx
+            .db
+            .get_meta(&crate::tui::app::view_key(name))
+            .unwrap_or_else(|e| {
+                log::warn!("tui: reading the view state of {name} failed: {e:#}");
+                None
+            });
+        app.add_remote(
+            name,
+            h.destination(name),
+            GroupSelection::from_config(h.groups.as_ref()),
+            view.as_deref(),
+        );
+        // (a row folded at the last start: its worker polls slowly)
+        let host = crate::tui::app::HostId::remote(name.as_str());
+        if app.world(&host).is_some_and(|w| w.folded) {
+            host_effect(
+                workers,
+                HostEffect::Send {
+                    host: name.clone(),
+                    cmd: HostCmd::Folded(true),
+                },
             );
-            // (a row folded at the last start: its worker polls slowly)
-            let host = crate::tui::app::HostId::remote(name.as_str());
-            if app.world(&host).is_some_and(|w| w.folded) {
-                host_effect(
-                    &workers,
-                    HostEffect::Send {
-                        host: name.clone(),
-                        cmd: HostCmd::Folded(true),
-                    },
-                );
-            }
         }
     }
-    let result = event_loop(&mut app, &mut term, &rx, &ctx, &workers);
-    // Give the user their terminal back first, then wind down.
-    drop(term);
-    workers.shutdown();
+    app
+}
+
+/// Run the TUI until the user quits. Returns the signal that ended it, if
+/// one did (the terminal is restored either way).
+///
+/// When `[hosts]` in the config file changes (a machine added, removed or
+/// changed, by `agent-swarm host …` or by hand) the TUI starts over in
+/// place with the file as it is then: the screen stays, the workers stop
+/// and start again, and the selected session and the filters are kept.
+/// Not with `-g`, which shows no machines.
+pub fn run(mut ctx: Context, opts: TuiOptions) -> Result<Option<i32>> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        bail!(
+            "the TUI needs an interactive terminal (stdin and stdout must be a tty); \
+             see `agent-swarm --help` for the command line interface"
+        );
+    }
+    let (mut tx, mut rx) = mpsc::channel::<Envelope>();
+    let hook = PanicHook::install();
+    // Before the terminal changes: a signal from here on restores it.
+    let mut signals = SignalWatch::start(tx.clone())?;
+    let mut term = Term::enter()?;
+    let mut carry: Option<Carry> = None;
+    // (off after a reload that failed: the file would ask for it again)
+    let mut watch = opts.group.is_none();
+    let (result, exit_signal) = loop {
+        // The other machines: not with `-g` (one group of this machine).
+        let hosts = opts.group.is_none() && !ctx.config.hosts.is_empty();
+        let workers = match Workers::start(&ctx, &tx, opts.group.clone(), hosts) {
+            Ok(w) => w,
+            Err(e) => {
+                drop(term);
+                return Err(e);
+            }
+        };
+        let config_watch = if watch {
+            match ConfigWatch::start(&ctx, tx.clone()) {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    drop(term);
+                    workers.shutdown();
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
+        drop(tx);
+        log::info!(
+            "tui started (socket {}, interval {} ms)",
+            ctx.tmux.socket_name(),
+            ctx.config.status.interval_ms
+        );
+        let mut app = new_app(&ctx, &opts, &workers, carry.take());
+        let result = event_loop(&mut app, &mut term, &rx, &ctx, &workers);
+        if !matches!(result, Ok(Ended::Reload)) {
+            // Give the user their terminal back first, then wind down.
+            drop(term);
+            drop(config_watch);
+            workers.shutdown();
+            break (result.map(|_| ()), app.exit_signal);
+        }
+        let mut kept = app.carry();
+        drop(config_watch);
+        workers.shutdown();
+        ctx.flush_perf();
+        kept.note = Some(match reloaded(&ctx) {
+            Ok(c) => {
+                ctx = c;
+                log::info!("tui: starting over with the changed config");
+                (
+                    "the machines in the config changed: reloaded".to_string(),
+                    Level::Info,
+                )
+            }
+            Err(e) => {
+                log::warn!("tui: the changed config was not loaded: {e:#}");
+                watch = false;
+                (
+                    format!("the changed config was not loaded ({e:#}); restart agent-swarm"),
+                    Level::Error,
+                )
+            }
+        });
+        carry = Some(kept);
+        // A new channel: what a thread left behind still sends goes
+        // nowhere. The new signal watch starts before the old one ends, and
+        // a signal the old one passed on meanwhile is not lost.
+        let (new_tx, new_rx) = mpsc::channel::<Envelope>();
+        let new_signals = match SignalWatch::start(new_tx.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                drop(term);
+                return Err(e);
+            }
+        };
+        drop(std::mem::replace(&mut signals, new_signals));
+        let old_rx = std::mem::replace(&mut rx, new_rx);
+        tx = new_tx;
+        if let Some(sig) = pending_signal(&old_rx) {
+            drop(term);
+            break (Ok(()), Some(sig));
+        }
+    };
     drop(signals);
     drop(hook);
     ctx.flush_perf();
@@ -1920,12 +2124,12 @@ pub fn run(ctx: Context, opts: TuiOptions) -> Result<Option<i32>> {
         Err(e) => log::error!("tui: {e:#}"),
         Ok(()) => log::info!(
             "tui exited{}",
-            app.exit_signal
+            exit_signal
                 .map(|s| format!(" on signal {s}"))
                 .unwrap_or_default()
         ),
     }
-    result.map(|()| app.exit_signal)
+    result.map(|()| exit_signal)
 }
 
 #[cfg(test)]
@@ -3173,6 +3377,82 @@ mod tests {
             matches!(&e, PreviewError::Failed(m) if m.contains("boom")),
             "{e:?}"
         );
+    }
+
+    /// Run the config watch on `path` against the machines of `shown`,
+    /// polling fast; returns its channel, stop flag and thread.
+    fn watch(path: &Path, shown: &str) -> (Receiver<Envelope>, Arc<AtomicBool>, JoinHandle<()>) {
+        let shown = watched_hosts(&toml::from_str::<Config>(shown).unwrap());
+        let (tx, rx) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let (flag, file) = (Arc::clone(&stop), path.to_path_buf());
+        let h = thread::spawn(move || {
+            config_watch_loop(&file, &shown, &flag, Duration::from_millis(5), &tx);
+        });
+        (rx, stop, h)
+    }
+
+    #[test]
+    fn the_config_watch_reports_a_machine_added_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let wait = Duration::from_secs(10);
+        // the groups shown (which the TUI writes itself) and another
+        // table: nothing to report
+        std::fs::write(&path, "[hosts.nugget]\n").unwrap();
+        let (rx, stop, h) = watch(&path, "[hosts.nugget]\n");
+        std::fs::write(
+            &path,
+            "[hosts.nugget]\ngroups = [\"work\"]\n\n[keys]\nquit = \"Q\"\n",
+        )
+        .unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        // not valid: looked at again at its next change
+        std::fs::write(&path, "[hosts.nugget\n").unwrap();
+        assert!(rx.recv_timeout(Duration::from_millis(200)).is_err());
+        // a machine more
+        std::fs::write(
+            &path,
+            "[hosts.nugget]\n\n[hosts.biscuit]\nssh = \"u@biscuit\"\n",
+        )
+        .unwrap();
+        assert!(matches!(
+            rx.recv_timeout(wait).unwrap().msg,
+            Msg::ConfigChanged
+        ));
+        h.join().unwrap();
+        assert!(!stop.load(Ordering::SeqCst));
+        // changed before the watch started (since the TUI loaded it): seen
+        // at once; a setting of a machine counts, and a machine removed
+        for shown in [
+            "[hosts.nugget]\n\n[hosts.biscuit]\n",
+            "[hosts.nugget]\n\n[hosts.biscuit]\nssh = \"u@biscuit\"\n\n[hosts.crumb]\n",
+        ] {
+            let (rx, _stop, h) = watch(&path, shown);
+            assert!(matches!(
+                rx.recv_timeout(wait).unwrap().msg,
+                Msg::ConfigChanged
+            ));
+            h.join().unwrap();
+        }
+        // nothing changes: it ends when told to
+        let (rx, stop, h) = watch(
+            &path,
+            "[hosts.nugget]\n\n[hosts.biscuit]\nssh = \"u@biscuit\"\n",
+        );
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+        stop.store(true, Ordering::SeqCst);
+        h.join().unwrap();
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_signal_between_two_runs_is_found() {
+        let (tx, rx) = mpsc::channel();
+        assert_eq!(pending_signal(&rx), None);
+        tx.send(Envelope::new(Msg::Tick)).unwrap();
+        tx.send(Envelope::new(Msg::Signal(15))).unwrap();
+        assert_eq!(pending_signal(&rx), Some(15));
     }
 
     #[test]

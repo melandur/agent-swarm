@@ -5994,6 +5994,57 @@ mod machines {
     }
 }
 
+// ----- the config file changed -------------------------------------------------
+
+#[test]
+fn a_changed_config_reloads_at_once_when_nothing_is_open() {
+    let mut h = H::new(three(), vec![]);
+    h.key('j'); // beta
+    let fx = h.app.update(Msg::ConfigChanged, h.now);
+    assert_eq!(fx, vec![Effect::Reload]);
+    // (asked for once)
+    assert!(!h.advance(10).contains(&Effect::Reload));
+    // what the next app takes over
+    let kept = h.app.carry();
+    assert_eq!(kept.selected, Some(SessionKey::local("b")));
+    let mut next = H::new(vec![], vec![]);
+    next.app.restore(Carry {
+        note: Some(("reloaded".into(), Level::Info)),
+        ..kept
+    });
+    next.status(three(), vec![]);
+    assert_eq!(next.selected(), "beta");
+    assert_eq!(next.app.flash.as_ref().unwrap().text, "reloaded");
+}
+
+#[test]
+fn a_changed_config_waits_for_an_open_filter_and_keeps_it() {
+    let mut h = H::new(three(), vec![]);
+    h.key('/');
+    h.typ("ga");
+    assert!(h.app.update(Msg::ConfigChanged, h.now).is_empty());
+    assert!(!h.key('m').contains(&Effect::Reload));
+    // the filter is left: now it reloads
+    assert!(h.code(KeyCode::Enter).contains(&Effect::Reload));
+    let kept = h.app.carry();
+    assert_eq!(kept.filter, "gam");
+    let mut next = H::new(vec![], vec![]);
+    next.app.restore(kept);
+    next.status(three(), vec![]);
+    assert_eq!(next.titles(), vec!["gamma"]);
+}
+
+#[test]
+fn a_quit_wins_over_a_reload() {
+    let mut h = H::new(three(), vec![]);
+    let fx = h.app.update(Msg::Signal(15), h.now);
+    assert_eq!(fx, vec![Effect::Quit]);
+    h.key('/');
+    h.app.update(Msg::ConfigChanged, h.now);
+    let fx = h.app.update(Msg::Signal(15), h.now);
+    assert!(fx.contains(&Effect::Quit) && !fx.contains(&Effect::Reload));
+}
+
 // ----- actions on other machines (phase 3) ---------------------------------
 
 mod phase3;

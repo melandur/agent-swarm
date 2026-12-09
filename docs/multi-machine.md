@@ -1899,7 +1899,8 @@ failed):
   The lock orders whole read-edit-writes, so
   writers that change different keys or tables keep each other's
   changes. A machine's `groups` are still replaced whole, and the last
-  writer wins: a running TUI does not read the config file again, so its
+  writer wins: a running TUI does not take over a change of them made
+  elsewhere (it starts over only when `[hosts]` changes otherwise), so its
   next save of a machine's groups (`p`, the groups following an action,
   the save at quit) drops a change made meanwhile with `host groups` or
   in another TUI; two `host groups --add` at the same moment likewise

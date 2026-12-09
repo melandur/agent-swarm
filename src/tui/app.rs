@@ -397,6 +397,10 @@ pub enum Msg {
     Tick,
     /// SIGTERM, SIGHUP or SIGINT arrived: quit (restoring the terminal).
     Signal(i32),
+    /// The machines of `[hosts]` in the config file are no longer the ones
+    /// shown (one was added, removed or changed): start over with the file
+    /// as it is now ([`Effect::Reload`]), once nothing is in the way.
+    ConfigChanged,
     /// Progress of a long action (recover), shown in the status line.
     Progress(String),
     /// The result of an [`Effect::SaveKeys`]: where it was saved, or why
@@ -475,6 +479,10 @@ impl Msg {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Effect {
     Quit,
+    /// Start over with the config file as it is now, without leaving the
+    /// screen: the workers stop and start again, and the list comes back
+    /// as [`App::carry`] left it.
+    Reload,
     /// Leave the TUI, attach to the session (of its machine), come back.
     Attach(SessionKey),
     Run(ActionRequest),
@@ -1059,6 +1067,21 @@ pub struct App {
     /// `groups_wanted` until its save answered: every save builds on it.
     follow_saves: HashMap<u64, (HostId, Option<String>)>,
     groups_wanted: HashMap<HostId, (u64, GroupSelection)>,
+    /// [`Msg::ConfigChanged`] arrived and [`Effect::Reload`] was not asked
+    /// for yet (a dialog is open, or an action is in flight).
+    reload_wanted: bool,
+}
+
+/// What of the list outlives an [`Effect::Reload`]: the selected session
+/// and the filters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Carry {
+    pub selected: Option<SessionKey>,
+    pub filter: String,
+    pub status_filter: Option<Status>,
+    pub show_archived: bool,
+    /// Shown in the status line once the TUI is back.
+    pub note: Option<(String, Level)>,
 }
 
 /// Apply one status pass to the world of its machine. `scope` (`-g`) keeps
@@ -1162,6 +1185,7 @@ impl App {
             notify_dirty: Vec::new(),
             follow_saves: HashMap::new(),
             groups_wanted: HashMap::new(),
+            reload_wanted: false,
         }
     }
 
@@ -1797,6 +1821,7 @@ impl App {
                 self.exit_signal = Some(sig);
                 self.quit(&mut fx);
             }
+            Msg::ConfigChanged => self.reload_wanted = true,
             Msg::Progress(text) => {
                 let text = if self.recovering_here() {
                     remote::name_recover_here(&text)
@@ -1815,6 +1840,12 @@ impl App {
                 }
                 Err(e) => self.flash(format!("copying {text} failed: {e}"), Level::Error),
             },
+        }
+        if self.reload_wanted && self.can_reload() && !fx.contains(&Effect::Quit) {
+            self.reload_wanted = false;
+            // (as at a quit: nothing answers after the workers stopped)
+            self.quit_saves(&mut fx);
+            fx.push(Effect::Reload);
         }
         if self.flash.as_ref().is_some_and(|f| f.until <= now.mono) {
             self.flash = None;
@@ -1860,6 +1891,36 @@ impl App {
                 host: name.clone(),
                 cmd: HostCmd::Refresh,
             }));
+        }
+    }
+
+    /// Whether a reload would take nothing from the user: no screen or
+    /// dialog is open, no filter is being typed and no action is in flight
+    /// (its answer would never be handled).
+    fn can_reload(&self) -> bool {
+        self.mode == Mode::Normal && self.actions.is_empty() && self.fatal.is_none()
+    }
+
+    /// What the next [`App`] takes over after an [`Effect::Reload`].
+    pub fn carry(&self) -> Carry {
+        Carry {
+            selected: self.selected_session_key(),
+            filter: self.filter.clone(),
+            status_filter: self.status_filter,
+            show_archived: self.show_archived,
+            note: None,
+        }
+    }
+
+    /// Take over what [`App::carry`] kept (before the first status pass):
+    /// the session selected then is selected again once it is listed.
+    pub fn restore(&mut self, c: Carry) {
+        self.filter = c.filter;
+        self.status_filter = c.status_filter;
+        self.show_archived = c.show_archived;
+        self.select_on_appear = c.selected;
+        if let Some((text, level)) = c.note {
+            self.flash(text, level);
         }
     }
 

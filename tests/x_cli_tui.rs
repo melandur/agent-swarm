@@ -3494,6 +3494,9 @@ mod reducer_props {
                     Effect::Host(h) => {
                         prop_assert!(false, "a machine effect without machines: {h:?}")
                     }
+                    Effect::Reload => {
+                        prop_assert!(false, "a reload without a changed config")
+                    }
                     Effect::Capture(c) => {
                         prop_assert!(self.known.contains(&c.id), "capture of unknown {}", c.id);
                         prop_assert!(c.lines > 0);
