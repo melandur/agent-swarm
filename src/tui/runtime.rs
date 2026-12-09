@@ -47,9 +47,10 @@ use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
+use crate::cli::remote::STANDBY_REPLACED;
 use crate::core::api::GroupSelection;
 use crate::core::config::{Config, HostConfig, HostGroups};
-use crate::core::hosts::{self, HostCmd, Hosts};
+use crate::core::hosts::{self, HostCmd, HostEventKind, Hosts};
 use crate::core::ssh::{Remote, Ssh, SshError};
 use crate::core::util::now_ms;
 use crate::core::{Context, Error, ForkOptions, NewSession, PassExtras, perf, recover};
@@ -62,6 +63,7 @@ use crate::tui::app::{
 };
 use crate::tui::clipboard;
 use crate::tui::remote_actions;
+use crate::tui::standby::Standbys;
 use crate::tui::view;
 
 /// Thread name prefix; the panic hook leaves the terminal alone for these.
@@ -1208,22 +1210,35 @@ struct Machines {
     /// Each machine's preview thread ([`remote_preview_loop`]), by name;
     /// dropped with this, which ends them.
     previews: HashMap<String, Sender<CaptureRequest>>,
+    /// The attach kept ready per machine (`tui::standby`); ended with
+    /// this.
+    standbys: Arc<Standbys>,
 }
 
 impl Machines {
     /// Start a worker per machine; their events become [`Msg`]s.
     fn start(ctx: &Context, tx: &Sender<Envelope>, store: Sender<HostEffect>) -> Result<Machines> {
         let events = tx.clone();
+        let access = RemoteAccess::of(ctx);
+        let standbys = Arc::new(Standbys::new(access.ssh.clone().with_channel()));
+        let (ready, remotes) = (Arc::clone(&standbys), access.remotes.clone());
         let hosts = Hosts::start(&ctx.config, &ctx.paths, move |ev| {
+            // (the machine just answered: its connection is open)
+            if matches!(ev.kind, HostEventKind::Snapshot(_)) {
+                if let Some(r) = remotes.get(&ev.host) {
+                    ready.prepare(r);
+                }
+            }
             let _ = events.send(Envelope::new(Msg::host_event(ev)));
         })
         .context("starting the machine workers")?;
         Ok(Machines {
             hosts,
-            access: RemoteAccess::of(ctx),
+            access,
             store,
             actions: HashMap::new(),
             previews: HashMap::new(),
+            standbys,
         })
     }
 
@@ -1458,6 +1473,7 @@ impl Workers {
         // store thread finishes what it was given.
         let hosts = machines.map(|m| {
             drop(m.store);
+            m.standbys.close_all();
             m.hosts
         });
         if let Some(h) = hosts {
@@ -1674,7 +1690,27 @@ fn attach(
         AttachTarget::Local(id) => ctx.attach(&id).map_err(|e| e.to_string()),
         AttachTarget::Remote(b) => {
             let (cmd, remote) = *b;
-            attach_remote(cmd, &remote)
+            let ready = w
+                .machines
+                .as_ref()
+                .and_then(|m| m.standbys.take_ready(&remote.name));
+            match ready.map(|sb| sb.attach(&session.id)) {
+                Some(Ok(end)) if end.code == Some(0) && end.broken.is_none() => Ok(()),
+                // The standby did not attach (it was gone already, or
+                // another agent-swarm is there by now): the usual way.
+                Some(Ok(end)) if !end.shown || end.code == Some(i32::from(STANDBY_REPLACED)) => {
+                    attach_remote(cmd, &remote)
+                }
+                Some(Ok(end)) => Err(match end.broken {
+                    Some(e) => format!("attaching on {}: {e}", remote.name),
+                    None => attach_failure(&remote, end.code, &end.stderr),
+                }),
+                Some(Err(e)) => {
+                    log::debug!("standby attach on {}: {e}", remote.name);
+                    attach_remote(cmd, &remote)
+                }
+                None => attach_remote(cmd, &remote),
+            }
         }
     };
     let resumed = term.resume(r.is_ok());

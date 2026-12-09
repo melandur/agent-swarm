@@ -713,6 +713,11 @@ slow that is the difference between a second and a few milliseconds).
   lost connection). It never logs in.
 * It uses one of the connection's sessions (sshd's `MaxSessions`, 10 by
   default) for as long as the TUI runs.
+* Opening a session there does not wait for a login shell either: while
+  the machine is connected the TUI keeps one attach ready (`agent-swarm
+  api standby` there, on a second session of the connection), and Enter
+  only names the session to it. Without one that is ready the attach is
+  made the usual way.
 * Where there is no channel, every call runs by itself as before, with no
   error: an agent-swarm there that is too old to know `api serve`
   (`host update` brings it), a channel that could not be opened (tried

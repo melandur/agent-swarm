@@ -322,6 +322,10 @@ pub enum ApiCmd {
         #[arg(long = "self", value_name = "PATH")]
         own: Option<std::path::PathBuf>,
     },
+    /// Wait at a terminal for one line, a session's id, and attach to that
+    /// session (started ahead of time by another machine's TUI, so that
+    /// opening a session there does not wait for a login shell).
+    Standby,
 }
 
 /// What `-H` needs before the subcommand: the top-level options, and

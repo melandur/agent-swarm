@@ -3535,8 +3535,11 @@ mod reducer_props {
                     }
                     Effect::Copy(text) => {
                         prop_assert!(
-                            self.app.all_sessions.iter().any(|s| &s.title == text),
-                            "copying {text:?}, no session's name"
+                            self.app
+                                .all_sessions
+                                .iter()
+                                .any(|s| &s.tmux_session == text),
+                            "copying {text:?}, no session's tmux name"
                         );
                     }
                     Effect::Quit

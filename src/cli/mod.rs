@@ -934,6 +934,7 @@ fn cmd_api(c: ApiCmd) -> Result<ExitCode> {
     let (groups, all_groups) = match c {
         ApiCmd::Snapshot { groups, all_groups } => (groups, all_groups),
         ApiCmd::Serve { own } => return cmd_api_serve(own),
+        ApiCmd::Standby => return cmd_api_standby(),
     };
     let sel = GroupSelection::from_flags(&groups, all_groups);
     let snap = match load_ctx() {
@@ -973,6 +974,106 @@ fn cmd_api_serve(own: Option<std::path::PathBuf>) -> Result<ExitCode> {
         move |req| answering.answer(req),
     );
     inside.flush();
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `api standby`: everything an attach needs is loaded, then one line is
+/// read from the terminal, the session to attach to, and it is attached as
+/// `session attach --no-start` does. Nothing typed is shown while it
+/// waits. Input that ends first is a quiet exit (the TUI there quit).
+fn cmd_api_standby() -> Result<ExitCode> {
+    use crate::core::serve::file_id;
+    use rustix::termios::{
+        InputModes, LocalModes, OptionalActions, OutputModes, tcgetattr, tcsetattr,
+    };
+    let stdin = std::io::stdin();
+    if !stdin.is_terminal() || !std::io::stdout().is_terminal() {
+        bail!("api standby needs a terminal");
+    }
+    let this = std::env::current_exe().ok();
+    let this_id = this.as_deref().and_then(file_id);
+    let ids = |paths: &Paths| {
+        (
+            file_id(&paths.config_file()),
+            file_id(&paths.db_file()).map(|id| (id.0, id.1)),
+        )
+    };
+    // (a context that cannot be made now is made, and reported, at the
+    // attach)
+    let mut kept = load_ctx().ok().map(|ctx| (ids(&ctx.paths), ctx));
+    // The terminal as an attach finds it (the pty of a standby starts raw:
+    // lines, signals and newlines as at any terminal), without echo while
+    // waiting. A line at a time: what is typed after the session's id is
+    // tmux's, not ours.
+    let found = tcgetattr(&stdin).context("reading the terminal's settings")?;
+    let mut sane = found.clone();
+    sane.input_modes.insert(InputModes::ICRNL);
+    sane.output_modes
+        .insert(OutputModes::OPOST | OutputModes::ONLCR);
+    sane.local_modes
+        .insert(LocalModes::ICANON | LocalModes::ISIG | LocalModes::ECHO);
+    let mut quiet = sane.clone();
+    quiet.local_modes.remove(LocalModes::ECHO);
+    tcsetattr(&stdin, OptionalActions::Now, &quiet).context("setting up the terminal")?;
+    println!("{}", remote::STANDBY_MARKER);
+    let idle = rustix::event::Timespec {
+        tv_sec: i64::try_from(remote::STANDBY_IDLE.as_secs()).unwrap_or(600),
+        tv_nsec: 0,
+    };
+    let deadline = std::time::Instant::now() + remote::STANDBY_IDLE;
+    let waited = loop {
+        let mut fds = [rustix::event::PollFd::new(
+            &stdin,
+            rustix::event::PollFlags::IN,
+        )];
+        match rustix::event::poll(&mut fds, Some(&idle)) {
+            Err(rustix::io::Errno::INTR) if std::time::Instant::now() < deadline => {}
+            Ok(n) => break n > 0,
+            Err(_) => break false,
+        }
+    };
+    let mut line = String::new();
+    let read = if waited {
+        // (unbuffered: nothing past the line's end is taken)
+        let mut byte = [0u8; 1];
+        loop {
+            match rustix::io::read(&stdin, &mut byte) {
+                Ok(1) if byte[0] == b'\n' => break true,
+                Ok(1) => line.push(char::from(byte[0])),
+                Err(rustix::io::Errno::INTR) => {}
+                _ => break false,
+            }
+            if line.len() > 256 {
+                break false;
+            }
+        }
+    } else {
+        false
+    };
+    let _ = tcsetattr(&stdin, OptionalActions::Now, &sane);
+    if !waited {
+        return Ok(ExitCode::from(remote::STANDBY_REPLACED));
+    }
+    let id = line.trim();
+    if !read || id.is_empty() {
+        return Ok(ExitCode::SUCCESS);
+    }
+    if this_id.is_some() && this.as_deref().and_then(file_id) != this_id {
+        // Another agent-swarm is here by now (it may have changed the
+        // store): that one attaches.
+        return Ok(ExitCode::from(remote::STANDBY_REPLACED));
+    }
+    let paths = Paths::from_env()?;
+    let ctx = match kept.take() {
+        Some((was, ctx)) if was == ids(&paths) => ctx,
+        _ => load_ctx()?,
+    };
+    let s = ctx.resolve(id)?;
+    if !ctx.is_running(&s)? {
+        bail!("session '{}' is not running", s.title);
+    }
+    ctx.attach(&s.id)?;
+    ctx.flush_perf();
     Ok(ExitCode::SUCCESS)
 }
 

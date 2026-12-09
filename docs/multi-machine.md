@@ -2448,3 +2448,59 @@ before are about calls made one by one, which is also the fallback.
 build): median `api snapshot` 6.8 ms by itself, 3.0 ms over the channel.
 The gain on a real machine is its session and shell startup time per
 call.
+
+## 13. The attach kept ready (`api standby`)
+
+**Problem.** An attach to another machine's session is `ssh -tt` over
+the shared connection: a new session, the login shell with its startup
+files, `infocmp`, agent-swarm, tmux. Measured on a cluster login node:
+1.2 s as a rule, 6 to 10 s now and then, all of it an empty main screen
+after Enter. The channel (section 12) cannot carry it: an attach needs a
+terminal there.
+
+**What it is.** `tui::standby`. When a machine answers a poll and the TUI
+has no standby for it, it starts the attach's client ahead of time: the
+same guarded `ssh -tt` call, on a pty made here (raw, the real terminal's
+size), running `agent-swarm api standby` there. That command loads config
+and store, switches echo off, prints `@agent-swarm-standby@ ready` and
+reads one line: the session's id. Enter on a session of that machine then
+takes the ready standby, writes the id and joins the pty to the real
+terminal (raw mode, both directions, the size followed) until the client
+ends. `api standby` attaches as `session attach --no-start` does, with
+the same exit statuses, so a failure is said in the same words.
+
+**Rules.**
+* Never needed. No ready standby (not yet, died, an agent-swarm there
+  without `api standby`, `[ssh] channel = false`): the attach is made as
+  before. The same when a standby taken turns out dead (nothing shown and
+  a failure) or answers 75: another agent-swarm is at its path by now
+  (`host update`), which may have changed the store, so that one attaches.
+* Never logs in: `attach_command`, the guard of every background call.
+* One per machine, one session of the connection's `MaxSessions` each
+  while it waits. A new one is made at the first poll after a use. One
+  that ended before it was ready is not tried again for 60 s, one that
+  ended later (the connection went) for 5 s.
+* What the login shell prints before the ready line is dropped; nothing
+  after that line is read before the attach.
+* It ends with the TUI (`Standbys::close_all` at the quit, after which
+  none is made), with the connection, and when stdin there ends: no
+  daemon. Its client has a terminal of its own, so a TUI that dies
+  without ending it (SIGKILL) leaves it behind; for that `api standby`
+  ends by itself after 10 minutes without a session (exit 75, and the TUI
+  makes the next one at the following poll).
+* While joined: input that ends (the real terminal is gone) ends the
+  client; a client that exited ends the attach even while the shared
+  connection still holds its side of the pty; a failure of this side
+  after the id was sent is reported, never made good by a second attach.
+* `api standby` sets the terminal there to lines, signals and newline
+  translation (the pty starts raw), without echo while it waits, and
+  reads the id unbuffered: keys typed right after Enter are tmux's.
+* The context kept there is made anew at the attach when the config file
+  or the store's file is another one by then.
+* Perf: `ssh.standby_ready` (start to ready line), `tui.attach_standby`
+  (Enter to the first output of the other side).
+
+**Tests.** `src/tui/standby/tests.rs` (pty and join with `/bin/sh`),
+`tests/standby.rs` (`api standby` at a pty against a real tmux),
+`tests/tui_remote_actions_e2e.rs`
+(`opening_a_session_there_uses_the_attach_kept_ready`, fake ssh).

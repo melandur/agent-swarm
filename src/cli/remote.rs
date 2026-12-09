@@ -295,6 +295,28 @@ pub fn attach_line(bin: &str, id: &str) -> String {
     remote_line(bin, &args, true)
 }
 
+/// The line `api standby` prints once it waits for the session to attach
+/// to (after whatever a login shell printed).
+pub const STANDBY_MARKER: &str = "@agent-swarm-standby@ ready";
+
+/// `api standby`'s exit status when it did not attach and the attach is
+/// to be made the usual way: another agent-swarm is at its path by now,
+/// or it had waited for [`STANDBY_IDLE`] and was just ending.
+pub const STANDBY_REPLACED: u8 = 75;
+
+/// How long `api standby` waits for a session before it ends by itself
+/// (the TUI makes the next one). It bounds what stays behind of a TUI
+/// that died without ending its standby: that client has a terminal of
+/// its own, which no hangup of the real one reaches.
+pub const STANDBY_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// The remote command line of a standby (`tui::standby`): `api standby`
+/// with a terminal, under the same wrapper as an attach.
+pub fn standby_line(bin: &str) -> String {
+    let args = vec!["api".to_string(), "standby".to_string()];
+    remote_line(bin, &args, true)
+}
+
 /// The exit status this process ends with for ssh's: its code, or 128 +
 /// the signal that ended it.
 pub fn exit_code(status: ExitStatus) -> u8 {

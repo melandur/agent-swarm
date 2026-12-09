@@ -418,6 +418,12 @@ impl Ssh {
         self
     }
 
+    /// Whether this client reaches the other machines through the channel
+    /// ([`Ssh::with_channel`] with `[ssh] channel` on).
+    pub fn uses_channel(&self) -> bool {
+        self.channel
+    }
+
     /// End this process's channels to the machines of this runtime dir (a
     /// call waiting on one fails). They also end by themselves with this
     /// process, and with their connection.

@@ -800,3 +800,61 @@ fn with_the_channel_polls_previews_and_actions_share_one_call() {
     host.quit_and_check_restored();
     r.wait_gone();
 }
+
+/// With the channel, opening a session on another machine uses the attach
+/// kept ready there (`api standby`, started when the machine answered):
+/// no `session attach` call is made when the person presses Enter, a new
+/// one is made ready afterwards, and none is left after the quit.
+#[test]
+fn opening_a_session_there_uses_the_attach_kept_ready() {
+    let remote = remote_env();
+    let fake = FakeSsh::new(&remote);
+    let mut cfg = fake.ssh_config(10_000);
+    cfg.channel = true;
+    let rt = ShortDir::new();
+    let nugget = "[hosts.nugget]\nbin = \"~/bin/agent-swarm\"\ninterval_ms = 500\n\
+                  groups = [\"herald\"]\n";
+    let mut viewer = Env::with_config(&format!("{}{nugget}", ssh_toml(&cfg)));
+    viewer.runtime = rt.path().to_path_buf();
+    let r = Rig {
+        remote,
+        fake,
+        viewer,
+        _rt: rt,
+    };
+    let _guard = r.leftovers_guard();
+    let rem = &r.remote;
+    let host = Host::start(&r.viewer, 160, 45, &[]);
+    connect(&host);
+    let standbys = || {
+        r.calls()
+            .iter()
+            .filter(|c| c.contains("api standby"))
+            .count()
+    };
+    common::wait_until("a standby", secs(20), || standbys() >= 1);
+    // (it says that it is ready a moment after it was started)
+    std::thread::sleep(Duration::from_millis(1000));
+
+    assert!(live(find(rem, "getaway").as_ref()));
+    host.select("getaway");
+    host.keys(&["Enter"]);
+    host.wait("attached", |s| !s.contains("SESSIONS"));
+    host.text("echo through-standby-$((40+2))");
+    host.keys(&["Enter"]);
+    host.wait_for("through-standby-42");
+    host.keys(&["C-q"]);
+    host.wait("back in the TUI", |s| s.contains("SESSIONS"));
+
+    let calls = r.calls();
+    assert!(
+        !calls.iter().any(|c| c.contains("session attach")),
+        "{calls:#?}"
+    );
+    // the next one is made ready once the machine answers again
+    common::wait_until("the next standby", secs(20), || standbys() >= 2);
+    r.assert_one_login_and_guarded();
+
+    host.quit_and_check_restored();
+    r.wait_gone();
+}
