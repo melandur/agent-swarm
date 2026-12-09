@@ -30,7 +30,7 @@
 //! key (`[keys]`, a small atomic write).
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::panic::{self, AssertUnwindSafe, PanicHookInfo};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -112,10 +112,17 @@ fn enable_terminal() -> io::Result<()> {
     )
 }
 
+/// The lines kept free below the cursor on the main screen while an
+/// attached program has the terminal (see [`Term::suspend`]).
+const ATTACH_ROOM: u16 = 8;
+
 /// Owns the ratatui terminal; restores the real terminal when dropped.
 struct Term {
     terminal: Terminal<CrosstermBackend<io::Stdout>>,
     active: bool,
+    /// The terminal's size when [`Term::suspend`] saved the cursor's
+    /// place (`None`: no place is saved).
+    saved: Option<(u16, u16)>,
 }
 
 impl Term {
@@ -128,6 +135,7 @@ impl Term {
             Ok(terminal) => Ok(Term {
                 terminal,
                 active: true,
+                saved: None,
             }),
             Err(e) => {
                 restore_terminal();
@@ -136,12 +144,44 @@ impl Term {
         }
     }
 
+    /// Leave the TUI for a program that takes the terminal (an attach).
+    /// What that program leaves on the main screen once it ends (tmux's
+    /// "[detached (from session ..)]", a message of the other machine) can
+    /// be erased by [`Term::resume`]: the cursor's place is saved here,
+    /// with [`ATTACH_ROOM`] lines below it so that those lines do not
+    /// scroll the screen (a saved place at the last line would end up
+    /// below them).
     fn suspend(&mut self) {
         restore_terminal();
+        self.saved = None;
+        if let Ok((cols, rows)) = terminal::size() {
+            let room = ATTACH_ROOM.min(rows.saturating_sub(1));
+            if room > 0 {
+                let mut out = io::stdout();
+                // (newlines make the room, scrolling only when needed;
+                // then back up and DECSC)
+                let _ = write!(out, "{}\x1b[{room}A\x1b7", "\n".repeat(room.into()));
+                let _ = out.flush();
+                self.saved = Some((cols, rows));
+            }
+        }
         self.active = false;
     }
 
-    fn resume(&mut self) -> Result<()> {
+    /// Back into the TUI. With `erase`, what the program left below the
+    /// place saved by [`Term::suspend`] is erased first: only when the
+    /// terminal still has the size it had then (after a resize the saved
+    /// place may point into the lines above, which are not ours to
+    /// erase). Without it (the program failed) its message stays on the
+    /// main screen, where it is the only place that says why.
+    fn resume(&mut self, erase: bool) -> Result<()> {
+        let saved = self.saved.take();
+        if erase && saved.is_some() && terminal::size().ok() == saved {
+            // DECRC, then erase from there down
+            let mut out = io::stdout();
+            let _ = write!(out, "\x1b8\x1b[J");
+            let _ = out.flush();
+        }
         enable_terminal().context("re-entering the TUI")?;
         self.active = true;
         self.terminal.clear().context("redrawing")?;
@@ -1637,7 +1677,7 @@ fn attach(
             attach_remote(cmd, &remote)
         }
     };
-    let resumed = term.resume();
+    let resumed = term.resume(r.is_ok());
     w.input.resume();
     let _ = w.status.send(StatusCtl::Resume);
     if let Some(m) = &w.machines {
