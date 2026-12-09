@@ -110,6 +110,8 @@ pub struct Settings {
     pub detach_key: String,
     /// `-g/--group`: only this group is shown; new sessions default to it.
     pub scope_group: Option<String>,
+    /// What this machine is called in the list (`[tui] machine_name`).
+    pub machine_name: String,
     /// `NO_COLOR` is set: draw without colours (modifiers stay).
     pub no_color: bool,
     /// The colours, from `[tui] theme` and the terminal (see
@@ -147,6 +149,7 @@ impl Settings {
                 .map(|p| p.to_string_lossy().into_owned()),
             detach_key: config.tmux.detach_key.clone(),
             scope_group: None,
+            machine_name: config.machine_name().to_string(),
             no_color: crate::core::util::no_color(),
             theme: theme.theme,
             notify: config.notify.clone(),
@@ -483,6 +486,13 @@ pub enum Effect {
     /// screen: the workers stop and start again, and the list comes back
     /// as [`App::carry`] left it.
     Reload,
+    /// Call machine `host` `to` (another machine: its `[hosts.<name>]`
+    /// entry and what is kept under the name; this one: `[tui]
+    /// machine_name`), then start over as for [`Effect::Reload`].
+    RenameMachine {
+        host: HostId,
+        to: String,
+    },
     /// Leave the TUI, attach to the session (of its machine), come back.
     Attach(SessionKey),
     Run(ActionRequest),
@@ -702,6 +712,8 @@ pub enum Dialog {
     Rename(Prompt),
     Move(Prompt),
     RenameGroup(Prompt),
+    /// Rename a machine (`id` and `session_title` are its name now).
+    RenameMachine(Prompt),
     /// The groups of another machine shown here.
     Groups(GroupPicker),
 }
@@ -713,7 +725,10 @@ impl Dialog {
             Dialog::Groups(p) => p.busy,
             Dialog::New(f) => f.busy,
             Dialog::Fork(f) => f.busy,
-            Dialog::Rename(p) | Dialog::Move(p) | Dialog::RenameGroup(p) => p.busy,
+            Dialog::Rename(p)
+            | Dialog::Move(p)
+            | Dialog::RenameGroup(p)
+            | Dialog::RenameMachine(p) => p.busy,
         }
     }
 
@@ -732,7 +747,10 @@ impl Dialog {
                 f.busy = None;
                 f.error = Some(e);
             }
-            Dialog::Rename(p) | Dialog::Move(p) | Dialog::RenameGroup(p) => {
+            Dialog::Rename(p)
+            | Dialog::Move(p)
+            | Dialog::RenameGroup(p)
+            | Dialog::RenameMachine(p) => {
                 p.busy = None;
                 p.error = Some(e);
             }
@@ -1070,6 +1088,8 @@ pub struct App {
     /// [`Msg::ConfigChanged`] arrived and [`Effect::Reload`] was not asked
     /// for yet (a dialog is open, or an action is in flight).
     reload_wanted: bool,
+    /// The machine whose row is selected once it is listed ([`Carry`]).
+    select_host_on_appear: Option<HostId>,
 }
 
 /// What of the list outlives an [`Effect::Reload`]: the selected session
@@ -1080,6 +1100,12 @@ pub struct Carry {
     pub filter: String,
     pub status_filter: Option<Status>,
     pub show_archived: bool,
+    /// The machine whose row was selected (after a rename: under its new
+    /// name).
+    pub host_row: Option<HostId>,
+    /// A machine to connect once the TUI is back (renamed while
+    /// connected: its connection was closed for it).
+    pub connect: Option<String>,
     /// Shown in the status line once the TUI is back.
     pub note: Option<(String, Level)>,
 }
@@ -1186,6 +1212,7 @@ impl App {
             follow_saves: HashMap::new(),
             groups_wanted: HashMap::new(),
             reload_wanted: false,
+            select_host_on_appear: None,
         }
     }
 
@@ -1219,7 +1246,10 @@ impl App {
     /// [`HostId`] ([`Msg::status`]). Returns false, and changes nothing, for a name already
     /// known, an empty one or `local` in any case (this machine's).
     pub fn add_host(&mut self, name: &str) -> bool {
-        if name.is_empty() || name.eq_ignore_ascii_case(HostId::LOCAL_LABEL) {
+        if name.is_empty()
+            || name.eq_ignore_ascii_case(HostId::LOCAL_LABEL)
+            || name.eq_ignore_ascii_case(&self.settings.machine_name)
+        {
             return false;
         }
         let host = HostId::remote(name);
@@ -1575,7 +1605,7 @@ impl App {
     /// what `next_waiting` unfolds.
     fn hidden_waiting(&self) -> Option<(SessionKey, Option<String>)> {
         let hosts = self.hosts_shown();
-        let name = |w: &World| -> Option<String> { hosts.then(|| w.host.label().to_string()) };
+        let name = |w: &World| -> Option<String> { hosts.then(|| self.label(&w.host).to_string()) };
         let names: Vec<Option<String>> = self.worlds().map(name).collect();
         let how = rows::filter_mode_on(
             self.worlds()
@@ -1643,7 +1673,10 @@ impl App {
             .and_then(|h| self.world(h))
             .and_then(|w| w.link.as_ref());
         let not_live = host.and_then(|h| self.world(h)).is_some_and(|w| !w.live());
+        // (a machine's name here needs no connection)
+        let names_machine = cmd == Cmd::Rename && matches!(row, Some(Row::Host { .. }));
         if not_live
+            && !names_machine
             && matches!(
                 cmd,
                 Cmd::Start
@@ -1704,7 +1737,8 @@ impl App {
             // (only reads the row: a machine that is not live is fine)
             Cmd::CopyName => s.is_some(),
             // (on the ungrouped header: put them all into a new group)
-            Cmd::Rename => group.is_some() || s.is_some(),
+            // (a machine row: its name here, whatever its connection)
+            Cmd::Rename => group.is_some() || s.is_some() || matches!(row, Some(Row::Host { .. })),
             // (forking only reads the source: running or busy is fine)
             Cmd::Fork | Cmd::ForkOptions => s.is_some_and(|s| s.fork_refusal().is_none()),
             Cmd::NextWaiting => {
@@ -1894,6 +1928,15 @@ impl App {
         }
     }
 
+    /// The name machine `host` is shown under: another machine's
+    /// `[hosts.<name>]` name, this one's `[tui] machine_name`.
+    pub fn label<'a>(&'a self, host: &'a HostId) -> &'a str {
+        match host {
+            HostId::Local => &self.settings.machine_name,
+            HostId::Remote(name) => name,
+        }
+    }
+
     /// Whether a reload would take nothing from the user: no screen or
     /// dialog is open, no filter is being typed and no action is in flight
     /// (its answer would never be handled).
@@ -1908,6 +1951,11 @@ impl App {
             filter: self.filter.clone(),
             status_filter: self.status_filter,
             show_archived: self.show_archived,
+            host_row: match self.selected_row() {
+                Some(Row::Host { host, .. }) => Some(host.clone()),
+                _ => None,
+            },
+            connect: None,
             note: None,
         }
     }
@@ -1919,6 +1967,7 @@ impl App {
         self.status_filter = c.status_filter;
         self.show_archived = c.show_archived;
         self.select_on_appear = c.selected;
+        self.select_host_on_appear = c.host_row;
         if let Some((text, level)) = c.note {
             self.flash(text, level);
         }
@@ -1976,6 +2025,7 @@ impl App {
                 .worlds()
                 .map(|w| rows::Machine {
                     host: &w.host,
+                    label: self.label(&w.host),
                     sessions: &w.sessions,
                     groups: &w.groups,
                     collapsed: &w.collapsed,
@@ -1997,8 +2047,19 @@ impl App {
             .select_on_appear
             .clone()
             .and_then(|k| self.find(&RowKey::Session(k)));
+        let host_row = self
+            .select_host_on_appear
+            .clone()
+            .and_then(|h| self.find(&RowKey::Host(h)));
         if let Some(i) = appeared {
             self.select_on_appear = None;
+            self.selected = i;
+        } else if let Some(i) = host_row {
+            // (kept until this machine's first pass, which would select
+            // the first session otherwise)
+            if self.local.loaded {
+                self.select_host_on_appear = None;
+            }
             self.selected = i;
         } else if let Some(i) = key.as_ref().and_then(|k| self.find(k)) {
             self.selected = i;
@@ -2641,9 +2702,12 @@ impl App {
                 }
                 f.error = None;
             }
-            Mode::Dialog(Dialog::Rename(p) | Dialog::Move(p) | Dialog::RenameGroup(p))
-                if p.busy.is_none() =>
-            {
+            Mode::Dialog(
+                Dialog::Rename(p)
+                | Dialog::Move(p)
+                | Dialog::RenameGroup(p)
+                | Dialog::RenameMachine(p),
+            ) if p.busy.is_none() => {
                 p.input.insert_str(text);
                 p.error = None;
             }
@@ -3743,6 +3807,22 @@ impl App {
     }
 
     fn open_rename(&mut self) {
+        // A machine's name is this machine's own business: no connection
+        // is needed for it.
+        if let Some(Row::Host { host, .. }) = self.selected_row() {
+            let host = host.clone();
+            let name = self.label(&host).to_string();
+            self.mode = Mode::Dialog(Dialog::RenameMachine(Prompt {
+                host,
+                input: TextInput::new(&name),
+                session_title: name.clone(),
+                id: name,
+                error: None,
+                busy: None,
+                completion: None,
+            }));
+            return;
+        }
         if self.refuse_if_not_live_selected() {
             return;
         }
@@ -3813,6 +3893,7 @@ impl App {
             Dialog::Rename(p) => self.key_rename(k, p, fx),
             Dialog::Move(p) => self.key_move(k, p, fx),
             Dialog::RenameGroup(p) => self.key_rename_group(k, p, fx),
+            Dialog::RenameMachine(p) => self.key_rename_machine(k, p, fx),
             Dialog::Groups(p) => self.key_picker(k, p, fx),
         }
     }
@@ -3913,6 +3994,52 @@ impl App {
             }
         }
         self.mode = Mode::Dialog(Dialog::Rename(p));
+    }
+
+    /// Why machine `host` cannot be called `to` (`None`: it can): the
+    /// name's form, and no two machines of the list with one name.
+    fn machine_name_refused(&self, host: &HostId, to: &str) -> Option<String> {
+        use crate::core::config::{host_name_problem, machine_name_problem};
+        let form = if host.is_local() {
+            machine_name_problem(to)
+        } else {
+            host_name_problem(to)
+        };
+        if form.is_some() {
+            return form;
+        }
+        self.worlds()
+            .filter(|w| w.host != *host)
+            .any(|w| self.label(&w.host).eq_ignore_ascii_case(to))
+            .then(|| format!("there is already a machine named '{to}'"))
+    }
+
+    fn key_rename_machine(&mut self, k: KeyEvent, mut p: Prompt, fx: &mut Vec<Effect>) {
+        match k.code {
+            KeyCode::Esc => return,
+            KeyCode::Enter => {
+                let to = p.input.value().trim().to_string();
+                if to == p.id {
+                    return; // unchanged: just close
+                }
+                if let Some(e) = self.machine_name_refused(&p.host, &to) {
+                    p.error = Some(e);
+                } else if !self.actions.is_empty() {
+                    // (the TUI starts over for it: an answer would be lost)
+                    p.error = Some("an action is still running: try again when it is done".into());
+                } else {
+                    self.quit_saves(fx);
+                    fx.push(Effect::RenameMachine { host: p.host, to });
+                    return;
+                }
+            }
+            _ => {
+                if p.input.handle(k) {
+                    p.error = None;
+                }
+            }
+        }
+        self.mode = Mode::Dialog(Dialog::RenameMachine(p));
     }
 
     fn key_rename_group(&mut self, k: KeyEvent, mut p: Prompt, fx: &mut Vec<Effect>) {

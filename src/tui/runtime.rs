@@ -1717,6 +1717,10 @@ fn event_loop(
                     stop_sound(&mut preview_sound);
                     return Ok(Ended::Reload);
                 }
+                Effect::RenameMachine { host, to } => {
+                    stop_sound(&mut preview_sound);
+                    return Ok(Ended::Rename { host, to });
+                }
                 Effect::RefreshStatus => {
                     let _ = w.status.send(StatusCtl::Refresh);
                 }
@@ -1844,11 +1848,67 @@ fn host_effect(w: &Workers, fx: HostEffect) {
 }
 
 /// How the event loop ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Ended {
     Quit,
     /// [`Effect::Reload`]: start over with the config file as it is now.
     Reload,
+    /// [`Effect::RenameMachine`]: rename the machine, then start over.
+    Rename {
+        host: HostId,
+        to: String,
+    },
+}
+
+/// Carry out an [`Effect::RenameMachine`] while no worker runs (none uses
+/// the machine's connection or writes its cache under the old name):
+/// what to say, the name its row has afterwards, and the machine to
+/// connect again (one that was connected: its connection is found by the
+/// name and had to be closed).
+fn rename_machine(
+    ctx: &Context,
+    host: &HostId,
+    to: &str,
+) -> ((String, Level), HostId, Option<String>) {
+    use crate::cli::host;
+    let failed = |e: anyhow::Error| {
+        log::warn!("tui: renaming {host} to {to} failed: {e:#}");
+        (
+            (format!("renaming failed: {e:#}"), Level::Error),
+            host.clone(),
+            None,
+        )
+    };
+    match host {
+        HostId::Local => match host::rename_this_machine(&ctx.paths, &ctx.config, to) {
+            Ok(()) => (
+                (format!("this machine is called {to} now"), Level::Ok),
+                HostId::Local,
+                None,
+            ),
+            Err(e) => failed(e),
+        },
+        HostId::Remote(old) => {
+            let ssh = RemoteAccess::of(ctx).ssh;
+            match host::rename_machine(&ctx.paths, &ctx.config, &ssh, old, to) {
+                Ok(r) => {
+                    for w in &r.warnings {
+                        log::warn!("tui: renaming {old} to {to}: {w}");
+                    }
+                    let text = match r.warnings.first() {
+                        Some(w) => format!("renamed {old} to {to} ({w})"),
+                        None => format!("renamed {old} to {to}"),
+                    };
+                    (
+                        (text, Level::Ok),
+                        HostId::remote(to),
+                        r.was_connected.then(|| to.to_string()),
+                    )
+                }
+                Err(e) => failed(e),
+            }
+        }
+    }
 }
 
 // ----- the config file ---------------------------------------------------------
@@ -1858,8 +1918,9 @@ const CONFIG_POLL: Duration = Duration::from_secs(1);
 
 /// What of `[hosts]` a running TUI cannot follow by itself: everything but
 /// the groups shown (the TUI writes those itself, and shows them as saved).
-fn watched_hosts(c: &Config) -> BTreeMap<String, HostConfig> {
-    c.hosts
+fn watched_hosts(c: &Config) -> Watched {
+    let hosts = c
+        .hosts
         .iter()
         .map(|(name, h)| {
             let h = HostConfig {
@@ -1868,8 +1929,13 @@ fn watched_hosts(c: &Config) -> BTreeMap<String, HostConfig> {
             };
             (name.clone(), h)
         })
-        .collect()
+        .collect();
+    (hosts, c.machine_name().to_string())
 }
+
+/// What [`watched_hosts`] compares: the machines, and what this one is
+/// called.
+type Watched = (BTreeMap<String, HostConfig>, String);
 
 /// When and how long the config file is (`None`: not there, or unreadable).
 fn config_stamp(file: &Path) -> Option<(std::time::SystemTime, u64)> {
@@ -1884,7 +1950,7 @@ fn config_stamp(file: &Path) -> Option<(std::time::SystemTime, u64)> {
 /// (half-written, a typo) is looked at again at its next change.
 fn config_watch_loop(
     file: &Path,
-    shown: &BTreeMap<String, HostConfig>,
+    shown: &Watched,
     stop: &AtomicBool,
     every: Duration,
     tx: &Sender<Envelope>,
@@ -1980,6 +2046,7 @@ fn new_app(ctx: &Context, opts: &TuiOptions, workers: &Workers, carry: Option<Ca
         &ctx.config.keys,
         hosts,
     ));
+    let connect = carry.as_ref().and_then(|c| c.connect.clone());
     if let Some(c) = carry {
         app.restore(c);
     }
@@ -2008,6 +2075,16 @@ fn new_app(ctx: &Context, opts: &TuiOptions, workers: &Workers, carry: Option<Ca
                 HostEffect::Send {
                     host: name.clone(),
                     cmd: HostCmd::Folded(true),
+                },
+            );
+        }
+        // (renamed while connected: no key is asked for, as with `C`)
+        if connect.as_deref() == Some(name.as_str()) {
+            host_effect(
+                workers,
+                HostEffect::Send {
+                    host: name.clone(),
+                    cmd: HostCmd::Connect,
                 },
             );
         }
@@ -2068,25 +2145,37 @@ pub fn run(mut ctx: Context, opts: TuiOptions) -> Result<Option<i32>> {
         );
         let mut app = new_app(&ctx, &opts, &workers, carry.take());
         let result = event_loop(&mut app, &mut term, &rx, &ctx, &workers);
-        if !matches!(result, Ok(Ended::Reload)) {
-            // Give the user their terminal back first, then wind down.
-            drop(term);
-            drop(config_watch);
-            workers.shutdown();
-            break (result.map(|_| ()), app.exit_signal);
-        }
+        let rename = match result {
+            Ok(Ended::Reload) => None,
+            Ok(Ended::Rename { host, to }) => Some((host, to)),
+            result => {
+                // Give the user their terminal back first, then wind down.
+                drop(term);
+                drop(config_watch);
+                workers.shutdown();
+                break (result.map(|_| ()), app.exit_signal);
+            }
+        };
         let mut kept = app.carry();
         drop(config_watch);
         workers.shutdown();
         ctx.flush_perf();
+        let renamed = rename.map(|(host, to)| {
+            let (note, row, connect) = rename_machine(&ctx, &host, &to);
+            kept.host_row = Some(row);
+            kept.connect = connect;
+            note
+        });
         kept.note = Some(match reloaded(&ctx) {
             Ok(c) => {
                 ctx = c;
                 log::info!("tui: starting over with the changed config");
-                (
-                    "the machines in the config changed: reloaded".to_string(),
-                    Level::Info,
-                )
+                renamed.unwrap_or_else(|| {
+                    (
+                        "the machines in the config changed: reloaded".to_string(),
+                        Level::Info,
+                    )
+                })
             }
             Err(e) => {
                 log::warn!("tui: the changed config was not loaded: {e:#}");
@@ -3444,6 +3533,63 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         h.join().unwrap();
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_machine_is_renamed_between_two_runs() {
+        let (_dir, ctx) = test_ctx();
+        let path = ctx.paths.config_file();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[hosts.nugget]\ngroups = \"all\"\n").unwrap();
+        let ctx = reloaded(&ctx).unwrap();
+        ctx.db
+            .set_meta(&crate::tui::app::view_key("nugget"), "{\"folded\":true}")
+            .unwrap();
+        // another machine: its entry and its folds go to the new name; it
+        // was not connected, so there is nothing to connect again
+        let ((text, level), row, connect) =
+            rename_machine(&ctx, &HostId::remote("nugget"), "biscuit");
+        assert_eq!(
+            (text.as_str(), level),
+            ("renamed nugget to biscuit", Level::Ok)
+        );
+        assert_eq!((row, connect), (HostId::remote("biscuit"), None));
+        let ctx = reloaded(&ctx).unwrap();
+        assert_eq!(ctx.config.hosts.keys().collect::<Vec<_>>(), ["biscuit"]);
+        assert!(ctx.config.hosts["biscuit"].groups.is_some());
+        let view = |name: &str| ctx.db.get_meta(&crate::tui::app::view_key(name)).unwrap();
+        assert_eq!(view("nugget"), None);
+        assert!(view("biscuit").is_some());
+        // this machine: `[tui] machine_name`, which the watch follows
+        let before = watched_hosts(&ctx.config);
+        let ((text, level), row, connect) = rename_machine(&ctx, &HostId::Local, "laptop");
+        assert_eq!(
+            (text.as_str(), level),
+            ("this machine is called laptop now", Level::Ok)
+        );
+        assert_eq!((row, connect), (HostId::Local, None));
+        let ctx = reloaded(&ctx).unwrap();
+        assert_eq!(ctx.config.machine_name(), "laptop");
+        assert_ne!(watched_hosts(&ctx.config), before);
+        // refused: said, and everything is as it was
+        for (host, to) in [
+            (HostId::Local, "biscuit"),
+            (HostId::remote("biscuit"), "laptop"),
+            (HostId::remote("gone"), "crumb"),
+        ] {
+            let ((text, level), row, connect) = rename_machine(&ctx, &host, to);
+            assert!(text.starts_with("renaming failed: "), "{text}");
+            assert_eq!((level, row, connect), (Level::Error, host, None));
+        }
+        let same = reloaded(&ctx).unwrap();
+        assert_eq!(same.config, ctx.config);
+        // back to the default: the entry goes
+        rename_machine(&ctx, &HostId::Local, "local");
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("machine_name")
+        );
     }
 
     #[test]

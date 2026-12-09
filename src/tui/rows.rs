@@ -240,6 +240,8 @@ fn listed(s: &Session, machine: Option<&str>, view: &View<'_>, how: Match) -> bo
 #[derive(Debug, Clone, Copy)]
 pub struct Machine<'a> {
     pub host: &'a HostId,
+    /// The name it is shown under ([`crate::tui::app::App::label`]).
+    pub label: &'a str,
     pub sessions: &'a [Session],
     pub groups: &'a [Group],
     pub collapsed: &'a HashSet<Option<String>>,
@@ -273,8 +275,7 @@ pub fn build_machines(machines: &[Machine<'_>], filters: Filters<'_>) -> Vec<Row
     let hosts = machines.iter().any(|m| !m.host.is_local());
     // (the machine's name, matched while machine rows are listed)
     fn label<'a>(hosts: bool, m: &Machine<'a>) -> Option<&'a str> {
-        let host: &'a HostId = m.host;
-        hosts.then(|| host.label())
+        hosts.then_some(m.label)
     }
     let how = filter_mode_on(
         machines
@@ -822,6 +823,7 @@ pub(crate) mod tests {
             .iter()
             .map(|x| Machine {
                 host: &x.host,
+                label: x.host.label(),
                 sessions: &x.sessions,
                 groups: &x.groups,
                 collapsed: &x.collapsed,

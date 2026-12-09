@@ -48,7 +48,7 @@ pub fn run(c: HostCmd, json: bool) -> Result<ExitCode> {
     super::init_logging(&paths, &cfg);
     let ssh = Ssh::new(&cfg.ssh, &paths.runtime_dir);
     match c {
-        HostCmd::Add(a) => add(&paths, &a, json),
+        HostCmd::Add(a) => add(&paths, &cfg, &a, json),
         HostCmd::Setup(a) => setup::setup(&paths, &cfg, &ssh, &a, json),
         HostCmd::Rm { name } => rm(&paths, &cfg, &ssh, &name, json),
         HostCmd::Rename { old, new } => rename(&paths, &cfg, &ssh, &old, &new, json),
@@ -140,8 +140,11 @@ fn selection_json(g: Option<&HostGroups>) -> serde_json::Value {
 // ---------------------------------------------------------------------------
 // add, rm, list
 
-fn add(paths: &Paths, a: &HostAddArgs, json: bool) -> Result<ExitCode> {
+fn add(paths: &Paths, cfg: &Config, a: &HostAddArgs, json: bool) -> Result<ExitCode> {
     if let Some(p) = config::host_name_problem(&a.name) {
+        bail!("{p}");
+    }
+    if let Some(p) = cfg.this_machine_has(&a.name) {
         bail!("{p}");
     }
     if let Some(p) = a.ssh.as_deref().and_then(config::ssh_destination_problem) {
@@ -262,11 +265,84 @@ fn rm(paths: &Paths, cfg: &Config, ssh: &Ssh, name: &str, json: bool) -> Result<
     Ok(ExitCode::SUCCESS)
 }
 
-/// `host rename`: what this machine keeps under a machine's name goes to
-/// the new one: its entry (`[hosts.<name>]`), its cached snapshot and the
-/// TUI's folds of it. Its connection is closed first ([`close_first`]).
-/// The machine's sessions and groups are kept there, in its own database:
-/// the name here is not part of them.
+/// What [`rename_machine`] did.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Renamed {
+    /// A connection was open (it is closed now, and found by the old name
+    /// no more).
+    pub was_connected: bool,
+    pub cache_moved: bool,
+    pub view_moved: bool,
+    /// What could not be moved (the rename itself is done).
+    pub warnings: Vec<String>,
+}
+
+/// Why machine `old` cannot be called `new` (`None`: it can).
+pub fn rename_problem(cfg: &Config, old: &str, new: &str) -> Option<String> {
+    if new == old {
+        return Some(format!("host {old} is already called that"));
+    }
+    if let Some(p) = config::host_name_problem(new) {
+        return Some(p);
+    }
+    if let Some(p) = cfg.this_machine_has(new) {
+        return Some(p);
+    }
+    cfg.hosts
+        .contains_key(new)
+        .then(|| format!("there is already a host named '{new}'"))
+}
+
+/// Why this machine cannot be called `new` (`None`: it can).
+pub fn rename_here_problem(cfg: &Config, new: &str) -> Option<String> {
+    if let Some(p) = config::machine_name_problem(new) {
+        return Some(p);
+    }
+    cfg.hosts
+        .keys()
+        .any(|h| h.eq_ignore_ascii_case(new))
+        .then(|| format!("there is already a host named '{new}'"))
+}
+
+/// What this machine keeps under a machine's name goes to the new one: its
+/// entry (`[hosts.<name>]`), its cached snapshot and the TUI's folds of
+/// it. Its connection is closed first ([`close_first`]). The machine's
+/// sessions and groups are kept there, in its own database: the name here
+/// is not part of them. Prints nothing (the TUI calls it too).
+pub fn rename_machine(
+    paths: &Paths,
+    cfg: &Config,
+    ssh: &Ssh,
+    old: &str,
+    new: &str,
+) -> Result<Renamed> {
+    let host = remote_of(cfg, old)?;
+    // Checked before the connection is closed (and again by the write,
+    // under its lock): a rename that cannot be done closes nothing.
+    if let Some(p) = rename_problem(cfg, old, new) {
+        bail!("{p}");
+    }
+    let mut r = Renamed {
+        was_connected: close_first(ssh, &host, &format!("rename {old} {new}"))?,
+        ..Renamed::default()
+    };
+    config::rename_host(&paths.config_file(), &paths.config_lock_file(), old, new)?;
+    r.cache_moved = move_cache(paths, old, new, &mut r.warnings);
+    r.view_moved = move_view(paths, old, new, &mut r.warnings);
+    Ok(r)
+}
+
+/// Call this machine `new` in the TUI's list (`[tui] machine_name`).
+pub fn rename_this_machine(paths: &Paths, cfg: &Config, new: &str) -> Result<()> {
+    if let Some(p) = rename_here_problem(cfg, new) {
+        bail!("{p}");
+    }
+    config::set_machine_name(&paths.config_file(), &paths.config_lock_file(), Some(new))?;
+    Ok(())
+}
+
+/// `host rename`: [`rename_machine`], or [`rename_this_machine`] when
+/// `old` is this machine (`local`, or what it is called).
 fn rename(
     paths: &Paths,
     cfg: &Config,
@@ -275,38 +351,34 @@ fn rename(
     new: &str,
     json: bool,
 ) -> Result<ExitCode> {
-    let host = remote_of(cfg, old)?;
-    // Checked before the connection is closed (and again by the write,
-    // under its lock): a rename that cannot be done closes nothing.
-    if new == old {
-        bail!("host {old} is already called that");
+    let here = old.eq_ignore_ascii_case(config::LOCAL_HOST_NAME) || old == cfg.machine_name();
+    if here && !cfg.hosts.contains_key(old) {
+        let was = cfg.machine_name().to_string();
+        rename_this_machine(paths, cfg, new)?;
+        if json {
+            print_json(&json!({ "renamed": was, "to": new, "this_machine": true }))?;
+        } else {
+            println!("this machine is called {new} in the TUI now (was {was})");
+        }
+        return Ok(ExitCode::SUCCESS);
     }
-    if let Some(p) = config::host_name_problem(new) {
-        bail!("{p}");
+    let r = rename_machine(paths, cfg, ssh, old, new)?;
+    for w in &r.warnings {
+        eprintln!("agent-swarm: warning: {w}");
     }
-    if cfg.hosts.contains_key(new) {
-        bail!("there is already a host named '{new}'");
-    }
-    let was_connected = close_first(ssh, &host, &format!("rename {old} {new}"))?;
-    config::rename_host(&paths.config_file(), &paths.config_lock_file(), old, new)?;
-    let cache_moved = move_cache(paths, old, new);
-    let view_moved = move_view(paths, old, new);
     if json {
         print_json(&json!({
             "renamed": old,
             "to": new,
-            "disconnected": was_connected,
-            "cache_moved": cache_moved,
-            "view_moved": view_moved,
+            "disconnected": r.was_connected,
+            "cache_moved": r.cache_moved,
+            "view_moved": r.view_moved,
         }))?;
+    } else if r.was_connected {
+        println!("disconnected and renamed host {old} to {new}");
+        println!("connect it again with `agent-swarm host connect {new}`");
     } else {
-        if was_connected {
-            println!("disconnected and renamed host {old} to {new}");
-            println!("connect it again with `agent-swarm host connect {new}`");
-        } else {
-            println!("renamed host {old} to {new}");
-        }
-        println!("note: a TUI that is running shows it as {old} until it starts again");
+        println!("renamed host {old} to {new}");
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -316,23 +388,24 @@ fn rename(
 /// not be) is removed: another machine's sessions must not be shown under
 /// this one's name. Returns whether one was moved; a failure is a warning
 /// (the TUI then shows nothing of it until it connects).
-fn move_cache(paths: &Paths, old: &str, new: &str) -> bool {
+fn move_cache(paths: &Paths, old: &str, new: &str, warnings: &mut Vec<String>) -> bool {
     let (from, to) = (paths.host_cache_file(old), paths.host_cache_file(new));
-    let warn = |what: &str, e: std::io::Error| {
-        eprintln!("agent-swarm: warning: could not {what}: {e}");
-    };
     match std::fs::rename(&from, &to) {
         Ok(()) => true,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             match std::fs::remove_file(&to) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => warn(&format!("remove {}", to.display()), e),
+                Err(e) => warnings.push(format!("could not remove {}: {e}", to.display())),
             }
             false
         }
         Err(e) => {
-            warn(&format!("move {} to {}", from.display(), to.display()), e);
+            warnings.push(format!(
+                "could not move {} to {}: {e}",
+                from.display(),
+                to.display()
+            ));
             false
         }
     }
@@ -343,7 +416,7 @@ fn move_cache(paths: &Paths, old: &str, new: &str) -> bool {
 /// one of `new` (left from a removed machine of that name) is dropped. No
 /// database yet: nothing to move (none is created). Returns whether one
 /// was moved; a failure is a warning (the folds start open).
-fn move_view(paths: &Paths, old: &str, new: &str) -> bool {
+fn move_view(paths: &Paths, old: &str, new: &str, warnings: &mut Vec<String>) -> bool {
     let db_file = paths.db_file();
     if !db_file.exists() {
         return false;
@@ -357,7 +430,7 @@ fn move_view(paths: &Paths, old: &str, new: &str) -> bool {
     match moved {
         Ok(m) => m,
         Err(e) => {
-            eprintln!("agent-swarm: warning: could not move the TUI's folds of {old}: {e}");
+            warnings.push(format!("could not move the TUI's folds of {old}: {e}"));
             false
         }
     }

@@ -3022,6 +3022,7 @@ mod tui_model {
             cwd: Some("/home/u/code".into()),
             detach_key: "C-q".into(),
             scope_group: scope,
+            machine_name: "local".into(),
             no_color,
             theme: Theme::Terminal,
             notify: Default::default(),
@@ -3496,6 +3497,9 @@ mod reducer_props {
                     }
                     Effect::Reload => {
                         prop_assert!(false, "a reload without a changed config")
+                    }
+                    Effect::RenameMachine { host, .. } => {
+                        prop_assert!(false, "renaming {host} without machine rows")
                     }
                     Effect::Capture(c) => {
                         prop_assert!(self.known.contains(&c.id), "capture of unknown {}", c.id);

@@ -25,6 +25,7 @@ fn settings() -> Settings {
         cwd: Some("/home/u/code".into()),
         detach_key: "C-q".into(),
         scope_group: None,
+        machine_name: "local".into(),
         no_color: false,
         theme: Theme::Terminal,
         notify: Default::default(),
@@ -3546,7 +3547,7 @@ fn machine_rows_fold_with_the_group_keys_in_memory() {
     assert_eq!(h.titles(), all);
     h.select_title("@nugget");
     assert!(h.app.offers(Cmd::Collapse) && !h.app.offers(Cmd::Expand));
-    assert!(!h.app.offers(Cmd::Delete) && !h.app.offers(Cmd::Rename));
+    assert!(!h.app.offers(Cmd::Delete) && h.app.offers(Cmd::Rename));
     let fx = h.key('h');
     assert!(runs(&fx).is_empty(), "kept in memory: {fx:?}");
     assert_eq!(h.titles(), vec!["@local", "#work", "alpha", "@nugget+"]);
@@ -3906,12 +3907,17 @@ fn dialogs_act_on_the_machine_of_the_selected_row() {
         panic!("confirm expected")
     };
     assert_eq!(c.kind, ConfirmKind::DeleteGroup(nug(), "work2".into()));
-    // a machine row: nothing to delete or rename
+    // a machine row: nothing to delete; rename is the machine's name here
     h.code(KeyCode::Esc);
     h.select_title("@nugget");
     h.key('d');
     assert_eq!(h.app.mode, Mode::Normal);
     h.key('R');
+    let Mode::Dialog(Dialog::RenameMachine(p)) = &h.app.mode else {
+        panic!("rename machine expected")
+    };
+    assert_eq!((&p.host, p.id.as_str()), (&nug(), "nugget"));
+    h.code(KeyCode::Esc);
     assert_eq!(h.app.mode, Mode::Normal);
     // new on a machine row: for that machine, without this machine's cwd
     h.key('n');
@@ -6043,6 +6049,147 @@ fn a_quit_wins_over_a_reload() {
     h.app.update(Msg::ConfigChanged, h.now);
     let fx = h.app.update(Msg::Signal(15), h.now);
     assert!(fx.contains(&Effect::Quit) && !fx.contains(&Effect::Reload));
+}
+
+// ----- a machine's name -----------------------------------------------------------
+
+/// This machine with `alpha`, and `nugget` (not connected) beside it.
+fn two_machines() -> H {
+    let mut h = H::new(vec![sess("a", "alpha", None, Status::Idle)], vec![]);
+    assert!(
+        h.app
+            .add_remote("nugget", "nugget", GroupSelection::All, None)
+    );
+    h
+}
+
+/// Clear the prompt's field and type `name`, then Enter.
+fn retype(h: &mut H, name: &str) -> Vec<Effect> {
+    h.ctrl('u');
+    h.typ(name);
+    h.code(KeyCode::Enter)
+}
+
+#[test]
+fn rename_on_a_machine_row_renames_the_machine_without_a_connection() {
+    let mut h = two_machines();
+    h.select_row(|r| matches!(r, Row::Host { host, .. } if *host == nug()));
+    assert!(h.app.offers(Cmd::Rename));
+    h.key('R');
+    // names that cannot be: the dialog stays and says why
+    for (name, why) in [
+        ("local", "reserved"),
+        ("LOCAL", "reserved"),
+        ("two words", "may only contain"),
+        ("", "must not be empty"),
+    ] {
+        let fx = retype(&mut h, name);
+        assert!(fx.is_empty(), "{name:?}: {fx:?}");
+        let Mode::Dialog(Dialog::RenameMachine(p)) = &h.app.mode else {
+            panic!("{name:?}: the dialog closed")
+        };
+        assert!(
+            p.error.as_ref().unwrap().contains(why),
+            "{name:?}: {:?}",
+            p.error
+        );
+    }
+    // unchanged: closes, nothing to do
+    assert!(retype(&mut h, "nugget").is_empty());
+    assert_eq!(h.app.mode, Mode::Normal);
+    h.key('R');
+    let fx = retype(&mut h, " cluster ");
+    assert_eq!(
+        fx,
+        vec![Effect::RenameMachine {
+            host: nug(),
+            to: "cluster".into()
+        }]
+    );
+    assert_eq!(h.app.mode, Mode::Normal);
+    // the row is selected again under its new name once the TUI is back
+    let mut kept = h.app.carry();
+    assert_eq!(kept.host_row, Some(nug()));
+    kept.host_row = Some(HostId::remote("cluster"));
+    // (a TUI that starts has no status pass yet when its machines are added)
+    let mut next = H {
+        app: App::new(settings(), (120, 30), h.now),
+        now: h.now,
+    };
+    next.app.restore(kept);
+    assert!(
+        next.app
+            .add_remote("cluster", "nugget", GroupSelection::All, None)
+    );
+    next.status(vec![sess("a", "alpha", None, Status::Idle)], vec![]);
+    assert_eq!(next.selected(), "@cluster");
+    // and from then on the selection is the user's
+    next.key('j');
+    next.key('k');
+    next.key('k');
+    let on = next.selected();
+    assert_ne!(on, "@cluster");
+    next.status(vec![sess("a", "alpha", None, Status::Idle)], vec![]);
+    assert_eq!(next.selected(), on);
+}
+
+#[test]
+fn rename_on_this_machines_row_sets_its_name() {
+    let mut h = two_machines();
+    h.select_row(|r| matches!(r, Row::Host { host, .. } if host.is_local()));
+    h.key('R');
+    let Mode::Dialog(Dialog::RenameMachine(p)) = &h.app.mode else {
+        panic!("rename machine expected")
+    };
+    assert_eq!(p.id, "local");
+    // another machine's name is taken, in any case
+    assert!(retype(&mut h, "Nugget").is_empty());
+    let Mode::Dialog(Dialog::RenameMachine(p)) = &h.app.mode else {
+        panic!("the dialog closed")
+    };
+    assert!(
+        p.error
+            .as_ref()
+            .unwrap()
+            .contains("already a machine named")
+    );
+    let fx = retype(&mut h, "laptop");
+    assert_eq!(
+        fx,
+        vec![Effect::RenameMachine {
+            host: HostId::Local,
+            to: "laptop".into()
+        }]
+    );
+    // shown under the name of `[tui] machine_name`; `local` gives it back
+    h.app.settings.machine_name = "laptop".into();
+    assert_eq!(h.app.label(&HostId::Local), "laptop");
+    assert!(!h.app.add_remote("Laptop", "x", GroupSelection::All, None));
+    h.select_row(|r| matches!(r, Row::Host { host, .. } if host.is_local()));
+    h.key('R');
+    let fx = retype(&mut h, "local");
+    assert_eq!(
+        fx,
+        vec![Effect::RenameMachine {
+            host: HostId::Local,
+            to: "local".into()
+        }]
+    );
+}
+
+#[test]
+fn a_machine_is_not_renamed_while_an_action_runs() {
+    let mut h = two_machines();
+    h.select_title("alpha");
+    let fx = h.key('s');
+    assert_eq!(runs(&fx).len(), 1, "{fx:?}");
+    h.select_row(|r| matches!(r, Row::Host { host, .. } if *host == nug()));
+    h.key('R');
+    assert!(retype(&mut h, "cluster").is_empty());
+    let Mode::Dialog(Dialog::RenameMachine(p)) = &h.app.mode else {
+        panic!("the dialog closed")
+    };
+    assert!(p.error.as_ref().unwrap().contains("still running"));
 }
 
 // ----- actions on other machines (phase 3) ---------------------------------

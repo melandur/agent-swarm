@@ -736,6 +736,9 @@ impl Setup<'_> {
         if let Some(p) = host_name_problem(&name) {
             bail!("{p}");
         }
+        if let Some(p) = cfg.this_machine_has(&name) {
+            bail!("{p}");
+        }
         if let Some(h) = cfg.hosts.get(&name) {
             if let Some(d) = &a.ssh
                 && d != h.destination(&name)

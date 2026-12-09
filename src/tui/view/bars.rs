@@ -494,6 +494,7 @@ fn selection_hints(app: &App) -> Vec<(Cmd, &'static str)> {
             let mut v: Vec<(&[Cmd], &'static str)> = vec![(&[Cmd::Attach], "connect")];
             v.extend(machine.into_iter().skip(1));
             v.push((&[Cmd::ToggleGroup], "fold"));
+            v.push((&[Cmd::Rename], "rename"));
             v
         }
         // Enter folds a machine as it folds a group
@@ -507,6 +508,7 @@ fn selection_hints(app: &App) -> Vec<(Cmd, &'static str)> {
                 if *collapsed { "expand" } else { "fold" },
             )];
             v.extend(machine);
+            v.push((&[Cmd::Rename], "rename"));
             v
         }
         Some(Row::Group { collapsed, .. }) => {

@@ -36,6 +36,7 @@ fn settings() -> Settings {
         cwd: Some("/home/u".into()),
         detach_key: "C-q".into(),
         scope_group: None,
+        machine_name: "local".into(),
         no_color: false,
         // the tests below assume the terminal theme; the agent-deck one
         // has its own tests

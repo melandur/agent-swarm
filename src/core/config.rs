@@ -214,6 +214,11 @@ pub struct TuiConfig {
     /// written: a name that is no theme is reported by `doctor` and the
     /// default applies (see `tui::theme::choose`).
     pub theme: String,
+    /// What this machine is called in the TUI's list while other machines
+    /// are shown (default: [`LOCAL_HOST_NAME`]). Only a label: `-H` and the
+    /// `host` commands know this machine by nothing but it and `local`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub machine_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -534,6 +539,25 @@ impl<'de> Deserialize<'de> for HostGroups {
 /// take it.
 pub const LOCAL_HOST_NAME: &str = "local";
 
+/// Why `name` cannot be what this machine is called (`[tui]
+/// machine_name`; `None`: it can): as a `[hosts.<name>]` name, except that
+/// [`LOCAL_HOST_NAME`] is its default.
+pub fn machine_name_problem(name: &str) -> Option<String> {
+    if name.eq_ignore_ascii_case(LOCAL_HOST_NAME) {
+        return None;
+    }
+    host_name_problem(name).map(|p| p.replacen("host name", "machine name", 1))
+}
+
+/// Set what this machine is called (`[tui] machine_name`); [`None`] or
+/// [`LOCAL_HOST_NAME`] removes the entry (the default).
+pub fn set_machine_name(path: &Path, lock: &Path, name: Option<&str>) -> Result<()> {
+    let value = name
+        .filter(|n| *n != LOCAL_HOST_NAME)
+        .map(|n| TableValue::Str(n.to_string()));
+    save_table(path, lock, "tui", &[("machine_name".to_string(), value)])
+}
+
 /// Why `name` cannot be a `[hosts.<name>]` name (`None`: it can): letters,
 /// digits, `-` and `_`, at most [`HOST_NAME_MAX`] characters (it names the
 /// control socket file), not starting with `-`, and not
@@ -646,6 +670,7 @@ impl Default for TuiConfig {
     fn default() -> Self {
         TuiConfig {
             theme: "agent-deck".into(),
+            machine_name: None,
         }
     }
 }
@@ -701,6 +726,9 @@ when_attached = false         # also for a session you are attached to
 # background) or "terminal" (the terminal's own palette and background).
 # NO_COLOR, or a terminal without COLORTERM=truecolor, gets "terminal".
 theme = "agent-deck"
+# What this machine is called in the list while other machines are shown
+# (`r` on its row changes it; letters, digits, - and _).
+# machine_name = "local"
 
 # How the machines of [hosts.<name>] (below) are reached (the defaults; left
 # commented, so that an older agent-swarm still reads this file).
@@ -779,6 +807,20 @@ impl Config {
         })?;
         util::write_atomic(path, text.as_bytes())
             .map_err(|e| Error::io(format!("writing {}", path.display()), e))
+    }
+
+    /// What this machine is called in the TUI's list (`[tui]
+    /// machine_name`, else [`LOCAL_HOST_NAME`]).
+    pub fn machine_name(&self) -> &str {
+        self.tui.machine_name.as_deref().unwrap_or(LOCAL_HOST_NAME)
+    }
+
+    /// Why no other machine can be called `name` when this machine is
+    /// (`None`: it is not). Case is ignored, as for `local`.
+    pub fn this_machine_has(&self, name: &str) -> Option<String> {
+        name.eq_ignore_ascii_case(self.machine_name()).then(|| {
+            format!("this machine is called '{name}' ([tui] machine_name); choose another name")
+        })
     }
 
     /// Semantic validation beyond what serde checks.
@@ -896,8 +938,16 @@ impl Config {
                 "[ssh] idle_exit_s must be between {SSH_IDLE_EXIT_MIN_S} and {SSH_IDLE_EXIT_MAX_S}"
             ));
         }
+        if let Some(n) = &self.tui.machine_name {
+            if let Some(p) = machine_name_problem(n) {
+                return Err(format!("[tui] machine_name: {p}"));
+            }
+        }
         for (name, h) in &self.hosts {
             if let Some(p) = host_name_problem(name) {
+                return Err(format!("[hosts.{name}]: {p}"));
+            }
+            if let Some(p) = self.this_machine_has(name) {
                 return Err(format!("[hosts.{name}]: {p}"));
             }
             if let Some(p) = ssh_destination_problem(h.destination(name)) {
@@ -2470,6 +2520,42 @@ args = ["--no-auto-commits"]
         std::fs::write(&p, "[keys\n").unwrap();
         assert!(save_keys(&p, &lock, &[edit("quit", Some(&["Q"]))]).is_err());
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "[keys\n");
+    }
+
+    #[test]
+    fn this_machines_name_is_checked_and_no_host_may_take_it() {
+        let cfg = |text: &str| {
+            let c: Config = toml::from_str(text).unwrap();
+            c.validate().map(|()| c)
+        };
+        assert_eq!(cfg("").unwrap().machine_name(), "local");
+        let c = cfg("[tui]\nmachine_name = \"laptop\"\n\n[hosts.nugget]\n").unwrap();
+        assert_eq!(c.machine_name(), "laptop");
+        assert!(c.this_machine_has("Laptop").is_some());
+        assert!(c.this_machine_has("nugget").is_none());
+        assert!(
+            cfg("[tui]\nmachine_name = \"two words\"\n")
+                .unwrap_err()
+                .contains("[tui] machine_name: machine name")
+        );
+        assert!(
+            cfg("[tui]\nmachine_name = \"laptop\"\n\n[hosts.LAPTOP]\n")
+                .unwrap_err()
+                .contains("this machine is called")
+        );
+        assert_eq!(machine_name_problem("Local"), None);
+        assert!(machine_name_problem("").is_some());
+        // written and removed with the rest of the file kept
+        let dir = tempfile::tempdir().unwrap();
+        let (p, lock) = (dir.path().join("config.toml"), dir.path().join("lock"));
+        std::fs::write(&p, "# mine\n[tui]\ntheme = \"terminal\"\n").unwrap();
+        set_machine_name(&p, &lock, Some("laptop")).unwrap();
+        assert_eq!(Config::load(&p).unwrap().machine_name(), "laptop");
+        set_machine_name(&p, &lock, Some("local")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            "# mine\n[tui]\ntheme = \"terminal\"\n"
+        );
     }
 
     #[test]

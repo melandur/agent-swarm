@@ -627,7 +627,7 @@ fn row_line<'a>(app: &'a App, row: &'a Row, selected: bool, ctx: &RowCtx) -> Lin
                 let fixed = head.width + 1;
                 let show_right = right.width > 0 && w >= fixed + right.width + 1 + 4;
                 let name_w = w.saturating_sub(fixed + if show_right { right.width + 1 } else { 0 });
-                let label = truncate(host.label(), name_w);
+                let label = truncate(app.label(host), name_w);
                 let mut used = width(&label);
                 body.push(label, theme::heading());
                 if *total == 0 && !show_right && name_w >= used + 14 {
@@ -894,6 +894,18 @@ fn render_dialog(app: &App, f: &mut Frame<'_>, area: Rect, d: &Dialog) {
             area,
             p,
             "Rename group",
+            "name",
+            "Enter save · Esc cancel",
+        ),
+        // (titled without "on <machine>": the machine is what is renamed)
+        Dialog::RenameMachine(p) => render_prompt(
+            f,
+            area,
+            &Prompt {
+                host: HostId::Local,
+                ..p.clone()
+            },
+            "Rename machine",
             "name",
             "Enter save · Esc cancel",
         ),
@@ -1250,7 +1262,7 @@ fn render_new(app: &App, f: &mut Frame<'_>, area: Rect, form: &NewForm) {
             NewField::Machine => FormField::Choice(
                 "Machine",
                 match (&form.host, form.machine) {
-                    (HostId::Local, _) => format!("{} (this machine)", HostId::LOCAL_LABEL),
+                    (HostId::Local, _) => format!("{} (this machine)", app.settings.machine_name),
                     (h, MachineField::Fixed) => format!("{h} (the parent's)"),
                     (h, _) => h.to_string(),
                 },

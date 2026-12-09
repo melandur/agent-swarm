@@ -29,7 +29,7 @@
  26 |                                                │                                                                       |
  27 |                                                │                                                                       |
  28 |────────────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────|
- 29 |  ⏎  fold   C  disconnect   p  groups  │   /  filter   ⇥  status   w  waiting   A  archived       │   ?  keys   q  quit |
+ 29 |  ⏎  fold   C  disconnect   p  groups   R  rename  │   /  filter   ⇥  status   w  waiting         │   ?  keys   q  quit |
 -- styles
   0 1 Green/-  3 Yellow/-  7-17 Blue/-+BOLD  20-22 Yellow/-  31-33 DarkGray/-  34-36 Green/-  45-47 DarkGray/-  56-58 DarkGray/-  59-61 Red/-  68-73 DarkGray/-  91-100 -/-+DIM  101-103 DarkGray/-  109 Green/-  110-112 DarkGray/-  113-118 -/-+DIM
   1 1-7 -/-+BOLD+REVERSED  10-13 Yellow/-  16-19 Green/-  28-31 Red/-  34-37 DarkGray/-
@@ -60,7 +60,7 @@
  26 48 DarkGray/-
  27 48 DarkGray/-
  28 0-119 DarkGray/-
- 29 1-3 Blue/-+BOLD+REVERSED  11-13 Blue/-+BOLD+REVERSED  27-29 Blue/-+BOLD+REVERSED  37-41 DarkGray/-  42-44 Blue/-+BOLD+REVERSED  54-56 Blue/-+BOLD+REVERSED  66-68 Blue/-+BOLD+REVERSED  79-81 Blue/-+BOLD+REVERSED  96-100 DarkGray/-  101-103 Blue/-+BOLD+REVERSED  104-108 -/-+DIM  111-113 Blue/-+BOLD+REVERSED  114-118 -/-+DIM
+ 29 1-3 Blue/-+BOLD+REVERSED  11-13 Blue/-+BOLD+REVERSED  27-29 Blue/-+BOLD+REVERSED  39-41 Blue/-+BOLD+REVERSED  49-53 DarkGray/-  54-56 Blue/-+BOLD+REVERSED  66-68 Blue/-+BOLD+REVERSED  78-80 Blue/-+BOLD+REVERSED  96-100 DarkGray/-  101-103 Blue/-+BOLD+REVERSED  104-108 -/-+DIM  111-113 Blue/-+BOLD+REVERSED  114-118 -/-+DIM
 == 80x24
   0 | agent-swarm  ◉ 2 ● 2 ○ 1 ✕ 1 ■ 2                               tmux ✓ · v##### |
   1 |  All 8   ◉ 2   ● 2   ○ 1   ✕ 1   ■ 2                                           |

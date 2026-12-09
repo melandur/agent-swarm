@@ -1252,8 +1252,7 @@ fn host_rename_moves_what_is_kept_here_and_changes_nothing_there() {
     assert_eq!(
         o,
         "disconnected and renamed host lab to office\n\
-         connect it again with `agent-swarm host connect office`\n\
-         note: a TUI that is running shows it as lab until it starts again\n"
+         connect it again with `agent-swarm host connect office`\n"
     );
     assert!(!r.rt.path().join("ssh/lab.sock").exists());
     let text = r.config_text();
@@ -1304,6 +1303,29 @@ fn host_rename_moves_what_is_kept_here_and_changes_nothing_there() {
                            "cache_moved": true, "view_moved": true})
     );
     assert!(!r.connected("lab"));
+    assert_eq!(held(&r.remote), there);
+    // this machine (`local`, or what it is called): only `[tui]
+    // machine_name`; no other machine may have its name, nor it theirs
+    let e = err(&code(v, &["host", "rename", "local", "lab"], 1));
+    assert!(e.contains("there is already a host named 'lab'"), "{e}");
+    assert_eq!(
+        v.run(&["host", "rename", "local", "desk"]),
+        "this machine is called desk in the TUI now (was local)\n"
+    );
+    assert!(r.config_text().contains("machine_name = \"desk\""));
+    for args in [
+        ["host", "rename", "lab", "desk"],
+        ["host", "add", "Desk", "--all-groups"],
+    ] {
+        let e = err(&code(v, &args, 1));
+        assert!(e.contains("this machine is called"), "{e}");
+    }
+    let j = v.json(&["host", "rename", "desk", "local"]);
+    assert_eq!(
+        j,
+        serde_json::json!({"renamed": "desk", "to": "local", "this_machine": true})
+    );
+    assert!(!r.config_text().contains("machine_name"));
     assert_eq!(held(&r.remote), there);
 }
 

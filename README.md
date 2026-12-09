@@ -239,6 +239,7 @@ player = []                    # e.g. ["mpv", "--really-quiet"]; []: first found
 
 [tui]
 theme = "agent-deck"           # agent-deck | terminal: the TUI's colours
+# machine_name = "local"       # what this machine is called in the list beside other machines
 
 [ssh]                          # how the machines of [hosts] are reached
 binary = "ssh"                 # a leading ~ is expanded
@@ -416,7 +417,7 @@ Running `agent-swarm` without a subcommand opens the [TUI](#the-tui);
 | `host add <name> [--ssh dest] [--bin path] [--group g]... [--all-groups] [--connect auto\|manual]` | Add `[hosts.<name>]` to the config (no network). Refused when the name is taken, is `local` (reserved for this machine), is not letters, digits, `-` and `_` (at most 32) or starts with `-`, for a destination that starts with `-` or contains whitespace, and for a `bin` that starts with `-`. |
 | `host setup [name] [--ssh dest] [--bin path] [--from file\|dir] [--key file] [--group g]... [--all-groups] [--connect auto\|manual] [--yes]` | Set up a machine from start to end, asking at each step (see [Setting up a machine](#setting-up-a-machine-host-setup)). Exit 1 when something is still missing at the end. No `--json`. |
 | `host rm <name>` | Close its connection, remove its entry and its cached snapshot (`<cache>/hosts/<name>.json`). When the connection cannot be closed, the entry is kept (exit 1; without it no agent-swarm command could close that connection): try again, or, when the message says that the runtime dir or its `ssh/` is not private, fix that first. When the runtime dir cannot hold its control socket at all (the path is too long, or has a character ssh would misread), or is not private and holds no socket file of that machine, no connection can be open and the entry is removed. |
-| `host rename <old> <new>` | Give a machine another name here: `[hosts.<old>]` becomes `[hosts.<new>]` (its settings and comments stay, and its place in the file), and its cached snapshot and the TUI's folds of it go to the new name. The new name is checked as `host add` checks one. Its connection is closed first, as `host rm` does (it is found by the name); when it cannot be closed nothing is renamed (exit 1). That machine's sessions and groups do not change: they are kept there, not under the name. A TUI that is running shows the new name within a second or two (see [Other machines in the TUI](#other-machines-in-the-tui)). |
+| `host rename <old> <new>` | Give a machine another name here: `[hosts.<old>]` becomes `[hosts.<new>]` (its settings and comments stay, and its place in the file), and its cached snapshot and the TUI's folds of it go to the new name. The new name is checked as `host add` checks one. Its connection is closed first, as `host rm` does (it is found by the name); when it cannot be closed nothing is renamed (exit 1). That machine's sessions and groups do not change: they are kept there, not under the name. A TUI that is running shows the new name within a second or two (see [Other machines in the TUI](#other-machines-in-the-tui)). With `local` (or what this machine is called) as `<old>` it names this machine's row in the TUI instead (`[tui] machine_name`; `local` as `<new>` is the default again): no machine of `[hosts]` may have that name. |
 | `host list` | The machines: destination, connected or not (asks the local control socket only), `connect`, the groups shown here. Over a connection that is already open it also asks that machine's agent-swarm for its version (normally at most 2 s; a connection that breaks during that call adds one more check of the connection; quiet when it does not answer) and says when it differs from this one (`--json`: `version`, present when it answered; `connected` is `null` when the local check failed). When the local check itself fails (`unknown`, `null`), the reason is said on stderr, each different reason once with the machines it holds for (a runtime directory that is not private: one line for all of them, with what to do); the table, the JSON and the exit status (0) stay the same. |
 | `host check [name]...` | Reach the machines (all without a name): round trip, agent-swarm version and snapshot format there, its clock when it differs by more than 2 s, its groups with counts (`*`: shown here), a chosen group it does not have, and what is wrong with a hint (no agent-swarm at `bin`: where it found one instead). Exit 1 if a check fails. `--json`. Text from the other machine is printed with control characters written out (`\u{1b}`), never acted on. |
 | `host connect <name>... \| --all [--no-hold]` | Open the shared connection(s), one at a time (each may ask for a key touch), print that they are open, and keep them in use until Ctrl-C (or SIGTERM, SIGHUP); then close the ones opened here and leave those that were open before. `--no-hold` returns at once; the connections then close by themselves after `[ssh] idle_exit_s` without use. A signal while it is still connecting leaves the machines not tried yet untried: they are named on stderr ("not tried") and listed as `skipped` in the `--json` object (`connected`, `failed`, `skipped`, `holding`). Exit 1 if one could not be opened, was not tried, a held one was lost (also when Ctrl-C ends it afterwards), or one opened here could not be closed at the end (said on stderr: `closing <name>: ...`), 0 otherwise. |
@@ -799,7 +800,8 @@ a second or two and says so in the status line. The screen stays, the
 selected session and the filters are kept, and open connections stay
 open. It waits while a dialog, the filter or another screen is open or an
 action still runs, and reloads when that is done. A file that is not valid
-is left alone until it changes again. Two things are not followed: a
+is left alone until it changes again. A changed `[tui] machine_name` is
+followed the same way. Two things are not followed: a
 change of only a machine's `groups` (the TUI writes those itself; see
 below), and anything with `-g <group>`, which shows no machines. The other
 tables of the config file are read again at such a reload, not otherwise.
@@ -821,6 +823,17 @@ Keys (rebindable in `[keys]`, listed on `?` while machines are configured):
 * `⏎` on a machine row connects it when it has no connection; otherwise it
   folds the row.
 * `C` (`connect`) connects or disconnects the machine of the selected row.
+* `R` (`rename`, the key that renames a session or a group) on a machine's
+  row renames the machine: letters, digits, `-` and `_`, and no two
+  machines with one name. Another machine's `[hosts.<name>]` entry, its
+  cached sessions and its folds go to the new name, as with `agent-swarm
+  host rename`; nothing changes on that machine. It needs no connection.
+  One that is open is closed for it (it is found by the name) and opened
+  again under the new name right away, so the machine's groups and
+  sessions are back after a moment. On this machine's row it sets `[tui]
+  machine_name`, the name of that row (`local` by default; it is only a
+  label). The TUI starts over in place for a rename, as for a changed
+  `[hosts]` (below); while an action still runs it asks you to try again.
 * `p` (`host_groups`) chooses which groups of that machine are shown here.
   `Space` ticks a group (or "all groups, also new ones"), `⏎` saves to
   `[hosts.<name>] groups` what you ticked or unticked (with nothing
@@ -1519,7 +1532,7 @@ unbound action disappears everywhere. The defaults:
 | `fork_options` | `F` | fork with options (dialog: name, group, start now) |
 | `start` / `stop` / `restart` | `s` / `x` / `r` | |
 | `delete` | `d` `delete` | delete the session or the (empty or not) group, asks first |
-| `rename` | `R` | rename the session, or the selected group; on the ungrouped header it moves them all into a new group |
+| `rename` | `R` | rename the session, or the selected group; on the ungrouped header it moves them all into a new group; on a machine's row it renames the machine (see [Other machines in the TUI](#other-machines-in-the-tui)) |
 | `move` | `m` | move to a group (`Tab` completes names; empty = ungrouped) |
 | `copy_name` | `y` | copy the selected session's name to the clipboard (`wl-copy`, `xclip`, `xsel` or `pbcopy`; without one, through the terminal with OSC 52, which also works over SSH; inside tmux that needs `set -g set-clipboard on`) |
 | `ack` | `a` | acknowledge a finished turn (`waiting` → `idle`) |
