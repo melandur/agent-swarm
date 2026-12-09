@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.85"
 description = "A fast, robust terminal session manager for AI coding agents (Claude Code) and shells, built on a dedicated tmux server."
 readme = "README.md"
+license = "MIT"
 default-run = "agent-swarm"
 
 [lib]
