@@ -1213,29 +1213,29 @@ fn rename_dialog() {
 }
 
 #[test]
-fn copy_name_copies_the_selected_title() {
+fn copy_name_copies_the_tmux_session_name() {
     let mut h = H::new(three(), vec![]);
     assert!(h.app.offers(Cmd::CopyName));
-    assert_eq!(h.key('y'), vec![Effect::Copy("alpha".into())]);
+    assert_eq!(h.key('y'), vec![Effect::Copy("as-a".into())]);
     // nothing is said before the clipboard answered
     assert!(h.app.flash.is_none());
     let flash = |h: &mut H, result| {
-        let text = "alpha".to_string();
+        let text = "as-a".to_string();
         h.app.update(Msg::Copied { text, result }, h.now);
         let f = h.app.flash.clone().unwrap();
         (f.text, f.level)
     };
     assert_eq!(
         flash(&mut h, Ok(Via::Tool)),
-        ("copied alpha".into(), Level::Info)
+        ("copied as-a".into(), Level::Info)
     );
     assert_eq!(
         flash(&mut h, Ok(Via::Terminal)),
-        ("copied alpha (through the terminal)".into(), Level::Info)
+        ("copied as-a (through the terminal)".into(), Level::Info)
     );
     assert_eq!(
         flash(&mut h, Err("broken pipe".into())),
-        ("copying alpha failed: broken pipe".into(), Level::Error)
+        ("copying as-a failed: broken pipe".into(), Level::Error)
     );
 }
 

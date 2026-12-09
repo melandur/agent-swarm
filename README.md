@@ -1569,7 +1569,7 @@ unbound action disappears everywhere. The defaults:
 | `delete` | `d` `delete` | delete the session or the (empty or not) group, asks first |
 | `rename` | `R` | rename the session, or the selected group; on the ungrouped header it moves them all into a new group; on a machine's row it renames the machine (see [Other machines in the TUI](#other-machines-in-the-tui)) |
 | `move` | `m` | move to a group (`Tab` completes names; empty = ungrouped) |
-| `copy_name` | `y` | copy the selected session's name to the clipboard (`wl-copy`, `xclip`, `xsel` or `pbcopy`; without one, through the terminal with OSC 52, which also works over SSH; inside tmux that needs `set -g set-clipboard on`) |
+| `copy_name` | `y` | copy the selected session's tmux session name (`as-…`, which every command takes in place of the id or title) to the clipboard (`wl-copy`, `xclip`, `xsel` or `pbcopy`; without one, through the terminal with OSC 52, which also works over SSH; inside tmux that needs `set -g set-clipboard on`) |
 | `ack` | `a` | acknowledge a finished turn (`waiting` → `idle`) |
 | `next_waiting` | `w` | jump to the next waiting session (expands its group) |
 | `recover` | `v` | restart the sessions that were running before the last server exit (asks first) |

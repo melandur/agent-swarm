@@ -2764,7 +2764,9 @@ impl App {
             Cmd::Rename => self.open_rename(),
             Cmd::Move => self.open_move(),
             Cmd::CopyName => match self.selected_session() {
-                Some(s) => fx.push(Effect::Copy(s.title.clone())),
+                // the tmux session name, not the title: unique, and every
+                // command (and `tmux` itself) finds the session by it
+                Some(s) => fx.push(Effect::Copy(s.tmux_session.clone())),
                 None => self.flash("select a session first".into(), Level::Info),
             },
             Cmd::Filter => self.mode = Mode::Filter(TextInput::new(&self.filter)),
