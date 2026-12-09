@@ -399,7 +399,7 @@ fn dialogs_and_overlays_render() {
     key(&mut app, KeyCode::Char('?'));
     let s = screen(&draw(&app, 100, 30));
     assert!(s.contains("Key bindings"), "{s}");
-    assert!(s.contains("MAIN SCREEN"), "{s}");
+    assert!(s.contains("NAVIGATION"), "{s}");
     assert!(s.contains("Attach (fold a group)"), "{s}");
     assert!(s.contains("Esc/?  close"), "{s}");
     assert!(s.contains("Press a key to bind it to 'Move down'."), "{s}");
@@ -2321,7 +2321,7 @@ fn every_working_key_is_on_the_keys_screen() {
     // (those for other machines without [hosts]: none)
     let mut app = sample_app((120, 60));
     key(&mut app, KeyCode::Char('?'));
-    let rows = popup_rows(&draw(&app, 120, 60));
+    let rows = popup_rows(&draw(&app, 120, 70));
     for id in ["connect", "host_groups"] {
         assert!(
             !rows
@@ -2338,7 +2338,7 @@ fn every_working_key_is_on_the_keys_screen() {
         None,
     );
     key(&mut app, KeyCode::Char('?'));
-    let rows = popup_rows(&draw(&app, 120, 60));
+    let rows = popup_rows(&draw(&app, 120, 70));
     for d in &ACTIONS {
         let row = keys_row(&rows, d.id);
         assert!(row.contains(d.label), "{}: {row}", d.id);
@@ -2351,7 +2351,7 @@ fn every_working_key_is_on_the_keys_screen() {
             );
         }
     }
-    for title in ["MAIN SCREEN", "WHILE TYPING A FILTER"] {
+    for title in crate::tui::keys::Section::ALL.map(crate::tui::keys::Section::title) {
         assert!(rows.iter().any(|r| r.contains(title)), "{title}");
     }
 }
@@ -2453,7 +2453,7 @@ new_child = ""
     // the keys screen shows the unbound ones (marked as changed)
     let mut app = with_keys(sample_app((120, 60)), keys);
     key(&mut app, KeyCode::F(1));
-    let rows = popup_rows(&draw(&app, 120, 60));
+    let rows = popup_rows(&draw(&app, 120, 70));
     let ack = keys_row(&rows, "ack");
     assert!(ack.contains("unbound") && ack.contains("* ack"), "{ack}");
     assert!(keys_row(&rows, "restart").contains(" ^r "));
@@ -3800,12 +3800,12 @@ fn the_keys_screen_has_a_selection_bar_and_a_filled_prompt() {
             }
             // the headings are filled chips (scrolled away when short)
             let heading = (c.y..c.y + c.height)
-                .find(|y| text(&buf)[usize::from(*y)].contains(" MAIN SCREEN "));
+                .find(|y| text(&buf)[usize::from(*y)].contains(" NAVIGATION "));
             assert!(heading.is_some() || h < 35, "{at}");
             if let Some(hy) = heading {
                 let hs = theme::popup_heading();
                 let mx = (c.x..c.x + c.width)
-                    .find(|x| buf[(*x, hy)].symbol() == "M")
+                    .find(|x| buf[(*x, hy)].symbol() == "N")
                     .unwrap();
                 assert_eq!(buf[(mx, hy)].fg, hs.fg.unwrap_or(Color::Reset), "{at}");
                 assert_eq!(buf[(mx, hy)].bg, hs.bg.unwrap_or(Color::Reset), "{at}");

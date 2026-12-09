@@ -634,3 +634,23 @@ fn an_unusable_key_for_a_machine_action_without_machines_leaves_it_unbound_and_s
         }
     }
 }
+
+/// The keybinding screen lists the actions in table order under their
+/// sections: each section is one run of the table, none is empty, and a
+/// section holds actions of one scope.
+#[test]
+fn sections_are_runs_of_the_action_table() {
+    let order: Vec<Section> = ACTIONS.iter().map(|d| d.cmd.section()).collect();
+    let mut runs = order.clone();
+    runs.dedup();
+    assert_eq!(runs, Section::ALL);
+    for section in Section::ALL {
+        let mut scopes: Vec<Scope> = ACTIONS
+            .iter()
+            .filter(|d| d.cmd.section() == section)
+            .map(|d| d.scope)
+            .collect();
+        scopes.dedup();
+        assert_eq!(scopes.len(), 1, "{section:?}");
+    }
+}

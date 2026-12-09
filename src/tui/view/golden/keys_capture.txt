@@ -2,7 +2,7 @@
 == 80x24
   0 | agent-swarm  ◉ 1 ● 1 ○ 1 ✕ 1 ■ 1                               tmux ✓ · v##### |
   1 |┏ Key bindings ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓|
-  2 |┃  MAIN SCREEN  ────────────────────────────────────────────────────────────── ┃|
+  2 |┃  NAVIGATION  ─────────────────────────────────────────────────────────────── ┃|
   3 |┃   Move down                      j ↓ ^n                                down  ┃|
   4 |┃   Move up                        k ↑ ^p                                  up  ┃|
   5 |┃ ▶ Go to the top                  g Home                                 top  ┃|
@@ -11,14 +11,14 @@
   8 |┃   Page up                        PgUp                               page_up  ┃|
   9 |┃   Half a page down               ^d                          half_page_down  ┃|
  10 |┃   Half a page up                 ^u                            half_page_up  ┃|
- 11 |┃   Collapse group                 h ←                               collapse  ┃|
- 12 |┃   Expand group                   l →                                 expand  ┃|
- 13 |┃   Toggle group                   Space                         toggle_group  ┃|
- 14 |┃   Attach (fold a group)          ⏎                                   attach  ┃|
- 15 |┃   New session                    n                                      new  ┃|
- 16 |┃   New child session              c                                new_child  ┃|
- 17 |┃   Fork session                   f                                     fork  ┃|
- 18 |┃   Fork with options              F                             fork_options  ┃|
+ 11 |┃                                                                              ┃|
+ 12 |┃  GROUPS  ─────────────────────────────────────────────────────────────────── ┃|
+ 13 |┃   Collapse group                 h ←                               collapse  ┃|
+ 14 |┃   Expand group                   l →                                 expand  ┃|
+ 15 |┃   Toggle group                   Space                         toggle_group  ┃|
+ 16 |┃                                                                              ┃|
+ 17 |┃  SESSIONS  ───────────────────────────────────────────────────────────────── ┃|
+ 18 |┃   Attach (fold a group)          ⏎                                   attach  ┃|
  19 |┃                                                                              ┃|
  20 |┃  Press the new key for 'Go to the top' (Esc cancels)                         ┃|
  21 |┃   Esc  cancel                                                                ┃|
@@ -27,7 +27,7 @@
 -- styles
   0 0-79 -/-+DIM
   1 0 Blue/-  1-14 Blue/-+BOLD  15-79 Blue/-
-  2 0 Blue/-  2-14 Blue/-+BOLD+UNDERLINED  16-77 DarkGray/-  79 Blue/-
+  2 0 Blue/-  2-13 Blue/-+BOLD+UNDERLINED  15-77 DarkGray/-  79 Blue/-
   3 0 Blue/-  35 Blue/-+BOLD  37 Blue/-+BOLD  39-40 Blue/-+BOLD  73-76 -/-+DIM  79 Blue/-
   4 0 Blue/-  35 Blue/-+BOLD  37 Blue/-+BOLD  39-40 Blue/-+BOLD  75-76 -/-+DIM  79 Blue/-
   5 0 Blue/-  2 Blue/-+BOLD  3-34 -/-+REVERSED  35 -/-+BOLD+REVERSED  36 -/-+REVERSED  37-40 -/-+BOLD+REVERSED  41-77 -/-+REVERSED  79 Blue/-
@@ -36,14 +36,14 @@
   8 0 Blue/-  35-38 Blue/-+BOLD  70-76 -/-+DIM  79 Blue/-
   9 0 Blue/-  35-36 Blue/-+BOLD  63-76 -/-+DIM  79 Blue/-
  10 0 Blue/-  35-36 Blue/-+BOLD  65-76 -/-+DIM  79 Blue/-
- 11 0 Blue/-  35 Blue/-+BOLD  37 Blue/-+BOLD  69-76 -/-+DIM  79 Blue/-
- 12 0 Blue/-  35 Blue/-+BOLD  37 Blue/-+BOLD  71-76 -/-+DIM  79 Blue/-
- 13 0 Blue/-  35-39 Blue/-+BOLD  65-76 -/-+DIM  79 Blue/-
- 14 0 Blue/-  35 Blue/-+BOLD  71-76 -/-+DIM  79 Blue/-
- 15 0 Blue/-  35 Blue/-+BOLD  74-76 -/-+DIM  79 Blue/-
- 16 0 Blue/-  35 Blue/-+BOLD  68-76 -/-+DIM  79 Blue/-
- 17 0 Blue/-  35 Blue/-+BOLD  73-76 -/-+DIM  79 Blue/-
- 18 0 Blue/-  35 Blue/-+BOLD  65-76 -/-+DIM  79 Blue/-
+ 11 0 Blue/-  79 Blue/-
+ 12 0 Blue/-  2-9 Blue/-+BOLD+UNDERLINED  11-77 DarkGray/-  79 Blue/-
+ 13 0 Blue/-  35 Blue/-+BOLD  37 Blue/-+BOLD  69-76 -/-+DIM  79 Blue/-
+ 14 0 Blue/-  35 Blue/-+BOLD  37 Blue/-+BOLD  71-76 -/-+DIM  79 Blue/-
+ 15 0 Blue/-  35-39 Blue/-+BOLD  65-76 -/-+DIM  79 Blue/-
+ 16 0 Blue/-  79 Blue/-
+ 17 0 Blue/-  2-11 Blue/-+BOLD+UNDERLINED  13-77 DarkGray/-  79 Blue/-
+ 18 0 Blue/-  35 Blue/-+BOLD  71-76 -/-+DIM  79 Blue/-
  19 0 Blue/-  79 Blue/-
  20 0 Blue/-  2-77 Blue/-+BOLD+REVERSED  79 Blue/-
  21 0 Blue/-  3-7 Blue/-+BOLD+REVERSED  79 Blue/-

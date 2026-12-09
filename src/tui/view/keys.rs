@@ -10,7 +10,7 @@ use ratatui::widgets::Paragraph;
 
 use super::{Spans, popup_for, popup_inner_width, push_warning};
 use crate::tui::app::{App, KeysState, KeysView, Level};
-use crate::tui::keys::{self, ANSWER_NO, ANSWER_YES, CAPTURE_CANCEL, Cmd, Scope, ScreenCmd};
+use crate::tui::keys::{self, ANSWER_NO, ANSWER_YES, CAPTURE_CANCEL, Cmd, ScreenCmd, Section};
 use crate::tui::text::{fit, truncate, width};
 use crate::tui::theme;
 
@@ -122,7 +122,7 @@ fn problem_block(app: &App, w: usize, n: usize) -> Vec<Line<'static>> {
 
 /// The section titles and one row per action; the line of the selected one.
 fn action_rows(app: &App, v: &KeysView, w: usize) -> (Vec<Line<'static>>, usize) {
-    let mut out = Vec::with_capacity(keys::ACTIONS.len() + 2);
+    let mut out = Vec::with_capacity(keys::ACTIONS.len() + 2 * Section::ALL.len());
     let mut sel_line = 0;
     let label_w = if w >= 70 { 28 } else { (w / 3).max(6) };
     let id_w = if w >= 60 {
@@ -130,17 +130,25 @@ fn action_rows(app: &App, v: &KeysView, w: usize) -> (Vec<Line<'static>>, usize)
     } else {
         0
     };
-    for scope in Scope::ALL {
+    for section in Section::ALL {
+        let mut listed = keys::ACTIONS
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| d.cmd.section() == section && app.action_listed(d.cmd))
+            .peekable();
+        if listed.peek().is_none() {
+            continue;
+        }
+        // An empty line sets the sections apart.
+        if !out.is_empty() {
+            out.push(Line::from(""));
+        }
         let mut t = Spans::default();
-        t.push(format!(" {} ", scope.title()), theme::popup_heading());
+        t.push(format!(" {} ", section.title()), theme::popup_heading());
         t.push(" ", theme::text());
         t.push("─".repeat(w.saturating_sub(t.width)), theme::muted());
         out.push(t.clip(w).line());
-        for (i, d) in keys::ACTIONS
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| d.scope == scope && app.action_listed(d.cmd))
-        {
+        for (i, d) in listed {
             let selected = i == v.selected;
             if selected {
                 sel_line = out.len();

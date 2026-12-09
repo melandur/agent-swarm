@@ -44,13 +44,46 @@ impl Scope {
     pub fn overlaps(self, other: Scope) -> bool {
         self == other || self == Scope::Everywhere || other == Scope::Everywhere
     }
+}
 
-    /// Section title on the keybinding screen.
+/// A section of the keybinding screen: the actions of the main screen by
+/// what they are about, then the other scopes. Only how the screen is laid
+/// out: where a key applies is the action's [`Scope`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Section {
+    Navigation,
+    Groups,
+    Sessions,
+    Manage,
+    View,
+    App,
+    Filter,
+    Everywhere,
+}
+
+impl Section {
+    pub const ALL: [Section; 8] = [
+        Section::Navigation,
+        Section::Groups,
+        Section::Sessions,
+        Section::Manage,
+        Section::View,
+        Section::App,
+        Section::Filter,
+        Section::Everywhere,
+    ];
+
+    /// The heading on the keybinding screen.
     pub fn title(self) -> &'static str {
         match self {
-            Scope::List => "MAIN SCREEN",
-            Scope::Filter => "WHILE TYPING A FILTER",
-            Scope::Everywhere => "EVERY SCREEN",
+            Section::Navigation => "NAVIGATION",
+            Section::Groups => "GROUPS",
+            Section::Sessions => "SESSIONS",
+            Section::Manage => "MANAGE",
+            Section::View => "FILTER AND VIEW",
+            Section::App => "APP",
+            Section::Filter => "WHILE TYPING A FILTER",
+            Section::Everywhere => "EVERY SCREEN",
         }
     }
 }
@@ -198,6 +231,21 @@ impl Cmd {
 
     pub fn scope(self) -> Scope {
         self.def().scope
+    }
+
+    /// The section of the keybinding screen the action is listed in. The
+    /// sections follow the order of [`ACTIONS`], so each is one run of it.
+    pub fn section(self) -> Section {
+        match self.scope() {
+            Scope::Filter => Section::Filter,
+            Scope::Everywhere => Section::Everywhere,
+            Scope::List if self < Cmd::Collapse => Section::Navigation,
+            Scope::List if self < Cmd::Attach => Section::Groups,
+            Scope::List if self < Cmd::Delete => Section::Sessions,
+            Scope::List if self < Cmd::ToggleArchived => Section::Manage,
+            Scope::List if self < Cmd::Keys => Section::View,
+            Scope::List => Section::App,
+        }
     }
 
     /// Actions that can never be unbound: the one that opens the keybinding
