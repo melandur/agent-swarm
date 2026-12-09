@@ -342,8 +342,9 @@ fn the_scripts_do_what_they_say_here() {
     );
     let (out, _) = sh(OLD_VERSION_SCRIPT, &[&target], b"");
     assert_eq!(parse_old_version(&out), Ok("7.7.7".into()));
-    // a file that is no agent-swarm: no version
-    std::fs::write(&target, "plain text\n").unwrap();
+    // a file that is no agent-swarm: no version. sh runs it as a script, so
+    // its text must not name a program (`plain` is one: a text editor)
+    std::fs::write(&target, ": plain text\n").unwrap();
     let (out, _) = sh(OLD_VERSION_SCRIPT, &[&target], b"");
     assert_eq!(parse_old_version(&out), Err(OldUnknown::NoAnswer));
     // not executable; a script; a link
