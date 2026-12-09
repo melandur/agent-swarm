@@ -25,16 +25,16 @@
  22 |               ┃   Delete session or group        d Del                                         delete  ┃               |
  23 |               ┃   Rename session or group        R                                             rename  ┃               |
  24 |               ┃   Move to a group                m                                               move  ┃               |
- 25 |               ┃   Acknowledge a finished turn    a                                                ack  ┃               |
- 26 |               ┃   Next waiting session           w                                       next_waiting  ┃               |
- 27 |               ┃   Recover sessions               v                                            recover  ┃               |
- 28 |               ┃   Show / hide archived           A                                    toggle_archived  ┃               |
- 29 |               ┃   Filter                         /                                             filter  ┃               |
- 30 |               ┃   Next status filter             ⇥                                        next_status  ┃               |
- 31 |               ┃   Previous status filter         ⇧⇥                                       prev_status  ┃               |
- 32 |               ┃   Clear filters                  Esc                                    clear_filters  ┃               |
- 33 |               ┃   Key bindings (this screen)     ?                                               keys  ┃               |
- 34 |               ┃   Notifications and sounds       N                                             notify  ┃               |
+ 25 |               ┃   Copy session name              y                                          copy_name  ┃               |
+ 26 |               ┃   Acknowledge a finished turn    a                                                ack  ┃               |
+ 27 |               ┃   Next waiting session           w                                       next_waiting  ┃               |
+ 28 |               ┃   Recover sessions               v                                            recover  ┃               |
+ 29 |               ┃   Show / hide archived           A                                    toggle_archived  ┃               |
+ 30 |               ┃   Filter                         /                                             filter  ┃               |
+ 31 |               ┃   Next status filter             ⇥                                        next_status  ┃               |
+ 32 |               ┃   Previous status filter         ⇧⇥                                       prev_status  ┃               |
+ 33 |               ┃   Clear filters                  Esc                                    clear_filters  ┃               |
+ 34 |               ┃   Key bindings (this screen)     ?                                               keys  ┃               |
  35 |               ┃                                                                                        ┃               |
  36 |               ┃  Press a key to bind it to 'Move down'.  Detach from an attached session with C-q ([t… ┃               |
  37 |               ┃   ↑↓  move   ⏎  set   ⇥  add   ⌫  unbind   Del  reset   ^r  reset all   Esc/?  close   ┃               |
@@ -66,16 +66,16 @@
  22 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  52-54 Blue/-+BOLD  96-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
  23 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  96-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
  24 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  98-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
- 25 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  99-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
- 26 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  90-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
- 27 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  95-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
- 28 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  87-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
- 29 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  96-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
- 30 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  91-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
- 31 0-14 -/-+DIM  15 Blue/-  50-51 Blue/-+BOLD  91-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
- 32 0-14 -/-+DIM  15 Blue/-  50-52 Blue/-+BOLD  89-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
- 33 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  98-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
- 34 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  96-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 25 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  93-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 26 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  99-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 27 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  90-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 28 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  95-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 29 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  87-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 30 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  96-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 31 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  91-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 32 0-14 -/-+DIM  15 Blue/-  50-51 Blue/-+BOLD  91-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 33 0-14 -/-+DIM  15 Blue/-  50-52 Blue/-+BOLD  89-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
+ 34 0-14 -/-+DIM  15 Blue/-  50 Blue/-+BOLD  98-101 -/-+DIM  104 Blue/-  105-119 -/-+DIM
  35 0-14 -/-+DIM  15 Blue/-  104 Blue/-  105-119 -/-+DIM
  36 0-14 -/-+DIM  15 Blue/-  18-55 -/-+BOLD  56-102 -/-+DIM  104 Blue/-  105-119 -/-+DIM
  37 0-14 -/-+DIM  15 Blue/-  18-21 Blue/-+BOLD+REVERSED  29-31 Blue/-+BOLD+REVERSED  38-40 Blue/-+BOLD+REVERSED  47-49 Blue/-+BOLD+REVERSED  59-63 Blue/-+BOLD+REVERSED  72-75 Blue/-+BOLD+REVERSED  88-94 Blue/-+BOLD+REVERSED  104 Blue/-  105-119 -/-+DIM

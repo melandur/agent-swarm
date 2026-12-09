@@ -1211,6 +1211,33 @@ fn rename_dialog() {
     );
 }
 
+#[test]
+fn copy_name_copies_the_selected_title() {
+    let mut h = H::new(three(), vec![]);
+    assert!(h.app.offers(Cmd::CopyName));
+    assert_eq!(h.key('y'), vec![Effect::Copy("alpha".into())]);
+    // nothing is said before the clipboard answered
+    assert!(h.app.flash.is_none());
+    let flash = |h: &mut H, result| {
+        let text = "alpha".to_string();
+        h.app.update(Msg::Copied { text, result }, h.now);
+        let f = h.app.flash.clone().unwrap();
+        (f.text, f.level)
+    };
+    assert_eq!(
+        flash(&mut h, Ok(Via::Tool)),
+        ("copied alpha".into(), Level::Info)
+    );
+    assert_eq!(
+        flash(&mut h, Ok(Via::Terminal)),
+        ("copied alpha (through the terminal)".into(), Level::Info)
+    );
+    assert_eq!(
+        flash(&mut h, Err("broken pipe".into())),
+        ("copying alpha failed: broken pipe".into(), Level::Error)
+    );
+}
+
 /// Titles are unique per group: a move into a group that has the title, or
 /// a rename to a title the group has, fails in the core and the error stays
 /// in the open dialog (typing clears it).
@@ -1481,9 +1508,9 @@ fn the_keys_screen_opens_and_always_closes() {
     assert!(matches!(h.app.mode, Mode::Keys(_)));
     h.press("f1");
     assert_eq!(h.app.mode, Mode::Normal);
-    // ^c quits from it, even while capturing
+    // ^c quits from it (while it asks for a key, ^c is that key: see
+    // ctrl_c_can_be_captured_and_taken_from_the_quit_of_every_screen)
     h.press("f1");
-    h.code(KeyCode::Enter);
     assert_eq!(h.ctrl('c'), vec![Effect::Quit]);
 }
 
@@ -1655,6 +1682,77 @@ fn esc_cancels_a_capture_then_closes_the_screen() {
     ));
 }
 
+/// `quit_anywhere` (ctrl+c by default) is an action like the others:
+/// unbound, ctrl+c does nothing; rebound, its key quits from every screen.
+#[test]
+fn the_quit_of_every_screen_follows_its_binding() {
+    let mut h = H::new(three(), vec![]);
+    h.app.set_keymap(keymap(r#"quit_anywhere = """#));
+    assert!(h.ctrl('c').is_empty());
+    h.key('/');
+    assert!(h.ctrl('c').is_empty());
+    assert!(matches!(h.app.mode, Mode::Filter(_)), "still typing");
+    h.code(KeyCode::Esc);
+    // q still quits from the list
+    assert_eq!(h.key('q'), vec![Effect::Quit]);
+    // another key: from the list, a dialog, the filter
+    h.app.set_keymap(keymap(r#"quit_anywhere = "alt+q""#));
+    assert!(h.ctrl('c').is_empty());
+    assert_eq!(h.press("alt+q"), vec![Effect::Quit]);
+    h.key('R');
+    assert_eq!(h.press("alt+q"), vec![Effect::Quit]);
+    h.code(KeyCode::Esc);
+    h.key('/');
+    assert_eq!(h.press("alt+q"), vec![Effect::Quit]);
+}
+
+/// On the keybinding screen ctrl+c quits like everywhere, except while a
+/// key is asked for: there it is a key like any other, which the quit of
+/// every screen has.
+#[test]
+fn ctrl_c_can_be_captured_and_taken_from_the_quit_of_every_screen() {
+    let mut h = H::new(three(), vec![]);
+    h.keys_at(Cmd::Stop);
+    assert_eq!(h.ctrl('c'), vec![Effect::Quit]);
+    h.code(KeyCode::Enter);
+    let fx = h.ctrl('c');
+    assert!(fx.is_empty(), "{fx:?}");
+    assert_eq!(
+        h.view().state,
+        KeysState::Conflict {
+            key: key_of("ctrl+c"),
+            add: false,
+            owner: Cmd::QuitAnywhere
+        }
+    );
+    let fx = h.key('y');
+    assert_eq!(
+        saves(&fx),
+        vec![vec![
+            edit("quit_anywhere", Some(&[])),
+            edit("stop", Some(&["ctrl+c"]))
+        ]]
+    );
+    h.saved(&fx, Ok("~/.config/agent-swarm/config.toml".into()));
+    assert_eq!(h.app.keymap.keys(Cmd::Stop), [key_of("ctrl+c")]);
+    assert!(h.app.keymap.keys(Cmd::QuitAnywhere).is_empty());
+    assert!(h.app.keymap.problems().is_empty());
+    // the quit of every screen takes no key a screen needs
+    h.code(KeyCode::Esc);
+    h.keys_at(Cmd::QuitAnywhere);
+    h.code(KeyCode::Enter);
+    assert!(saves(&h.key('z')).is_empty());
+    assert!(h.notice().contains("ctrl/alt"), "{}", h.notice());
+    h.code(KeyCode::Enter);
+    let fx = h.press("f10");
+    assert_eq!(
+        saves(&fx),
+        vec![vec![edit("quit_anywhere", Some(&["f10"]))]]
+    );
+    h.code(KeyCode::Esc);
+    assert_eq!(h.press("f10"), vec![Effect::Quit]);
+}
+
 #[test]
 fn a_taken_key_asks_and_moves_only_when_confirmed() {
     let mut h = H::new(three(), vec![]);
@@ -1733,6 +1831,7 @@ fn the_keys_action_can_be_rebound_but_never_unbound() {
     assert_eq!(h.view().state, KeysState::Browse);
     // the filter input's way out neither
     h.code(KeyCode::End);
+    h.code(KeyCode::Up);
     assert_eq!(h.view().cmd(), Cmd::FilterClear);
     h.code(KeyCode::Backspace);
     assert_eq!(h.app.keymap.keys(Cmd::FilterClear), [key_of("esc")]);

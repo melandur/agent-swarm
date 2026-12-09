@@ -3526,6 +3526,12 @@ mod reducer_props {
                     Effect::PlaySound(s) => {
                         prop_assert!(!s.is_empty(), "playing no sound");
                     }
+                    Effect::Copy(text) => {
+                        prop_assert!(
+                            self.app.all_sessions.iter().any(|s| &s.title == text),
+                            "copying {text:?}, no session's name"
+                        );
+                    }
                     Effect::Quit
                     | Effect::RefreshStatus
                     | Effect::StopSound
@@ -3823,9 +3829,12 @@ mod reducer_props {
                 h.app.status_filter
             );
         }
-        // ^c always quits, the quit key (q by default) from normal mode
-        let fx = h.app.update(Msg::Key(ctrl('c')), h.now);
-        prop_assert!(fx.contains(&Effect::Quit));
+        // the key of `quit_anywhere` (^c unless the random keys rebound or
+        // unbound it) quits, the quit key (q by default) from normal mode
+        if let Some(k) = h.app.keymap.keys(Cmd::QuitAnywhere).first() {
+            let fx = h.app.update(Msg::Key(k.event()), h.now);
+            prop_assert!(fx.contains(&Effect::Quit));
+        }
         if let Some(k) = h.app.keymap.keys(Cmd::Quit).first() {
             let fx = h.app.update(Msg::Key(k.event()), h.now);
             prop_assert!(fx.contains(&Effect::Quit));

@@ -11,7 +11,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 
@@ -23,6 +23,7 @@ use crate::core::model::{Group, Session, Status};
 use crate::core::notify::NotifyEvent;
 use crate::core::recover::RecoverSummary;
 use crate::core::tmux::{PaneInfo, TmuxSnapshot};
+use crate::tui::clipboard::Via;
 use crate::tui::input::TextInput;
 use crate::tui::keys::{self, Cmd, Key, Keymap, Scope, ScreenCmd};
 use crate::tui::layout;
@@ -423,6 +424,12 @@ pub enum Msg {
         what: String,
         problems: Vec<String>,
     },
+    /// The result of an [`Effect::Copy`]: how the text got to the
+    /// clipboard, or why not.
+    Copied {
+        text: String,
+        result: Result<Via, String>,
+    },
 }
 
 impl Msg {
@@ -489,6 +496,8 @@ pub enum Effect {
     /// Show a test notification for this event the way the current
     /// `[notify]` says; answered with [`Msg::NotifyTried`].
     TestNotify(NotifyEvent),
+    /// Copy this text to the clipboard; answered with [`Msg::Copied`].
+    Copy(String),
     /// Something for the other machines (only while `[hosts]` has some).
     Host(HostEffect),
 }
@@ -1668,6 +1677,8 @@ impl App {
                 _ => s.is_some() && !busy,
             },
             Cmd::NewChild | Cmd::Move => s.is_some(),
+            // (only reads the row: a machine that is not live is fine)
+            Cmd::CopyName => s.is_some(),
             // (on the ungrouped header: put them all into a new group)
             Cmd::Rename => group.is_some() || s.is_some(),
             // (forking only reads the source: running or busy is fine)
@@ -1708,7 +1719,8 @@ impl App {
             | Cmd::FilterDown
             | Cmd::FilterUp
             | Cmd::FilterKeep
-            | Cmd::FilterClear => true,
+            | Cmd::FilterClear
+            | Cmd::QuitAnywhere => true,
         }
     }
 
@@ -1796,6 +1808,13 @@ impl App {
             Msg::KeysSaved { edits, result } => self.on_keys_saved(&edits, result),
             Msg::NotifySaved { edits, result } => self.on_notify_saved(&edits, result),
             Msg::NotifyTried { what, problems } => self.on_notify_tried(&what, problems),
+            Msg::Copied { text, result } => match result {
+                Ok(Via::Tool) => self.flash(format!("copied {text}"), Level::Info),
+                Ok(Via::Terminal) => {
+                    self.flash(format!("copied {text} (through the terminal)"), Level::Info);
+                }
+                Err(e) => self.flash(format!("copying {text} failed: {e}"), Level::Error),
+            },
         }
         if self.flash.as_ref().is_some_and(|f| f.until <= now.mono) {
             self.flash = None;
@@ -2515,7 +2534,15 @@ impl App {
         if k.kind == KeyEventKind::Release {
             return;
         }
-        if k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL) {
+        // The quit of every screen (`quit_anywhere`, by default ctrl+c),
+        // except while the keybinding screen waits for a key to bind.
+        let capturing = matches!(
+            &self.mode,
+            Mode::Keys(v) if matches!(v.state, KeysState::Capture { .. })
+        );
+        if !capturing
+            && self.keymap.lookup(Scope::Everywhere, Key::from_event(&k)) == Some(Cmd::QuitAnywhere)
+        {
             self.quit(fx);
             return;
         }
@@ -2611,6 +2638,10 @@ impl App {
             Cmd::Delete => self.open_delete(),
             Cmd::Rename => self.open_rename(),
             Cmd::Move => self.open_move(),
+            Cmd::CopyName => match self.selected_session() {
+                Some(s) => fx.push(Effect::Copy(s.title.clone())),
+                None => self.flash("select a session first".into(), Level::Info),
+            },
             Cmd::Filter => self.mode = Mode::Filter(TextInput::new(&self.filter)),
             Cmd::NextStatus => self.cycle_status(1),
             Cmd::PrevStatus => self.cycle_status(STATUS_CYCLE.len() - 1),
@@ -2627,8 +2658,13 @@ impl App {
             Cmd::Quit => self.quit(fx),
             Cmd::Connect => self.connect_selected(fx),
             Cmd::HostGroups => self.open_picker_selected(),
-            // the filter input's actions (see key_filter)
-            Cmd::FilterDown | Cmd::FilterUp | Cmd::FilterKeep | Cmd::FilterClear => {}
+            // the filter input's actions (see key_filter), every screen's
+            // (see on_key)
+            Cmd::FilterDown
+            | Cmd::FilterUp
+            | Cmd::FilterKeep
+            | Cmd::FilterClear
+            | Cmd::QuitAnywhere => {}
         }
     }
 
@@ -2800,8 +2836,18 @@ impl App {
         fx: &mut Vec<Effect>,
     ) {
         let name = key.label();
-        if !key.supported() || key.is_reserved() {
+        if !key.supported() {
             v.notice = Some((format!("{name} cannot be bound"), Level::Error));
+            return;
+        }
+        if cmd.scope() == Scope::Everywhere && !key.fits_everywhere() {
+            v.notice = Some((
+                format!(
+                    "{name} is needed by the screens and text fields: pick a key with \
+                     ctrl/alt or a function key"
+                ),
+                Level::Error,
+            ));
             return;
         }
         if cmd.scope() == Scope::Filter && key.is_printable() {
@@ -2814,7 +2860,7 @@ impl App {
             return;
         }
         let current = self.keymap.keys(cmd).to_vec();
-        match self.keymap.lookup(cmd.scope(), key) {
+        match self.keymap.owner(cmd.scope(), key) {
             Some(owner) if owner != cmd => {
                 if owner.required() && self.keymap.keys(owner) == [key] {
                     v.notice = Some((

@@ -691,6 +691,7 @@ fn fork_chips_only_for_sessions_that_can_be_forked() {
             "F fork…",
             "R rename",
             "m move",
+            "y copy name",
             "d delete"
         ]
     );
@@ -1380,7 +1381,14 @@ fn footer_offers_what_the_selection_can_do() {
     let session = |first: &[&str]| -> Vec<String> {
         first
             .iter()
-            .chain(&["n new", "c child", "R rename", "m move", "d delete"])
+            .chain(&[
+                "n new",
+                "c child",
+                "R rename",
+                "m move",
+                "y copy name",
+                "d delete",
+            ])
             .map(|s| s.to_string())
             .collect()
     };
@@ -1447,7 +1455,8 @@ fn footer_offers_what_the_selection_can_do() {
         ("starting, no pane yet", session(&["x stop", "r restart"])),
         // archived: nothing can start it
         ("archived", session(&[])),
-        // an action in flight: only what does not touch it
+        // an action in flight: only what does not touch it (copying its
+        // name only reads)
         (
             "running, busy",
             vec![
@@ -1456,6 +1465,7 @@ fn footer_offers_what_the_selection_can_do() {
                 "c child".into(),
                 "R rename".into(),
                 "m move".into(),
+                "y copy name".into(),
             ],
         ),
         (
@@ -1465,6 +1475,7 @@ fn footer_offers_what_the_selection_can_do() {
                 "c child".into(),
                 "R rename".into(),
                 "m move".into(),
+                "y copy name".into(),
             ],
         ),
         ("empty list", vec!["n new".into()]),
@@ -2284,7 +2295,7 @@ fn every_working_key_is_on_the_keys_screen() {
     let km = Keymap::default();
     for k in &working {
         assert!(
-            k.is_reserved() || km.lookup(Scope::List, *k).is_some(),
+            km.lookup(Scope::Everywhere, *k).is_some() || km.lookup(Scope::List, *k).is_some(),
             "{} does something but is no action's key",
             k.config_string()
         );

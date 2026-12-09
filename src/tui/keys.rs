@@ -11,7 +11,8 @@
 //! `"space"`, `"up"`, `"f5"`, ...), optionally with modifiers
 //! (`"ctrl+r"`, `"alt+x"`, `"shift+tab"`). See [`Key::parse`].
 //!
-//! Conflicts (one key for two actions of the same scope) are resolved
+//! Conflicts (one key for two actions of the same scope, or for an action
+//! of every screen and any other) are resolved
 //! deterministically: an action that must keep a key ([`Cmd::required`])
 //! wins, then an action set in `[keys]` beats one using its defaults, and
 //! between equals the action listed first in [`ACTIONS`] wins. The loser
@@ -29,16 +30,27 @@ pub enum Scope {
     /// While typing a filter: printable keys are typed into the filter, so
     /// only named keys and keys with ctrl or alt can be bound here.
     Filter,
+    /// Every screen, dialog and text field: the key is taken before the
+    /// screen sees it, so only keys with ctrl or alt and function keys can
+    /// be bound here, and such a key is no other action's.
+    Everywhere,
 }
 
 impl Scope {
-    pub const ALL: [Scope; 2] = [Scope::List, Scope::Filter];
+    pub const ALL: [Scope; 3] = [Scope::List, Scope::Filter, Scope::Everywhere];
+
+    /// A key of an action here would also be taken as one of an action
+    /// there.
+    pub fn overlaps(self, other: Scope) -> bool {
+        self == other || self == Scope::Everywhere || other == Scope::Everywhere
+    }
 
     /// Section title on the keybinding screen.
     pub fn title(self) -> &'static str {
         match self {
             Scope::List => "MAIN SCREEN",
             Scope::Filter => "WHILE TYPING A FILTER",
+            Scope::Everywhere => "EVERY SCREEN",
         }
     }
 }
@@ -69,6 +81,7 @@ pub enum Cmd {
     Delete,
     Rename,
     Move,
+    CopyName,
     Ack,
     NextWaiting,
     Recover,
@@ -86,6 +99,7 @@ pub enum Cmd {
     FilterUp,
     FilterKeep,
     FilterClear,
+    QuitAnywhere,
 }
 
 /// One row of the action table.
@@ -122,8 +136,8 @@ const fn def(
 /// of conflict resolution): the command, its `[keys]` name, its label, its
 /// scope and its default keys.
 #[rustfmt::skip]
-pub static ACTIONS: [ActionDef; 39] = {
-    use Scope::{Filter, List};
+pub static ACTIONS: [ActionDef; 41] = {
+    use Scope::{Everywhere, Filter, List};
     [
         def(Cmd::Down,           "down",            "Move down",                   List,   &["j", "down", "ctrl+n"]),
         def(Cmd::Up,             "up",              "Move up",                     List,   &["k", "up", "ctrl+p"]),
@@ -147,6 +161,7 @@ pub static ACTIONS: [ActionDef; 39] = {
         def(Cmd::Delete,         "delete",          "Delete session or group",     List,   &["d", "delete"]),
         def(Cmd::Rename,         "rename",          "Rename session or group",     List,   &["R"]),
         def(Cmd::Move,           "move",            "Move to a group",             List,   &["m"]),
+        def(Cmd::CopyName,       "copy_name",       "Copy session name",           List,   &["y"]),
         def(Cmd::Ack,            "ack",             "Acknowledge a finished turn", List,   &["a"]),
         def(Cmd::NextWaiting,    "next_waiting",    "Next waiting session",        List,   &["w"]),
         def(Cmd::Recover,        "recover",         "Recover sessions",            List,   &["v"]),
@@ -164,6 +179,7 @@ pub static ACTIONS: [ActionDef; 39] = {
         def(Cmd::FilterUp,       "filter_up",       "Move up",                     Filter, &["up", "shift+tab", "ctrl+p"]),
         def(Cmd::FilterKeep,     "filter_keep",     "Keep the filter",             Filter, &["enter"]),
         def(Cmd::FilterClear,    "filter_clear",    "Clear the filter",            Filter, &["esc"]),
+        def(Cmd::QuitAnywhere,   "quit_anywhere",   "Quit from any screen",        Everywhere, &["ctrl+c"]),
     ]
 };
 
@@ -429,10 +445,14 @@ impl Key {
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
     }
 
-    /// `ctrl+c` always quits (from every screen and dialog): it cannot be
-    /// bound to anything else.
-    pub fn is_reserved(self) -> bool {
-        self == Key::normalized(KeyCode::Char('c'), KeyModifiers::CONTROL)
+    /// A key an action of [`Scope::Everywhere`] can have: one with ctrl or
+    /// alt, or a function key (no text field and no question takes those
+    /// as an answer).
+    pub fn fits_everywhere(self) -> bool {
+        matches!(self.code, KeyCode::F(_))
+            || self
+                .mods
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
     }
 }
 
@@ -621,9 +641,10 @@ impl Keymap {
                     }
                     let mut usable = s.keys.clone();
                     usable.retain(|k| {
-                        if k.is_reserved() {
+                        if d.scope == Scope::Everywhere && !k.fits_everywhere() {
                             problems.push(format!(
-                                "{id}: '{}' is reserved (it always quits)",
+                                "{id}: '{}' is a key the screens and text fields need (use \
+                                 one with ctrl+ or alt+, or a function key)",
                                 k.config_string()
                             ));
                             false
@@ -671,7 +692,10 @@ impl Keymap {
             let d = &ACTIONS[i];
             let mut lost = Vec::new();
             for k in &cands[i].0 {
-                match owners.iter().find(|(s, o, _)| *s == d.scope && o == k) {
+                match owners
+                    .iter()
+                    .find(|(s, o, _)| s.overlaps(d.scope) && o == k)
+                {
                     Some(&(_, _, winner)) => lost.push((*k, winner)),
                     None => {
                         owners.push((d.scope, *k, d.cmd));
@@ -714,6 +738,15 @@ impl Keymap {
         ACTIONS
             .iter()
             .find(|d| d.scope == scope && self.bound[d.cmd as usize].contains(&key))
+            .map(|d| d.cmd)
+    }
+
+    /// The action that has `key` where an action of `scope` would take it
+    /// (in `scope`, or everywhere; for [`Scope::Everywhere`]: anywhere).
+    pub fn owner(&self, scope: Scope, key: Key) -> Option<Cmd> {
+        ACTIONS
+            .iter()
+            .find(|d| d.scope.overlaps(scope) && self.bound[d.cmd as usize].contains(&key))
             .map(|d| d.cmd)
     }
 

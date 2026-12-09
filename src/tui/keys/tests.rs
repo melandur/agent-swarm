@@ -62,7 +62,12 @@ fn defaults_parse_follow_the_rules_and_never_conflict() {
         assert!(!m.is_custom(d.cmd));
         assert_eq!(m.config_value(d.cmd), None);
         for key in m.keys(d.cmd) {
-            assert!(key.supported() && !key.is_reserved(), "{}", d.id);
+            assert!(key.supported(), "{}", d.id);
+            assert!(
+                d.scope != Scope::Everywhere || key.fits_everywhere(),
+                "{}",
+                d.id
+            );
             assert!(d.scope != Scope::Filter || !key.is_printable(), "{}", d.id);
             assert_eq!(m.lookup(d.scope, *key), Some(d.cmd));
             // the canonical spelling is the one in the table
@@ -201,7 +206,9 @@ fn terminal_events_compare_equal_to_the_config_keys() {
     assert_ne!(sup, k("j"));
     assert!(!sup.supported());
     assert!(!ev(KeyCode::CapsLock, KeyModifiers::NONE).supported());
-    assert!(ev(KeyCode::Char('c'), ctrl).is_reserved());
+    assert!(k("ctrl+c").fits_everywhere() && k("alt+x").fits_everywhere());
+    assert!(k("f5").fits_everywhere());
+    assert!(!k("q").fits_everywhere() && !k("esc").fits_everywhere());
     assert!(k("x").is_printable() && k("shift+g").is_printable());
     assert!(!k("ctrl+x").is_printable() && !k("enter").is_printable());
     // an event round-trips
@@ -336,9 +343,18 @@ new = "ctrl+c"
         "{p:?}"
     );
     assert_eq!(m.keys(Cmd::Start), [k("s")]);
-    // ctrl+c always quits
-    assert!(has_problem(&m, "new: 'ctrl+c' is reserved"), "{p:?}");
-    assert_eq!(m.keys(Cmd::New), [k("n")]);
+    // ctrl+c is a key like any other: set for `new`, the quit of every
+    // screen (which has it by default) loses it
+    assert_eq!(m.keys(Cmd::New), [k("ctrl+c")]);
+    assert!(m.keys(Cmd::QuitAnywhere).is_empty());
+    assert!(
+        has_problem(
+            &m,
+            "'ctrl+c' is bound to both new and quit_anywhere; new keeps it \
+             (quit_anywhere has no key left)"
+        ),
+        "{p:?}"
+    );
     // unknown names do not change anything else
     assert_eq!(m.keys(Cmd::Quit), [k("q")]);
 }
@@ -416,9 +432,60 @@ stop = "s"
     ));
 }
 
+/// The quit of every screen is an action like the others: `ctrl+c` by
+/// default, another key, or none; its keys are no other action's.
+#[test]
+fn the_quit_of_every_screen_can_be_rebound_and_unbound() {
+    let m = Keymap::default();
+    assert_eq!(m.keys(Cmd::QuitAnywhere), [k("ctrl+c")]);
+    assert_eq!(
+        m.lookup(Scope::Everywhere, k("ctrl+c")),
+        Some(Cmd::QuitAnywhere)
+    );
+    assert_eq!(m.lookup(Scope::List, k("ctrl+c")), None);
+    for scope in Scope::ALL {
+        assert_eq!(m.owner(scope, k("ctrl+c")), Some(Cmd::QuitAnywhere));
+    }
+    // unbound: ctrl+c does nothing, and nothing is wrong
+    let m = keymap(r#"quit_anywhere = """#);
+    assert!(m.keys(Cmd::QuitAnywhere).is_empty());
+    assert_eq!(m.lookup(Scope::Everywhere, k("ctrl+c")), None);
+    assert!(m.problems().is_empty(), "{:?}", m.problems());
+    // ... and is free for another action
+    let m = keymap("quit_anywhere = \"\"\nstop = \"ctrl+c\"");
+    assert_eq!(m.lookup(Scope::List, k("ctrl+c")), Some(Cmd::Stop));
+    assert!(m.problems().is_empty(), "{:?}", m.problems());
+    // rebound: it takes the key from the actions of every other screen
+    let m = keymap(r#"quit_anywhere = "ctrl+n""#);
+    assert_eq!(m.keys(Cmd::QuitAnywhere), [k("ctrl+n")]);
+    assert_eq!(m.lookup(Scope::List, k("ctrl+n")), None);
+    assert_eq!(m.lookup(Scope::Filter, k("ctrl+n")), None);
+    assert!(has_problem(
+        &m,
+        "'ctrl+n' is bound to both quit_anywhere and down; quit_anywhere keeps it"
+    ));
+    assert!(has_problem(
+        &m,
+        "'ctrl+n' is bound to both quit_anywhere and filter_down; quit_anywhere keeps it"
+    ));
+    // a key the screens need is refused, and the default stays
+    for text in [r#"quit_anywhere = "q""#, r#"quit_anywhere = "esc""#] {
+        let m = keymap(text);
+        assert_eq!(m.keys(Cmd::QuitAnywhere), [k("ctrl+c")], "{text}");
+        assert!(
+            has_problem(&m, "is a key the screens and text fields need"),
+            "{text}: {:?}",
+            m.problems()
+        );
+    }
+    let m = keymap(r#"quit_anywhere = ["alt+q", "f10"]"#);
+    assert_eq!(m.keys(Cmd::QuitAnywhere), [k("alt+q"), k("f10")]);
+    assert!(m.problems().is_empty(), "{:?}", m.problems());
+}
+
 #[test]
 fn required_actions_cannot_be_unbound() {
-    for text in [r#"keys = """#, "keys = []", r#"keys = "ctrl+c""#] {
+    for text in [r#"keys = """#, "keys = []"] {
         let m = keymap(text);
         assert_eq!(m.keys(Cmd::Keys), [k("?")], "{text}");
         assert!(!m.problems().is_empty(), "{text}");

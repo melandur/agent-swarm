@@ -1509,6 +1509,7 @@ unbound action disappears everywhere. The defaults:
 | `delete` | `d` `delete` | delete the session or the (empty or not) group, asks first |
 | `rename` | `R` | rename the session, or the selected group; on the ungrouped header it moves them all into a new group |
 | `move` | `m` | move to a group (`Tab` completes names; empty = ungrouped) |
+| `copy_name` | `y` | copy the selected session's name to the clipboard (`wl-copy`, `xclip`, `xsel` or `pbcopy`; without one, through the terminal with OSC 52, which also works over SSH; inside tmux that needs `set -g set-clipboard on`) |
 | `ack` | `a` | acknowledge a finished turn (`waiting` → `idle`) |
 | `next_waiting` | `w` | jump to the next waiting session (expands its group) |
 | `recover` | `v` | restart the sessions that were running before the last server exit (asks first) |
@@ -1523,8 +1524,14 @@ unbound action disappears everywhere. The defaults:
 | `quit` | `q` | quit |
 | `filter_down` / `filter_up` | `down` `tab` `ctrl+n` / `up` `shift+tab` `ctrl+p` | while typing a filter: move |
 | `filter_keep` / `filter_clear` | `enter` / `esc` | while typing a filter: keep it / clear it |
+| `quit_anywhere` | `ctrl+c` | quit from every screen, dialog and text field |
 
-`ctrl+c` always quits, from every screen and dialog, and cannot be bound.
+`quit_anywhere` is the one action that works on every screen: its key is
+taken before the screen sees it, so it takes only keys with `ctrl+` or
+`alt+` and function keys, and a key it has is no other action's. Set
+`quit_anywhere = ""` and `ctrl+c` does nothing (and can be bound to another
+action); `quit` (`q`) still quits from the main screen. With both unbound
+no key quits: end the TUI with a signal then (`kill <pid>`).
 Dialogs, text fields and the keybinding screen have fixed keys (`Enter`,
 `Esc`, `Tab`, arrows, `y`/`n`), so they always work. Every question (start
 and attach, recover, delete session, delete group) takes `y` for yes and
@@ -1557,14 +1564,16 @@ ack = ""            # unbound
   still listed on the keybinding screen, where it can be bound again.
 * Actions not in the table keep their defaults.
 * **Problems are not fatal.** An unknown action name (with a suggestion for
-  a typo), a key that does not parse, `ctrl+c`, or a plain character for a
-  `filter_*` action (it would be typed into the filter) is reported by
+  a typo), a key that does not parse, a plain character for a
+  `filter_*` action (it would be typed into the filter), or a key without
+  `ctrl+` or `alt+` that is no function key for `quit_anywhere` is reported by
   `agent-swarm doctor` (a warning), in the TUI's status line at start, by
   `⚠ [keys]` in its header and on the keybinding screen. An entry without a
   single usable key keeps the action's defaults: a typo never hides an
   action.
 * **Conflicts** (one key for two actions of the same screen; the main
-  screen and the filter input are separate) are resolved the same way every
+  screen and the filter input are separate, and `quit_anywhere` shares its
+  keys with neither) are resolved the same way every
   time, and reported: `keys` and `filter_clear` always keep their keys, then
   an action set in `[keys]` beats one using its defaults, then the action
   listed first in the table above wins. The loser only loses that key.
@@ -1573,8 +1582,8 @@ ack = ""            # unbound
   defaults. So the keybinding screen and a way out of the filter are always
   there.
 
-**The keybinding screen** (`?`) lists every action of the main screen and
-of the filter input with its keys (`unbound` when it has none, `*` next to
+**The keybinding screen** (`?`) lists every action of the main screen, of
+the filter input and of every screen (`quit_anywhere`) with its keys (`unbound` when it has none, `*` next to
 the name when it differs from the default), and the problems with
 `[keys]`. Its own keys are fixed, and none of them is a plain character,
 so every letter, digit and symbol can be bound:
@@ -1593,9 +1602,11 @@ so every letter, digit and symbol can be bound:
 * Select Rename and press `r`, and `r` becomes Rename's key. A key another
   action has asks first: `Enter`/`y` moves it (the other action keeps the
   rest of its keys, or is unbound when it had no other), `Esc`/`n` keeps it
-  there. A key that cannot be used is refused with the reason (`ctrl+c`, a
-  plain character for the filter input, the only key of `keys` or
-  `filter_clear`).
+  there. A key that cannot be used is refused with the reason (a plain
+  character for the filter input, a key without ctrl or alt that is no
+  function key for `quit_anywhere`, the only key of `keys` or
+  `filter_clear`). The `quit_anywhere` key (`ctrl+c`) quits from this
+  screen too; to give that key to another action, press `Enter` first.
 * The `keys` key (`?`) closes the screen when pressed there; to bind it to
   something else, press `Enter` first.
 * While waiting for a key after `Enter` or `Tab`, `Esc` cancels (so `Esc`

@@ -59,6 +59,7 @@ use crate::tui::app::{
     Action, ActionFailed, ActionOk, ActionOutcome, ActionRequest, App, CaptureRequest, Effect,
     HostEffect, HostId, Msg, Now, PreviewError, PreviewUpdate, SessionKey, Settings, StatusUpdate,
 };
+use crate::tui::clipboard;
 use crate::tui::remote_actions;
 use crate::tui::view;
 
@@ -1775,6 +1776,12 @@ fn event_loop(
                     queue.extend(app.update(Msg::NotifyTried { what, problems }, Now::current()));
                 }
                 Effect::StopSound => stop_sound(&mut preview_sound),
+                Effect::Copy(text) => {
+                    let t = Instant::now();
+                    let result = clipboard::copy(&text, &mut io::stdout());
+                    perf::record("tui.copy", t.elapsed());
+                    queue.extend(app.update(Msg::Copied { text, result }, Now::current()));
+                }
                 Effect::TestNotify(event) => {
                     let d = crate::core::notify::Delivery {
                         event,

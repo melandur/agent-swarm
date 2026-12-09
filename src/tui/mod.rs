@@ -21,11 +21,13 @@
 //!   the state changed.
 //! * [`remote_actions`] — an action carried out on another machine (its
 //!   agent-swarm's command with `--json` over the shared connection).
-//! * [`ansi`], [`input`], [`text`] — SGR parsing for previews, a line
-//!   editor, display-width helpers.
+//! * [`ansi`], [`input`], [`text`], [`clipboard`] — SGR parsing for
+//!   previews, a line editor, display-width helpers, copying to the
+//!   clipboard.
 
 pub mod ansi;
 pub mod app;
+pub mod clipboard;
 pub mod input;
 pub mod keys;
 pub mod layout;
