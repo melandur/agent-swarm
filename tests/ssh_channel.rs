@@ -473,13 +473,9 @@ fn closing_the_channels_ends_the_process_there() {
     );
 }
 
-#[test]
-fn each_call_runs_the_program_by_the_path_this_machine_names_it() {
-    let remote = remote_env();
-    let fake = FakeSsh::new(&remote);
-    let rt = ShortDir::new();
-    let ssh = Ssh::new(&cfg(&fake, 20_000), rt.path()).with_channel();
-    // a wrapper that counts every start and then is the real one
+/// A wrapper `~/bin/counted` that writes its first two arguments to the
+/// file returned, one line per start, and then is the real one.
+fn counted(fake: &FakeSsh) -> (Remote, std::path::PathBuf) {
     let starts = fake.dir.path().join("starts");
     let path = fake.remote_bin.with_file_name("counted");
     write_script(
@@ -490,19 +486,138 @@ fn each_call_runs_the_program_by_the_path_this_machine_names_it() {
             q(&fake.remote_bin.to_string_lossy())
         ),
     );
-    let host = nugget("~/bin/counted");
+    (nugget("~/bin/counted"), starts)
+}
+
+#[test]
+fn each_call_runs_the_program_by_the_path_this_machine_names_it() {
+    let remote = remote_env();
+    let fake = FakeSsh::new(&remote);
+    let rt = ShortDir::new();
+    let ssh = Ssh::new(&cfg(&fake, 20_000), rt.path()).with_channel();
+    let (host, starts) = counted(&fake);
     ssh.connect(&host, false).unwrap();
     for _ in 0..3 {
-        api::fetch(&ssh, &host, &GroupSelection::All).unwrap();
+        let out = ssh
+            .run(&host, &["group".into(), "list".into()], None, None)
+            .unwrap();
+        assert_eq!(out.code, Some(0), "{out:?}");
+        assert!(out.stdout.contains("herald"), "{out:?}");
     }
     assert_eq!(count(&fake, "api serve --self"), 1, "{:?}", fake.calls());
-    assert_eq!(count(&fake, "api snapshot"), 0);
     // the wrapper ran for the channel and for each call over it
     let got = std::fs::read_to_string(&starts).unwrap();
     assert_eq!(
         got.lines().collect::<Vec<_>>(),
-        ["api serve", "api snapshot", "api snapshot", "api snapshot"]
+        ["api serve", "group list", "group list", "group list"]
     );
+    ssh.close_channels();
+}
+
+#[test]
+fn snapshots_are_answered_by_the_serving_process_itself() {
+    let remote = remote_env();
+    let fake = FakeSsh::new(&remote);
+    let rt = ShortDir::new();
+    let plain = Ssh::new(&cfg(&fake, 20_000), rt.path());
+    let ssh = plain.clone().with_channel();
+    let (host, starts) = counted(&fake);
+    ssh.connect(&host, false).unwrap();
+    let herald = GroupSelection::Groups(vec!["herald".into()]);
+    for sel in [&GroupSelection::All, &herald, &GroupSelection::Nothing] {
+        let by_itself = api::fetch(&plain, &host, sel).unwrap();
+        let inside = api::fetch(&ssh, &host, sel).unwrap();
+        assert_eq!(inside.sessions, by_itself.sessions);
+        assert_eq!(inside.groups, by_itself.groups);
+        assert_eq!(inside.all_groups, by_itself.all_groups);
+        // (all of the panes but the time each was taken at)
+        assert_eq!(
+            inside
+                .panes
+                .clone()
+                .map(|p| (p.sessions, p.server_pid, p.server_start)),
+            by_itself
+                .panes
+                .map(|p| (p.sessions, p.server_pid, p.server_start))
+        );
+        assert_eq!(inside.deaths, by_itself.deaths);
+        assert_eq!(inside.recover, by_itself.recover);
+        assert_eq!(inside.config, by_itself.config);
+        assert_eq!(inside.version, by_itself.version);
+        assert!(
+            inside.error.is_none() && inside.tmux_error.is_none(),
+            "{inside:?}"
+        );
+    }
+    // no program was started for the three over the channel
+    let started = |what: &str| {
+        std::fs::read_to_string(&starts)
+            .unwrap()
+            .lines()
+            .filter(|l| *l == what)
+            .count()
+    };
+    assert_eq!(started("api snapshot"), 3, "only the calls by themselves");
+    assert_eq!(started("api serve"), 1);
+
+    // what changes there is seen by the next snapshot: a new session, a
+    // session that ends
+    let w = remote.work.to_string_lossy().into_owned();
+    remote.run(&["add", &w, "-t", "newcomer", "-g", "herald"]);
+    let s = api::fetch(&ssh, &host, &herald).unwrap();
+    assert!(s.sessions.iter().any(|x| x.title == "newcomer"), "{s:?}");
+    remote.run(&["session", "stop", "getaway"]);
+    let s = api::fetch(&ssh, &host, &herald).unwrap();
+    let getaway = s.sessions.iter().find(|x| x.title == "getaway").unwrap();
+    assert_eq!(getaway.status.to_string(), "stopped");
+
+    // a changed config there is read again
+    let before = api::fetch(&ssh, &host, &GroupSelection::Nothing).unwrap();
+    assert_eq!(before.config.default_tool, "shell");
+    let file = remote.paths().config_file();
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        text.replace("default_tool = \"shell\"", "default_tool = \"claude\""),
+    )
+    .unwrap();
+    let after = api::fetch(&ssh, &host, &GroupSelection::Nothing).unwrap();
+    assert_eq!(after.config.default_tool, "claude");
+    // a config that cannot be read: the answer says so, as the command's
+    std::fs::write(&file, "nonsense = 1\n").unwrap();
+    let broken = api::fetch(&ssh, &host, &GroupSelection::All).unwrap();
+    let e = broken.error.unwrap();
+    assert!(e.contains("config error") && e.contains("nonsense"), "{e}");
+    std::fs::write(&file, text).unwrap();
+    let again = api::fetch(&ssh, &host, &GroupSelection::Nothing).unwrap();
+    assert_eq!(again.config.default_tool, "shell");
+    // another store at its path (the data restored, or removed): the next
+    // snapshot reads that one, not the file that was open
+    let db = remote.paths().db_file();
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", db.display()));
+    }
+    let empty = api::fetch(&ssh, &host, &GroupSelection::All).unwrap();
+    assert!(empty.error.is_none(), "{empty:?}");
+    assert!(empty.sessions.is_empty(), "{:?}", empty.sessions);
+    // options that are not a plain snapshot go to the command
+    let out = ssh
+        .run(
+            &host,
+            &[
+                "api".into(),
+                "snapshot".into(),
+                "--all-groups".into(),
+                "--group".into(),
+                "x".into(),
+            ],
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(out.code, Some(2));
+    assert!(out.stderr.contains("cannot be used with"), "{out:?}");
+    assert_eq!(count(&fake, "api serve"), 1);
     ssh.close_channels();
 }
 

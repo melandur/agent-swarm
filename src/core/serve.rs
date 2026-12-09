@@ -5,7 +5,8 @@
 //! The viewing side ([`crate::core::ssh`]) starts `api serve` once over the
 //! open shared connection and keeps its stdin and stdout. It then writes
 //! one [`Request`] per line; this side runs its own binary with the
-//! request's arguments (no shell) and writes one [`Answer`] per line, each
+//! request's arguments (no shell; or answers it itself, see `inside` of
+//! [`serve`]) and writes one [`Answer`] per line, each
 //! starting with [`MARKER`] (so that whatever a login shell printed before
 //! the first line is not taken for an answer). The first line is a
 //! [`Hello`].
@@ -55,6 +56,10 @@ pub const REPLACED: &str = "replaced";
 
 /// Longest request line read; a longer one is skipped.
 pub const MAX_REQUEST_BYTES: usize = 8 << 20;
+
+/// How long [`serve`] waits, after its input ended, for requests being
+/// answered in this process.
+pub const INSIDE_GRACE: Duration = Duration::from_secs(30);
 
 /// How long a finished command's output pipes may stay open (something it
 /// started still holds them) before its output is taken as it is.
@@ -166,21 +171,40 @@ pub fn read_line(r: &mut impl BufRead, max: usize) -> Line {
 }
 
 /// The file at `p` (a link followed), to notice when another one takes its
-/// place or it is rewritten: device, inode, size and time of the last
-/// change.
-type FileId = (u64, u64, u64, i64, i64);
+/// place or it is rewritten: device, inode, size, and the times of the
+/// last write and of the last change (which a rewrite of the same size
+/// with its old write time put back still moves).
+pub type FileId = (u64, u64, u64, i64, i64, i64, i64);
 
-fn file_id(p: &Path) -> Option<FileId> {
-    std::fs::metadata(p)
-        .ok()
-        .map(|m| (m.dev(), m.ino(), m.size(), m.mtime(), m.mtime_nsec()))
+/// [`FileId`] of the file at `p` (`None`: there is none to look at).
+pub fn file_id(p: &Path) -> Option<FileId> {
+    std::fs::metadata(p).ok().map(|m| {
+        (
+            m.dev(),
+            m.ino(),
+            m.size(),
+            m.mtime(),
+            m.mtime_nsec(),
+            m.ctime(),
+            m.ctime_nsec(),
+        )
+    })
 }
+
+/// Answers a request in the serving process (`None`: run the program).
+type Inside = Box<dyn Fn(&Request) -> Option<Answer> + Send + Sync>;
 
 struct Shared<W> {
     out: Mutex<W>,
     in_flight: AtomicUsize,
     exe: PathBuf,
-    exe_id: Option<FileId>,
+    /// `exe` and every other file whose change counts as "replaced",
+    /// each as it was at the start.
+    watched: Vec<(PathBuf, Option<FileId>)>,
+    /// Requests read whose `inside` has not returned yet.
+    deciding: AtomicUsize,
+    /// Answers a request in this process (`None`: run `exe` for it).
+    inside: Inside,
 }
 
 impl<W: Write> Shared<W> {
@@ -192,21 +216,44 @@ impl<W: Write> Shared<W> {
     }
 
     fn exe_replaced(&self) -> bool {
-        self.exe_id.is_some() && file_id(&self.exe) != self.exe_id
+        self.watched
+            .iter()
+            .any(|(p, id)| id.is_some() && file_id(p) != *id)
     }
 }
 
 /// Serve requests from `input` until it ends, running `exe` for each and
-/// answering on `out`. Once the file at `exe` is no longer the one it was
-/// at the start, every request is refused ([`REPLACED`]). (An `exe`
-/// without a file to look at, a bare name found through `PATH`, is never
-/// seen as replaced; each call still runs what `PATH` gives then.)
-pub fn serve<W: Write + Send + 'static>(mut input: impl BufRead, out: W, exe: &Path) {
+/// answering on `out`. Once the file at `exe`, or at one of `also` (the
+/// serving program itself, where `exe` is a wrapper that starts it), is
+/// no longer the one it was at the start, every request is refused
+/// ([`REPLACED`]). (A path without a file to look at, a bare name found
+/// through `PATH`, is never seen as replaced; each call still runs what
+/// `PATH` gives then.)
+///
+/// `inside` may answer a request in this process instead (what it gives
+/// must be what running `exe` would have given: the same exit status and
+/// output); `None` runs `exe`. It is called from several threads at once,
+/// and a panic in it runs `exe` for that request. What `inside` has
+/// begun when `input` ends is waited for (at most [`INSIDE_GRACE`]): it
+/// runs in this process, which the caller ends next, where a program run
+/// for a request goes on by itself.
+pub fn serve<W: Write + Send + 'static>(
+    mut input: impl BufRead,
+    out: W,
+    exe: &Path,
+    also: &[PathBuf],
+    inside: impl Fn(&Request) -> Option<Answer> + Send + Sync + 'static,
+) {
     let shared = Arc::new(Shared {
         out: Mutex::new(out),
         in_flight: AtomicUsize::new(0),
         exe: exe.to_path_buf(),
-        exe_id: file_id(exe),
+        watched: std::iter::once(exe)
+            .chain(also.iter().map(PathBuf::as_path))
+            .map(|p| (p.to_path_buf(), file_id(p)))
+            .collect(),
+        deciding: AtomicUsize::new(0),
+        inside: Box::new(inside),
     });
     let mut replaced = false;
     {
@@ -224,7 +271,7 @@ pub fn serve<W: Write + Send + 'static>(mut input: impl BufRead, out: W, exe: &P
     }
     loop {
         let line = match read_line(&mut input, MAX_REQUEST_BYTES) {
-            Line::Eof => return,
+            Line::Eof => break,
             Line::TooLong => continue,
             Line::Text(l) => l,
         };
@@ -249,18 +296,32 @@ pub fn serve<W: Write + Send + 'static>(mut input: impl BufRead, out: W, exe: &P
             refuse("busy");
             continue;
         }
+        shared.deciding.fetch_add(1, Ordering::SeqCst);
         let s = Arc::clone(&shared);
         let spawned = std::thread::Builder::new()
             .name("agent-swarm-serve".into())
             .spawn(move || {
-                let a = run(&s.exe, &req);
+                let own =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (s.inside)(&req)))
+                        .ok()
+                        .flatten();
+                s.deciding.fetch_sub(1, Ordering::SeqCst);
+                let a = match own {
+                    Some(a) => Answer { id: req.id, ..a },
+                    None => run(&s.exe, &req),
+                };
                 s.write(&a);
                 s.in_flight.fetch_sub(1, Ordering::SeqCst);
             });
         if spawned.is_err() {
+            shared.deciding.fetch_sub(1, Ordering::SeqCst);
             shared.in_flight.fetch_sub(1, Ordering::SeqCst);
             refuse("no thread");
         }
+    }
+    let until = std::time::Instant::now() + INSIDE_GRACE;
+    while shared.deciding.load(Ordering::SeqCst) > 0 && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(5));
     }
 }
 

@@ -2405,13 +2405,31 @@ does not: a process that makes one call gains nothing.
   also end with the process (their stdin closes).
 * Each call there runs the program by the path the viewer names it
   (`api serve --self <bin>`, the same word as the program itself), so a
-  link or a wrapper script stays in use. When the file at that path
-  changes (another file, a link pointed elsewhere, a rewrite: device,
-  inode, size and change time are compared before every request),
+  link or a wrapper script stays in use. When the file at that path, or
+  the serving program's own file (behind a wrapper), changes (another
+  file, a link pointed elsewhere, a rewrite: device, inode, size, write
+  and change time are compared before every request),
   `api serve` runs nothing more and refuses every request with
   `replaced`. The viewer then runs that call by itself, drops the channel
   and opens a new one with the next call. `api serve` never ends by
   itself, so no request is lost between the two.
+* `api snapshot`, the call of every poll, is answered inside `api serve`
+  (`SnapshotsInside` in `src/cli/mod.rs`): the same pass and the same
+  line as the command, without a process start, a config read and a
+  database open per poll (on a machine whose home directory is on network
+  storage those were most of a poll: about 200 ms against a pass of
+  4 ms). The context is kept between polls and made anew when the config
+  file changes (device, inode, size, write and change time), when another
+  file is at the store's path (device, inode), or a pass failed. A
+  snapshot asked for while another is being made there goes to the
+  command (nothing waits for another request, so a slow pass holds up
+  nothing). A snapshot being made when the channel closes is finished
+  first (at most 30 s).
+  Whatever cannot be answered there (a config that cannot be read,
+  arguments that are not a plain snapshot) goes to the command, which
+  answers in its own words. Timings are written to the store once a
+  minute and at the end. A wrapper script as `bin` therefore runs once
+  for the channel and for every other call, not for each poll.
 * Output of one command is kept up to 32 MiB per stream, as for a single
   call; more is read and dropped there and the call fails with
   `Protocol`.

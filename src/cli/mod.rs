@@ -954,11 +954,137 @@ fn cmd_api(c: ApiCmd) -> Result<ExitCode> {
 
 /// `api serve`: the channel of `core::serve` on stdin and stdout. Each
 /// call runs `own` (the path the other machine starts this agent-swarm
-/// by), or this binary's own path.
+/// by), or this binary's own path; `api snapshot`, the call made every
+/// poll, is answered in this process ([`SnapshotsInside`]).
 fn cmd_api_serve(own: Option<std::path::PathBuf>) -> Result<ExitCode> {
     let exe = own.unwrap_or_else(crate::core::current_exe);
-    crate::core::serve::serve(std::io::stdin().lock(), std::io::stdout(), &exe);
+    // This program's own file is watched too: where `exe` is a wrapper
+    // that starts it, a new agent-swarm behind the unchanged wrapper must
+    // end this process's answers (it answers snapshots with its own code
+    // and its own open store).
+    let this: Vec<std::path::PathBuf> = std::env::current_exe().ok().into_iter().collect();
+    let inside = std::sync::Arc::new(SnapshotsInside::default());
+    let answering = std::sync::Arc::clone(&inside);
+    crate::core::serve::serve(
+        std::io::stdin().lock(),
+        std::io::stdout(),
+        &exe,
+        &this,
+        move |req| answering.answer(req),
+    );
+    inside.flush();
     Ok(ExitCode::SUCCESS)
+}
+
+/// How often `api serve` writes its timings to the store.
+const SERVE_PERF_FLUSH: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// `api snapshot` answered inside `api serve`: the same status pass and
+/// the same line as the command prints, without a process start, a config
+/// read and a database open for every poll. The context (config, open
+/// database) is kept between polls and made anew when the config file
+/// changes or another file is at the store's path. Whatever cannot be
+/// answered here (a context that cannot be made, arguments that are not a
+/// plain `api snapshot`, a snapshot asked for while another one is being
+/// made here) is left to the command, which says what is wrong in its own
+/// words: nothing here ever waits for another request.
+#[derive(Default)]
+struct SnapshotsInside {
+    state: std::sync::Mutex<Option<KeptContext>>,
+}
+
+struct KeptContext {
+    ctx: Context,
+    /// The config file the context was made from.
+    config: Option<crate::core::serve::FileId>,
+    /// The store's file (device and inode: its size and times change with
+    /// every write).
+    store: Option<(u64, u64)>,
+    flushed: std::time::Instant,
+}
+
+impl SnapshotsInside {
+    fn answer(&self, req: &crate::core::serve::Request) -> Option<crate::core::serve::Answer> {
+        use crate::core::api::{self, GroupSelection};
+        if req.stdin.is_some() {
+            return None;
+        }
+        let words = std::iter::once("agent-swarm").chain(req.args.iter().map(String::as_str));
+        let cli = Cli::try_parse_from(words).ok()?;
+        let (groups, all_groups) = match cli {
+            Cli {
+                json: false,
+                group: None,
+                host: None,
+                command: Some(Cmd::Api(ApiCmd::Snapshot { groups, all_groups })),
+            } => (groups, all_groups),
+            _ => return None,
+        };
+        let sel = GroupSelection::from_flags(&groups, all_groups);
+        // (busy with another snapshot: this one is the command's, as
+        // every one was before, so a slow pass holds up no other)
+        let mut state = match self.state.try_lock() {
+            Ok(s) => s,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return None,
+        };
+        let paths = Paths::from_env().ok()?;
+        let config = crate::core::serve::file_id(&paths.config_file());
+        let store_of =
+            |paths: &Paths| crate::core::serve::file_id(&paths.db_file()).map(|id| (id.0, id.1));
+        let store = store_of(&paths);
+        if state
+            .as_ref()
+            .is_none_or(|k| k.config != config || k.store != store)
+        {
+            // (the old one's timings first; a failure leaves none kept,
+            // and the command reports it)
+            if let Some(old) = state.take() {
+                old.ctx.flush_perf();
+            }
+            let ctx = load_ctx().ok()?;
+            *state = Some(KeptContext {
+                // (looked at again: opening may have made the file)
+                store: store_of(&ctx.paths),
+                ctx,
+                config,
+                flushed: std::time::Instant::now(),
+            });
+        }
+        let kept = state.as_mut()?;
+        let snap = api::build(&kept.ctx, &sel);
+        if snap.error.is_some() {
+            // The pass failed (the store, perhaps): a new context next
+            // time, as every single command has one.
+            let line = snap.to_line();
+            *state = None;
+            return Some(crate::core::serve::Answer {
+                code: Some(1),
+                stdout: format!("{line}\n"),
+                ..Default::default()
+            });
+        }
+        if kept.flushed.elapsed() >= SERVE_PERF_FLUSH {
+            kept.ctx.flush_perf();
+            kept.flushed = std::time::Instant::now();
+        }
+        Some(crate::core::serve::Answer {
+            code: Some(0),
+            stdout: format!("{}\n", snap.to_line()),
+            ..Default::default()
+        })
+    }
+
+    /// Write the timings gathered since the last write (at the end).
+    fn flush(&self) {
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(k) = state.as_ref() {
+            k.ctx.flush_perf();
+        }
+    }
 }
 
 fn cmd_config(c: ConfigCmd, json: bool) -> Result<ExitCode> {

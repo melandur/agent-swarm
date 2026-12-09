@@ -705,6 +705,9 @@ A call then costs a network round trip and a process start there, instead
 of a new session and a login shell (on a machine whose shell startup is
 slow that is the difference between a second and a few milliseconds).
 
+* A poll is answered by that process itself, with its config and
+  database kept open; previews and actions each start agent-swarm there
+  (no shell). A changed config there is read again at the next poll.
 * It is not a daemon and opens no port: it serves only the ssh session it
   was started on and ends with it (the TUI quit, `host disconnect`, a
   lost connection). It never logs in.

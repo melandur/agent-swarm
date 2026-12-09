@@ -80,6 +80,8 @@ fn served(exe: &Path, input: &str) -> Sink {
         BufReader::new(Cursor::new(input.as_bytes().to_vec())),
         sink.clone(),
         exe,
+        &[],
+        |_| None,
     );
     sink
 }
@@ -284,7 +286,7 @@ fn once_the_binary_is_replaced_every_request_is_refused_and_none_is_lost() {
     let sink = Sink::default();
     let serving = {
         let (sink, exe) = (sink.clone(), exe.clone());
-        std::thread::spawn(move || serve(BufReader::new(rx), sink, &exe))
+        std::thread::spawn(move || serve(BufReader::new(rx), sink, &exe, &[], |_| None))
     };
     tx.write_all(request(1, &["x"], None).as_bytes()).unwrap();
     assert_eq!(sink.wait_for(1)[0].stdout, "old\n");
@@ -326,6 +328,95 @@ fn a_binary_rewritten_in_place_or_a_link_pointed_elsewhere_counts_as_replaced() 
     assert_ne!(file_id(&a), id);
     // a bare name has no file to look at
     assert_eq!(file_id(Path::new("no-such-agent-swarm")), None);
+}
+
+#[test]
+fn a_request_answered_inside_runs_no_program_and_keeps_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let ran = dir.path().join("ran");
+    let exe = script(
+        dir.path(),
+        "bin",
+        &format!("echo x >> {}; echo outside", ran.display()),
+    );
+    let sink = Sink::default();
+    let input = format!(
+        "{}{}{}",
+        request(1, &["inside"], None),
+        request(2, &["other"], None),
+        request(3, &["boom"], None)
+    );
+    serve(
+        BufReader::new(Cursor::new(input.into_bytes())),
+        sink.clone(),
+        &exe,
+        &[],
+        |r| match r.args[0].as_str() {
+            "inside" => Some(Answer {
+                id: 99,
+                code: Some(0),
+                stdout: "from inside\n".into(),
+                ..Answer::default()
+            }),
+            "boom" => panic!("inside failed"),
+            _ => None,
+        },
+    );
+    let a = sink.wait_for(3);
+    assert_eq!(a.len(), 3);
+    assert_eq!((a[0].id, a[0].stdout.as_str()), (1, "from inside\n"));
+    assert_eq!(a[1].stdout, "outside\n");
+    // a panic inside: the program is run for it
+    assert_eq!(a[2].stdout, "outside\n");
+    assert_eq!(std::fs::read_to_string(&ran).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn what_is_answered_inside_is_finished_before_serve_returns() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = script(dir.path(), "bin", "exit 0");
+    let sink = Sink::default();
+    let done = Arc::new(AtomicBool::new(false));
+    let d = Arc::clone(&done);
+    serve(
+        BufReader::new(Cursor::new(request(1, &[], None).into_bytes())),
+        sink.clone(),
+        &exe,
+        &[],
+        move |_| {
+            std::thread::sleep(Duration::from_millis(300));
+            d.store(true, Ordering::SeqCst);
+            Some(Answer::default())
+        },
+    );
+    // the input ended at once; the request inside was still waited for
+    assert!(done.load(Ordering::SeqCst));
+    assert_eq!(sink.wait_for(1).len(), 1);
+}
+
+#[test]
+fn another_watched_file_that_changes_counts_as_replaced_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = script(dir.path(), "wrapper", "echo ran");
+    let real = dir.path().join("real");
+    std::fs::write(&real, "one").unwrap();
+    let (mut tx, rx) = std::os::unix::net::UnixStream::pair().unwrap();
+    let sink = Sink::default();
+    let serving = {
+        let (sink, exe, real) = (sink.clone(), exe.clone(), real.clone());
+        std::thread::spawn(move || serve(BufReader::new(rx), sink, &exe, &[real], |_| None))
+    };
+    tx.write_all(request(1, &[], None).as_bytes()).unwrap();
+    assert_eq!(sink.wait_for(1)[0].stdout, "ran\n");
+    // the program behind the wrapper is replaced; the wrapper is not
+    let next = dir.path().join("real.new");
+    std::fs::write(&next, "two").unwrap();
+    std::fs::rename(&next, &real).unwrap();
+    tx.write_all(request(2, &[], None).as_bytes()).unwrap();
+    let a = sink.wait_for(2);
+    assert_eq!(a[1].refused.as_deref(), Some(REPLACED));
+    drop(tx);
+    serving.join().unwrap();
 }
 
 #[test]
