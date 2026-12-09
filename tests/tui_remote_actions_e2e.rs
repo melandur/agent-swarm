@@ -751,3 +751,52 @@ fn a_quit_with_an_action_in_flight_saves_its_groups_however_it_comes() {
         r.assert_one_login_and_guarded();
     }
 }
+
+/// With `[ssh] channel` (the default outside these fixtures) the TUI's
+/// polls, previews and actions on another machine all go through one
+/// long-lived `api serve` there: one guarded ssh call for all of them, and
+/// nothing of it is left after the quit.
+#[test]
+fn with_the_channel_polls_previews_and_actions_share_one_call() {
+    let remote = remote_env();
+    let fake = FakeSsh::new(&remote);
+    let mut cfg = fake.ssh_config(10_000);
+    cfg.channel = true;
+    let rt = ShortDir::new();
+    let nugget = "[hosts.nugget]\nbin = \"~/bin/agent-swarm\"\ninterval_ms = 500\n\
+                  groups = [\"herald\"]\n";
+    let mut viewer = Env::with_config(&format!("{}{nugget}", ssh_toml(&cfg)));
+    viewer.runtime = rt.path().to_path_buf();
+    let r = Rig {
+        remote,
+        fake,
+        viewer,
+        _rt: rt,
+    };
+    let _guard = r.leftovers_guard();
+    let rem = &r.remote;
+    let host = Host::start(&r.viewer, 160, 45, &[]);
+    connect(&host);
+
+    // actions: there, as without the channel
+    host.select("getaway");
+    host.keys(&["x"]);
+    wait_session(rem, "getaway", "stopped", status_is("stopped"));
+    host.wait_for("stopped getaway");
+    host.keys(&["s"]);
+    wait_session(rem, "getaway", "running", live);
+    host.wait_for("started getaway");
+    // a preview of the running session there was asked for and several
+    // polls ran meanwhile
+    std::thread::sleep(Duration::from_millis(1500));
+
+    let calls = r.calls();
+    let with = |needle: &str| calls.iter().filter(|c| c.contains(needle)).count();
+    assert_eq!(with("api serve"), 1, "{calls:#?}");
+    assert_eq!(with("api snapshot"), 0, "{calls:#?}");
+    assert_eq!(with("session"), 0, "{calls:#?}");
+    r.assert_one_login_and_guarded();
+
+    host.quit_and_check_restored();
+    r.wait_gone();
+}

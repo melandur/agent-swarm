@@ -247,6 +247,7 @@ args = []                      # before the destination: only -F, -o, -i, -p, -l
 command_timeout_ms = 10000     # hard timeout of every background call
 connect_timeout_ms = 60000     # opening a connection (a key touch may be pending)
 idle_exit_s = 60               # an unused connection closes after this (2-3600)
+channel = true                 # the TUI talks to a machine through one long-lived process there (false: one ssh session per call)
 
 [hosts.nugget]                 # another machine running its own agent-swarm
 ssh = "nugget"                 # destination: an ssh alias or user@host (default: the name)
@@ -693,6 +694,37 @@ Exit status:
 | 255 | the machine could not be reached: no open connection and no terminal, or ssh's own failure (login refused, unknown host key, network) |
 | 2 | refused here (see above), or this machine's own usage error before `-H` was found |
 | 1 | an error here: no such host, the config does not load, the message file cannot be read |
+
+### The channel
+
+The TUI does not start a new ssh session for every poll, preview and
+action on another machine. The first call to a machine starts one
+`agent-swarm api serve` there, over the open shared connection, and every
+call after it is one line each way on that process's stdin and stdout.
+A call then costs a network round trip and a process start there, instead
+of a new session and a login shell (on a machine whose shell startup is
+slow that is the difference between a second and a few milliseconds).
+
+* It is not a daemon and opens no port: it serves only the ssh session it
+  was started on and ends with it (the TUI quit, `host disconnect`, a
+  lost connection). It never logs in.
+* It uses one of the connection's sessions (sshd's `MaxSessions`, 10 by
+  default) for as long as the TUI runs.
+* Where there is no channel, every call runs by itself as before, with no
+  error: an agent-swarm there that is too old to know `api serve`
+  (`host update` brings it), a channel that could not be opened (tried
+  again after a minute), or `[ssh] channel = false`.
+* A channel that ends, or a call on it that runs into
+  `command_timeout_ms`, fails only the calls waiting on it; the next call
+  opens a new one. After `host update` the process there runs nothing
+  more; the TUI notices at its next call and starts the new version,
+  without a failed call.
+* Commands typed at a terminal (`-H`, `host check`, ...) run by
+  themselves.
+
+`doctor` shows both under the timings: `ssh.channel_call` (a call over
+the channel), `ssh.channel_open`, and `ssh.call` (every ssh process
+started).
 
 ### The shared connection
 

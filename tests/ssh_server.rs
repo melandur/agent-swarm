@@ -874,3 +874,175 @@ fn a_control_master_yes_in_the_users_arguments_changes_nothing() {
     assert_eq!(ssh.check(&r.host).unwrap(), Check::Closed);
     assert_eq!(r.server.logins(), 1, "{}", r.server.log());
 }
+
+/// [`rig`]'s client with the channel (`[ssh] channel`, on by default
+/// outside the fixtures).
+fn with_channel(r: &Rig, idle_exit_s: u64) -> Ssh {
+    let cfg = agent_swarm::core::config::SshConfig {
+        channel: true,
+        ..r.server.ssh_config(idle_exit_s)
+    };
+    Ssh::new(&cfg, r._rt.path()).with_channel()
+}
+
+#[test]
+fn the_channel_carries_calls_over_one_session_of_the_shared_connection() {
+    let Some(r) = rig(60) else { return };
+    let w = r.remote.work.to_string_lossy().into_owned();
+    r.remote.run(&["add", &w, "-t", "getaway", "-g", "herald"]);
+    let ssh = with_channel(&r, 60);
+    ssh.connect(&r.host, false).unwrap();
+    assert_eq!(r.server.logins(), 1);
+    assert!(!ssh.channel_open(&r.host));
+
+    let direct = api::fetch(&r.ssh, &r.host, &GroupSelection::All).unwrap();
+    for _ in 0..20 {
+        let s = api::fetch(&ssh, &r.host, &GroupSelection::All).unwrap();
+        assert_eq!(s.sessions, direct.sessions);
+    }
+    assert!(ssh.channel_open(&r.host));
+    let out = ssh
+        .run(&r.host, &strings(&["version"]), None, None)
+        .unwrap();
+    assert_eq!(
+        out.stdout.trim(),
+        format!("agent-swarm {}", env!("CARGO_PKG_VERSION"))
+    );
+    // an unknown command's exit status and message, as a call by itself
+    // gives them
+    let out = ssh
+        .run(&r.host, &strings(&["session", "show", "nope"]), None, None)
+        .unwrap();
+    assert_eq!(out.code, Some(1));
+    assert!(out.stderr.contains("nope"), "{out:?}");
+    // no login of its own
+    assert_eq!(r.server.logins(), 1);
+    // exactly one `api serve` there
+    let serving = processes_with(&format!("{} api serve", r.host.bin));
+    assert_eq!(serving.len(), 1, "{serving:?}");
+
+    // the channel keeps the connection in use: it outlives idle_exit_s
+    // without a single check
+    assert!(ssh.disconnect(&r.host).unwrap());
+    assert!(!ssh.channel_open(&r.host));
+    wait_until("api serve there to end", Duration::from_secs(10), || {
+        processes_with(&format!("{} api serve", r.host.bin)).is_empty()
+    });
+    assert!(matches!(
+        api::fetch(&ssh, &r.host, &GroupSelection::All),
+        Err(SshError::NotConnected(_))
+    ));
+}
+
+#[test]
+fn a_killed_connection_ends_the_channel_and_a_new_one_is_opened_after_connect() {
+    let Some(r) = rig(60) else { return };
+    let ssh = with_channel(&r, 60);
+    ssh.connect(&r.host, false).unwrap();
+    api::fetch(&ssh, &r.host, &GroupSelection::All).unwrap();
+    assert!(ssh.channel_open(&r.host));
+    kill_master(&r, &r.host);
+    // the channel's client ends with its connection
+    wait_until("the channel to end", Duration::from_secs(10), || {
+        !ssh.channel_open(&r.host)
+    });
+    let e = api::fetch(&ssh, &r.host, &GroupSelection::All).unwrap_err();
+    assert!(matches!(e, SshError::NotConnected(_)), "{e:?}");
+    wait_until("api serve there to end", Duration::from_secs(10), || {
+        processes_with(&format!("{} api serve", r.host.bin)).is_empty()
+    });
+    // connected again: calls work at once (by themselves while the
+    // channel that ended young is not tried again), never an error
+    assert_eq!(ssh.connect(&r.host, false).unwrap(), Connected::Opened);
+    for _ in 0..3 {
+        api::fetch(&ssh, &r.host, &GroupSelection::All).unwrap();
+    }
+    ssh.close_channels();
+    ssh.disconnect(&r.host).unwrap();
+}
+
+#[test]
+fn a_connection_killed_while_a_channel_call_waits_fails_it_as_not_connected() {
+    let Some(r) = rig(60) else { return };
+    let ssh = with_channel(&r, 60);
+    ssh.connect(&r.host, false).unwrap();
+    api::fetch(&ssh, &r.host, &GroupSelection::All).unwrap();
+    // a call in progress (or just answered) when the connection is killed
+    let waiting = {
+        let (ssh, host) = (ssh.clone(), r.host.clone());
+        std::thread::spawn(move || {
+            ssh.try_run(
+                &host,
+                &strings(&["completion", "bash"]),
+                None,
+                Some(Duration::from_secs(30)),
+            )
+        })
+    };
+    // (whether it had answered already or not, the result is one of two)
+    kill_master(&r, &r.host);
+    match waiting.join().unwrap() {
+        Ok(out) => assert_eq!(out.code, Some(0)),
+        Err(e) => {
+            assert!(e.started);
+            assert!(
+                matches!(e.error, SshError::NotConnected(_)),
+                "{:?}",
+                e.error
+            );
+        }
+    }
+    wait_until("the channel to end", Duration::from_secs(10), || {
+        !ssh.channel_open(&r.host)
+    });
+}
+
+#[test]
+fn closing_the_channels_leaves_the_connection_open_and_nothing_running_there() {
+    let Some(r) = rig(60) else { return };
+    let ssh = with_channel(&r, 60);
+    ssh.connect(&r.host, false).unwrap();
+    api::fetch(&ssh, &r.host, &GroupSelection::All).unwrap();
+    ssh.close_channels();
+    assert!(!ssh.channel_open(&r.host));
+    wait_until("api serve there to end", Duration::from_secs(10), || {
+        processes_with(&format!("{} api serve", r.host.bin)).is_empty()
+    });
+    assert!(ssh.connected(&r.host));
+    // and the next call opens a new one... not at once (it ended young);
+    // it still answers
+    api::fetch(&ssh, &r.host, &GroupSelection::All).unwrap();
+    ssh.close_channels();
+    ssh.disconnect(&r.host).unwrap();
+}
+
+/// How long a call takes each way, printed (`--nocapture`): the channel
+/// saves the session and the login shell of every call.
+#[test]
+fn the_channel_is_not_slower_than_a_call_by_itself() {
+    let Some(r) = rig(60) else { return };
+    let ssh = with_channel(&r, 60);
+    ssh.connect(&r.host, false).unwrap();
+    api::fetch(&ssh, &r.host, &GroupSelection::All).unwrap();
+    api::fetch(&r.ssh, &r.host, &GroupSelection::All).unwrap();
+    let time = |ssh: &Ssh| {
+        let mut all: Vec<Duration> = (0..15)
+            .map(|_| {
+                let t = Instant::now();
+                api::fetch(ssh, &r.host, &GroupSelection::All).unwrap();
+                t.elapsed()
+            })
+            .collect();
+        all.sort();
+        all[all.len() / 2]
+    };
+    let by_itself = time(&r.ssh);
+    let channel = time(&ssh);
+    println!("median fetch: by itself {by_itself:?}, over the channel {channel:?}");
+    assert!(
+        channel <= by_itself + Duration::from_millis(20),
+        "by itself {by_itself:?}, over the channel {channel:?}"
+    );
+    ssh.close_channels();
+    ssh.disconnect(&r.host).unwrap();
+}

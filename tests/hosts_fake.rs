@@ -1023,3 +1023,85 @@ fn odd_answers_of_the_other_machine() {
     rig.assert_no_children();
     rig.ssh().disconnect(&rig.remote("nugget")).unwrap();
 }
+
+/// With `[ssh] channel` (the default outside these fixtures) the watcher's
+/// fetches go through one long-lived `api serve` there: one ssh call for
+/// all of them, the same snapshots, and nothing left at stop.
+#[test]
+fn with_the_channel_fetches_share_one_call_and_stop_ends_it() {
+    let mut rig = Rig::new(&[("nugget", host(&["herald"], ConnectMode::Auto))]);
+    rig.config.ssh.channel = true;
+    let ssh = rig.ssh();
+    let remote = rig.remote("nugget");
+    let cp = ssh.control_path(&remote).unwrap();
+    let (hosts, mut ev) = rig.start();
+    ev.state("nugget", &HostState::Connected);
+    for _ in 0..4 {
+        let f = ev.snapshot("nugget");
+        assert_eq!(titles(&f.snapshot.sessions), ["getaway", "shell"]);
+        assert!(f.snapshot.error.is_none(), "{:?}", f.snapshot);
+    }
+    assert_eq!(rig.count_calls("api serve"), 1, "{:#?}", rig.fake.calls());
+    assert_eq!(
+        rig.count_calls("api snapshot"),
+        0,
+        "{:#?}",
+        rig.fake.calls()
+    );
+    rig.assert_guarded(1);
+
+    // the connection goes away: reported as lost, as without the channel
+    std::fs::remove_file(&cp).unwrap();
+    ev.state("nugget", &HostState::Lost);
+    // one appears again: used, and fetched from
+    ssh.connect(&remote, false).unwrap();
+    ev.state("nugget", &HostState::Connected);
+    ev.snapshot("nugget");
+    ev.snapshot("nugget");
+
+    hosts.stop();
+    common::wait_until("everything of the fake to end", WAIT, || {
+        processes_with(&format!("{}/", rig.fake.dir.path().display())).is_empty()
+    });
+    rig.assert_guarded(2);
+    ssh.disconnect(&remote).unwrap();
+}
+
+/// A machine whose agent-swarm does not answer on the channel in time is
+/// fetched from by single calls, and the watcher never leaves "connected".
+#[test]
+fn with_the_channel_a_machine_that_cannot_serve_is_fetched_as_before() {
+    let mut rig = Rig::new(&[("nugget", host(&["herald"], ConnectMode::Auto))]);
+    rig.config.ssh.channel = true;
+    // `api serve` there is unknown (an older agent-swarm)
+    let old = rig.fake.remote_bin.with_file_name("old");
+    ssh_fixture::write_script(
+        &old,
+        &format!(
+            "#!/bin/sh\n[ \"$1\" = \"--probe\" ] && exit 0\n\
+             if [ \"$1 $2\" = \"api serve\" ]; then echo \"error: unrecognized subcommand 'serve'\" >&2; exit 2; fi\n\
+             exec {} \"$@\"\n",
+            ssh_fixture::q(&rig.fake.remote_bin.to_string_lossy())
+        ),
+    );
+    rig.config.hosts.get_mut("nugget").unwrap().bin = "~/bin/old".into();
+    let (hosts, mut ev) = rig.start();
+    ev.state("nugget", &HostState::Connected);
+    for _ in 0..3 {
+        let f = ev.snapshot("nugget");
+        assert_eq!(titles(&f.snapshot.sessions), ["getaway", "shell"]);
+    }
+    hosts.stop();
+    assert_eq!(ev.states_of("nugget").last(), Some(&HostState::Connected));
+    assert!(
+        !ev.seen
+            .iter()
+            .any(|e| matches!(e.kind, HostEventKind::FetchFailed { .. })),
+        "{:#?}",
+        ev.seen
+    );
+    assert_eq!(rig.count_calls("api serve"), 1);
+    assert!(rig.count_calls("api snapshot") >= 3);
+    rig.assert_no_children();
+    rig.ssh().disconnect(&rig.remote("nugget")).unwrap();
+}

@@ -312,6 +312,16 @@ pub enum ApiCmd {
         #[arg(long, conflicts_with = "groups")]
         all_groups: bool,
     },
+    /// Answer calls from another machine's agent-swarm on stdin and
+    /// stdout until stdin ends (one line each way per call; started by
+    /// that machine over its SSH connection, never by hand).
+    Serve {
+        /// The program each call runs: this agent-swarm as the other
+        /// machine names it (`[hosts.<name>] bin` there; a link or a
+        /// wrapper script stays in use). Default: this binary's own path.
+        #[arg(long = "self", value_name = "PATH")]
+        own: Option<std::path::PathBuf>,
+    },
 }
 
 /// What `-H` needs before the subcommand: the top-level options, and

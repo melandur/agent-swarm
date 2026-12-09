@@ -257,6 +257,10 @@ pub struct SshConfig {
     pub connect_timeout_ms: u64,
     /// A shared connection nothing uses closes after this (`ControlPersist`).
     pub idle_exit_s: u64,
+    /// The TUI reaches each machine's agent-swarm through one long-lived
+    /// `api serve` there instead of one ssh session per call
+    /// (`core::serve`). `false`: every call by itself.
+    pub channel: bool,
 }
 
 /// `[ssh] args` options that take a value (attached, `-p2222`, or the next
@@ -403,6 +407,7 @@ impl Default for SshConfig {
             command_timeout_ms: 10_000,
             connect_timeout_ms: 60_000,
             idle_exit_s: 60,
+            channel: true,
         }
     }
 }
@@ -739,6 +744,8 @@ theme = "agent-deck"
 # command_timeout_ms = 10000    # hard timeout of every background call
 # connect_timeout_ms = 60000    # opening a connection (a key touch may be pending)
 # idle_exit_s = 60              # an unused shared connection closes after this (2-3600)
+# channel = true                # the TUI talks to a machine through one long-lived process there;
+#                               # false: one ssh session per call (slower)
 
 # [accounts.personal]
 # claude_config_dir = "~/.claude"
@@ -2573,6 +2580,8 @@ args = ["--no-auto-commits"]
         assert_eq!(c.ssh, SshConfig::default());
         assert_eq!(c.ssh.binary, "ssh");
         assert_eq!(c.ssh.idle_exit_s, 60);
+        assert!(c.ssh.channel);
+        assert!(!Config::parse("[ssh]\nchannel = false").unwrap().ssh.channel);
         assert!(c.hosts.is_empty());
         let c = Config::parse(
             r#"

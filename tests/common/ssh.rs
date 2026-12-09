@@ -560,6 +560,10 @@ impl FakeSsh {
             command_timeout_ms,
             connect_timeout_ms: 5_000,
             idle_exit_s: 60,
+            // The switches of this fake act on single ssh calls: the tests
+            // that use them are about calls made one by one. The channel
+            // has its own tests, which turn it on.
+            channel: false,
         }
     }
 
@@ -569,7 +573,7 @@ impl FakeSsh {
         let cfg = self.ssh_config(10_000);
         format!(
             "[ssh]\nbinary = {:?}\nargs = [{:?}, {:?}]\ncommand_timeout_ms = 10000\n\
-             [hosts.{host}]\nbin = {bin:?}\n",
+             channel = false\n[hosts.{host}]\nbin = {bin:?}\n",
             cfg.binary, cfg.args[0], cfg.args[1]
         )
     }
@@ -985,6 +989,8 @@ impl SshServer {
             command_timeout_ms: 10_000,
             connect_timeout_ms: 20_000,
             idle_exit_s,
+            // (as for the fake: the channel's tests turn it on)
+            channel: false,
         }
     }
 
@@ -1144,12 +1150,13 @@ pub fn ssh_toml(cfg: &SshConfig) -> String {
     let args: Vec<String> = cfg.args.iter().map(|a| format!("{a:?}")).collect();
     format!(
         "[ssh]\nbinary = {:?}\nargs = [{}]\ncommand_timeout_ms = {}\nconnect_timeout_ms = {}\n\
-         idle_exit_s = {}\n",
+         idle_exit_s = {}\nchannel = {}\n",
         cfg.binary,
         args.join(", "),
         cfg.command_timeout_ms,
         cfg.connect_timeout_ms,
-        cfg.idle_exit_s
+        cfg.idle_exit_s,
+        cfg.channel
     )
 }
 

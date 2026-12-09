@@ -931,7 +931,10 @@ fn cmd_import(ic: ImportCmd, json: bool) -> Result<ExitCode> {
 /// exit 1 when the snapshot carries an error.
 fn cmd_api(c: ApiCmd) -> Result<ExitCode> {
     use crate::core::api::{self, GroupSelection, Snapshot};
-    let ApiCmd::Snapshot { groups, all_groups } = c;
+    let (groups, all_groups) = match c {
+        ApiCmd::Snapshot { groups, all_groups } => (groups, all_groups),
+        ApiCmd::Serve { own } => return cmd_api_serve(own),
+    };
     let sel = GroupSelection::from_flags(&groups, all_groups);
     let snap = match load_ctx() {
         Ok(ctx) => {
@@ -947,6 +950,15 @@ fn cmd_api(c: ApiCmd) -> Result<ExitCode> {
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// `api serve`: the channel of `core::serve` on stdin and stdout. Each
+/// call runs `own` (the path the other machine starts this agent-swarm
+/// by), or this binary's own path.
+fn cmd_api_serve(own: Option<std::path::PathBuf>) -> Result<ExitCode> {
+    let exe = own.unwrap_or_else(crate::core::current_exe);
+    crate::core::serve::serve(std::io::stdin().lock(), std::io::stdout(), &exe);
+    Ok(ExitCode::SUCCESS)
 }
 
 fn cmd_config(c: ConfigCmd, json: bool) -> Result<ExitCode> {

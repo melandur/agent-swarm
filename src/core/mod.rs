@@ -46,6 +46,7 @@ pub mod paths;
 pub mod perf;
 pub mod procscan;
 pub mod recover;
+pub mod serve;
 pub mod ssh;
 pub mod status;
 pub mod systemd;

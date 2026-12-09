@@ -1241,6 +1241,8 @@ fn ssh_config(binary: &str) -> crate::core::config::SshConfig {
         command_timeout_ms: 5_000,
         connect_timeout_ms: 5_000,
         idle_exit_s: 60,
+        // (these scripts answer single calls)
+        channel: false,
     }
 }
 

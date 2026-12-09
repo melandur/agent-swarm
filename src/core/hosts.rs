@@ -1377,6 +1377,8 @@ pub struct Hosts {
     names: Vec<String>,
     shared: Arc<Shared>,
     handles: Vec<JoinHandle<()>>,
+    /// The workers' client: its channels are ended at stop.
+    ssh: Ssh,
 }
 
 impl std::fmt::Debug for Hosts {
@@ -1452,7 +1454,8 @@ impl Hosts {
     ) -> std::io::Result<Hosts> {
         let (senders, receivers): (Vec<_>, Vec<_>) = specs.iter().map(|_| mpsc::channel()).unzip();
         let stop = Arc::new(AtomicBool::new(false));
-        let ssh = ssh.with_cancel(Arc::clone(&stop));
+        let ssh = ssh.with_cancel(Arc::clone(&stop)).with_channel();
+        let closer = ssh.clone();
         let shared = Arc::new(Shared {
             turns: Mutex::new(Turns::default()),
             wake: senders,
@@ -1462,6 +1465,7 @@ impl Hosts {
             names: specs.iter().map(|s| s.remote.name.clone()).collect(),
             shared: Arc::clone(&shared),
             handles: Vec::new(),
+            ssh: closer,
         };
         for (idx, (spec, rx)) in specs.into_iter().zip(receivers).enumerate() {
             let name = spec.remote.name.clone();
@@ -1581,6 +1585,9 @@ impl Hosts {
                 STOP_LIMIT.as_secs()
             );
         }
+        // The channels of this process (the `api serve` on each machine
+        // sees its stdin end and exits).
+        self.ssh.close_channels();
     }
 }
 

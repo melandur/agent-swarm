@@ -465,7 +465,11 @@ impl RemoteAccess {
     /// plain client.
     fn stopped_by(&self, stop: &Arc<AtomicBool>) -> RemoteAccess {
         RemoteAccess {
-            ssh: self.ssh.clone().with_cancel(Arc::clone(stop)),
+            ssh: self
+                .ssh
+                .clone()
+                .with_cancel(Arc::clone(stop))
+                .with_channel(),
             remotes: self.remotes.clone(),
         }
     }
@@ -945,7 +949,11 @@ fn start_remote_actions(
         let (q, rx) = mpsc::channel();
         // (its client ends a call in progress at the quit: see
         // [`RemoteAccess::stopped_by`])
-        let ssh = access.ssh.clone().with_cancel(Arc::clone(stop));
+        let ssh = access
+            .ssh
+            .clone()
+            .with_cancel(Arc::clone(stop))
+            .with_channel();
         let remote = remote.clone();
         let stop = Arc::clone(stop);
         let h = spawn_worker(&format!("action-{name}"), tx.clone(), move |tx| {
@@ -2767,6 +2775,8 @@ mod tests {
         let cfg = crate::core::config::SshConfig {
             binary: binary.to_string_lossy().into_owned(),
             command_timeout_ms: 5_000,
+            // (the scripts of these tests answer single calls)
+            channel: false,
             ..crate::core::config::SshConfig::default()
         };
         let host = crate::core::config::HostConfig {

@@ -364,6 +364,7 @@ args = []                    # before the destination: -F, -o, -i, -p, -l, -4, -
 command_timeout_ms = 10000   # hard timeout of every background call
 connect_timeout_ms = 60000   # opening a connection (a key touch may be pending)
 idle_exit_s = 60             # an unused connection closes after this (2-3600)
+channel = true               # one long-lived `api serve` per machine (section 12)
 
 [hosts.nugget]
 ssh = "nugget"               # destination: an ssh alias or user@host (default: the name)
@@ -2346,3 +2347,86 @@ Then, from a security review of it (2026-12-08):
   would reach the real installation: a `PATH` without the directories
   under the real `HOME`, and exit 254 for a command line under
   `~/.local/` or `~/.cargo/` there.
+
+## 12. The channel (`api serve`)
+
+Section 2 left a faster path open ("a push channel is a later option if
+this proves slow"). It proved slow: against a cluster login node, ping
+0.6 ms, every call over the open shared connection took about 1.2 s
+(`version` as long as `api snapshot`; the status pass there takes 4 ms),
+`hosts.fetch` averaged 3.9 s and 48 calls ran into the 10 s limit. The
+time goes into the new session and the login shell's startup files, once
+per call.
+
+**What it is.** A hidden command, `agent-swarm api serve`
+(`src/core/serve.rs`), started once per viewing process and machine over
+the open shared connection with the guard like every background call. It
+writes a hello line, then reads one request per line (`{id, args,
+stdin?}`) and runs its own binary with those arguments, without a shell,
+and answers one line per request (`{id, code, stdout, stderr}`), each
+line starting with `@agent-swarm-serve@ `. Requests run side by side, at
+most 16; one more is answered `refused`. It ends when its stdin ends. It
+is not the daemon section 1 rules out: no socket, no state, nothing that
+outlives the ssh session it was started on.
+
+**Where it sits.** Below everything else: `Ssh::try_run` (and `run`) of a
+client made with `Ssh::with_channel` (`src/core/ssh/stream.rs`). The
+snapshot API, previews, actions and their answers are unchanged; they get
+the same `Output`. The machine watchers and the TUI's preview and action
+threads use such a client and share one channel per machine (a registry
+per process, keyed by control path). The command line (`-H`, `host ...`)
+does not: a process that makes one call gains nothing.
+
+**Rules.**
+
+* Never slower or less sure than a call by itself. No channel (an
+  agent-swarm there without `api serve`, another format, no hello,
+  another call opening it right now, a refused request, text for stdin
+  that is not UTF-8): the call runs by itself with what is left of its
+  time limit, and nothing was run twice. A failed opening is tried again
+  after 60 s (5 s after ssh's own exit 255).
+* A call's time limit includes opening the channel when that call opens
+  it. A limit reached while waiting for an answer is `Timeout` as before
+  (the call may have run); the channel is dropped, calls already waiting
+  on it still get their answers, and the next call opens a new one. A
+  channel that never answered any call is instead not opened again for
+  60 s.
+* A channel closed while a call is opening it (`check`, `disconnect`,
+  stop) is not kept: the opener drops what it opened, and no second one
+  is started meanwhile.
+* A client whose output ended without a hello gets 300 ms to exit and is
+  then ended; the call does not wait for it.
+* A channel that ends while a call waits: `NotConnected` when the
+  connection is gone, else `Failed` with what the client printed; both
+  count as "may have run". A channel that ended within 10 s of its hello
+  is not opened again for 60 s.
+* `Ssh::check` that does not say "open", and `Ssh::disconnect`, end this
+  process's channel to that machine. `Hosts::stop` ends all of them; they
+  also end with the process (their stdin closes).
+* Each call there runs the program by the path the viewer names it
+  (`api serve --self <bin>`, the same word as the program itself), so a
+  link or a wrapper script stays in use. When the file at that path
+  changes (another file, a link pointed elsewhere, a rewrite: device,
+  inode, size and change time are compared before every request),
+  `api serve` runs nothing more and refuses every request with
+  `replaced`. The viewer then runs that call by itself, drops the channel
+  and opens a new one with the next call. `api serve` never ends by
+  itself, so no request is lost between the two.
+* Output of one command is kept up to 32 MiB per stream, as for a single
+  call; more is read and dropped there and the call fails with
+  `Protocol`.
+* `[ssh] channel = false` turns it off.
+
+**Tests.** `src/core/serve/tests.rs` (the answering side with scripts as
+the binary), `tests/ssh_channel.rs` (the fake ssh: sharing, noise before
+the hello, an old agent-swarm, another format, no hello, no answer, a
+channel that ends, refusal, cancel, close), `tests/ssh_server.rs` (a real
+sshd: one session, a killed connection, disconnect), `tests/hosts_fake.rs`
+and `tests/tui_remote_actions_e2e.rs` (watchers and the TUI over it). The
+fixtures' `[ssh]` sets `channel = false`: the tests that were there
+before are about calls made one by one, which is also the fallback.
+
+**Measured** (private sshd on localhost, `/bin/sh` as login shell, debug
+build): median `api snapshot` 6.8 ms by itself, 3.0 ms over the channel.
+The gain on a real machine is its session and shell startup time per
+call.

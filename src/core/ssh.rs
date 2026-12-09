@@ -378,6 +378,11 @@ pub struct Ssh {
     /// Called once per [`Ssh::connect`] that has to wait for another
     /// login (see [`Ssh::with_wait_note`]).
     wait_note: Option<fn(&Remote)>,
+    /// Calls of the other machine's agent-swarm go over the channel (see
+    /// [`Ssh::with_channel`]).
+    channel: bool,
+    /// `[ssh] channel`.
+    channel_allowed: bool,
 }
 
 impl Ssh {
@@ -393,7 +398,36 @@ impl Ssh {
             idle_exit_s: cfg.idle_exit_s,
             cancel: None,
             wait_note: None,
+            channel: false,
+            channel_allowed: cfg.channel,
         }
+    }
+
+    /// This client with the channel, for a process that stays and calls
+    /// again and again (the TUI and its machine watchers): [`Ssh::run`] and
+    /// [`Ssh::try_run`] reach the other machine's agent-swarm through one
+    /// long-lived `api serve` there (`crate::core::serve`), started over
+    /// the open connection by the first call, instead of a new ssh session
+    /// and login shell per call. Where there is no channel (an agent-swarm
+    /// there without `api serve`, or it could not be opened) every call
+    /// runs by itself as without this. Clients of one process share the
+    /// channel of a machine; [`Ssh::close_channels`] ends them. With `[ssh]
+    /// channel = false` this changes nothing.
+    pub fn with_channel(mut self) -> Ssh {
+        self.channel = self.channel_allowed;
+        self
+    }
+
+    /// End this process's channels to the machines of this runtime dir (a
+    /// call waiting on one fails). They also end by themselves with this
+    /// process, and with their connection.
+    pub fn close_channels(&self) {
+        stream::close_all(&self.socket_dir());
+    }
+
+    /// Whether this process has an open channel to `host`.
+    pub fn channel_open(&self, host: &Remote) -> bool {
+        self.control_path(host).is_ok_and(|cp| stream::is_open(&cp))
     }
 
     /// This client with a cancel flag, for the machine watchers (and the
@@ -648,6 +682,9 @@ impl Ssh {
         if out.success() {
             return Ok(Check::Open);
         }
+        // (a channel of this process over a connection that is gone has
+        // ended, or would never answer: its calls fail now)
+        stream::close(&cp);
         let e = out.stderr.as_str();
         if e.contains("Connection refused") {
             Ok(Check::Stale)
@@ -979,6 +1016,9 @@ impl Ssh {
                 Ok(false)
             }
             Check::Open => {
+                // (this process's channel over it goes first: its calls
+                // fail as "not connected", not as a channel that broke)
+                stream::close(&cp);
                 // The socket file being closed. A connect (it holds the
                 // machine's lock, a disconnect does not) may put a new
                 // socket at the same path as soon as this one is gone:
@@ -1060,7 +1100,8 @@ impl Ssh {
         stdin: Option<&[u8]>,
         timeout: Option<Duration>,
     ) -> Result<Output, SshError> {
-        self.run_line(host, &remote_command(&host.bin, args), stdin, timeout)
+        self.try_run(host, args, stdin, timeout)
+            .map_err(|e| e.error)
     }
 
     /// [`Ssh::run`] for a whole remote shell command line.
@@ -1085,6 +1126,38 @@ impl Ssh {
         stdin: Option<&[u8]>,
         timeout: Option<Duration>,
     ) -> Result<Output, RunError> {
+        let mut timeout = timeout;
+        if self.channel {
+            let unsent = |error| RunError {
+                error,
+                started: false,
+            };
+            let cp = match self.usable_control_path(host).map_err(unsent)? {
+                Some(cp) if std::fs::symlink_metadata(&cp).is_ok() => cp,
+                _ => return Err(unsent(SshError::NotConnected(host.name.clone()))),
+            };
+            let limit = timeout.unwrap_or(self.command_timeout);
+            let start = Instant::now();
+            match stream::call(self, host, &cp, args, stdin, limit) {
+                stream::Outcome::Done(out) => return Ok(out),
+                stream::Outcome::Failed(e) => return Err(e),
+                stream::Outcome::Unavailable => {
+                    // Nothing ran there. What is left of the time limit
+                    // (opening a channel may have taken some of it) is for
+                    // the call by itself.
+                    let left = limit.saturating_sub(start.elapsed());
+                    if left.is_zero() {
+                        perf::record("ssh.timeout", start.elapsed());
+                        return Err(unsent(SshError::Timeout {
+                            host: host.name.clone(),
+                            op: "run",
+                            ms: ms(limit),
+                        }));
+                    }
+                    timeout = Some(left);
+                }
+            }
+        }
         self.try_run_line(host, &remote_command(&host.bin, args), stdin, timeout)
     }
 
@@ -1995,6 +2068,8 @@ fn acquire_lock_noting(
 fn strings(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
 }
+
+mod stream;
 
 #[cfg(test)]
 mod tests;

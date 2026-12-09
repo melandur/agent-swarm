@@ -26,6 +26,7 @@ fn ssh_with(binary: &str, runtime: &Path, args: &[&str]) -> Ssh {
             command_timeout_ms: 10_000,
             connect_timeout_ms: 60_000,
             idle_exit_s: 60,
+            channel: true,
         },
         runtime,
     )
