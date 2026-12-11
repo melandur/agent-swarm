@@ -138,8 +138,10 @@ fn check(h: &H, open: &Open, log: &str) {
         let height = app.list_height().max(1);
         assert!(app.selected < len, "{} of {len}\n{log}", app.selected);
         assert!(app.scroll <= app.selected, "{}\n{log}", app.scroll);
-        assert!(app.selected < app.scroll + height, "{log}");
-        assert!(app.scroll <= len.saturating_sub(height), "{log}");
+        // (counting the blank lines between machines)
+        let top = |last| crate::tui::rows::top_for(&app.rows, last, height);
+        assert!(top(app.selected) <= app.scroll, "{log}");
+        assert!(app.scroll <= top(len - 1), "{log}");
     }
     for r in &app.rows {
         assert!(app.world(r.host()).is_some(), "{r:?}\n{log}");

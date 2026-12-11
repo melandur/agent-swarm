@@ -12,8 +12,8 @@
   9 |   └─ ○ a really lon┃                                                          ┃                    |
  10 |   ▾ personal (1)   ┃ Choose which groups of that machine to show here:        ┃                    |
  11 |   └─ ■ docs        ┃                                                          ┃─────────────────── |
- 12 | ▾ nugget  connected┃   [ ] all groups, also new ones                          ┃                    |
- 13 |                    ┃   [x] herald  1                                          ┃                    |
+ 12 |                    ┃   [ ] all groups, also new ones                          ┃                    |
+ 13 | ▾ nugget  connected┃   [x] herald  1                                          ┃                    |
  14 |                    ┃ ▶ [ ] infra  1                                           ┃                    |
  15 |                    ┃   [ ] 日本語  1                                          ┃                    |
  16 |                    ┃   [ ] old  0 · 3 archived                                ┃                    |

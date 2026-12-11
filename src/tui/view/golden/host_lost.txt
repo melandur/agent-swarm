@@ -12,12 +12,12 @@
   9 |   └─ ○ a really long session title tha… claude │                                                                       |
  10 |   ▾ personal (1)                               │                                                                       |
  11 |   └─ ■ docs                             claude │ Sessions ──────────────────────────────────────────────────────────── |
- 12 | ▾ uplink  ⚠ connection lost · as of 4m ago     │ SSH           uplink                                                  |
- 13 |   ▾ (ungrouped) (1)                            │ State         ⚠ connection lost · ⏎ reconnects                        |
- 14 |   └─ ○ notes                            claude │ Version       #####                                                   |
- 15 |   ▾ hpc (1)                                ● 1 │ Last contact  never (since this start)                                |
- 16 |   └─ ● simulation                       claude │ Shown         as of 4m ago: what was known before, not counted        |
- 17 |                                                │ Groups        all 2 groups, also new ones                             |
+ 12 |                                                │ SSH           uplink                                                  |
+ 13 | ▾ uplink  ⚠ connection lost · as of 4m ago     │ State         ⚠ connection lost · ⏎ reconnects                        |
+ 14 |   ▾ (ungrouped) (1)                            │ Version       #####                                                   |
+ 15 |   └─ ○ notes                            claude │ Last contact  never (since this start)                                |
+ 16 |   ▾ hpc (1)                                ● 1 │ Shown         as of 4m ago: what was known before, not counted        |
+ 17 |   └─ ● simulation                       claude │ Groups        all 2 groups, also new ones                             |
  18 |                                                │                                                                       |
  19 |                                                │  ● simulation                                            running · 5s |
  20 |                                                │  ○ notes                                                    idle · 5s |
@@ -43,12 +43,12 @@
   9 3-5 DarkGray/-  41-46 Magenta/-  48 DarkGray/-
  10 3-12 Blue/-+BOLD  48 DarkGray/-
  11 3-6 DarkGray/-  41-46 Magenta/-  48 DarkGray/-  50-57 -/-+BOLD  59-118 DarkGray/-
- 12 1-2 Blue/-+BOLD  3-8 -/-+BOLD+REVERSED  9-10 -/-+REVERSED  11-27 -/-+BOLD+REVERSED  28-47 -/-+REVERSED  48 DarkGray/-
- 13 0-2 DarkGray/-  3-4 DarkGray/-+BOLD  5-15 DarkGray/-+BOLD+ITALIC  16-48 DarkGray/-  64-80 Red/-+BOLD  81-95 -/-+DIM+ITALIC
- 14 0-48 DarkGray/-
- 15 0-2 DarkGray/-  3-7 DarkGray/-+BOLD  8-48 DarkGray/-  64-87 -/-+DIM
- 16 0-7 DarkGray/-  8-17 DarkGray/-+BOLD  18-48 DarkGray/-  64-111 DarkGray/-
- 17 48 DarkGray/-
+ 12 48 DarkGray/-
+ 13 1-2 Blue/-+BOLD  3-8 -/-+BOLD+REVERSED  9-10 -/-+REVERSED  11-27 -/-+BOLD+REVERSED  28-47 -/-+REVERSED  48 DarkGray/-  64-80 Red/-+BOLD  81-95 -/-+DIM+ITALIC
+ 14 0-2 DarkGray/-  3-4 DarkGray/-+BOLD  5-15 DarkGray/-+BOLD+ITALIC  16-48 DarkGray/-
+ 15 0-48 DarkGray/-  64-87 -/-+DIM
+ 16 0-2 DarkGray/-  3-7 DarkGray/-+BOLD  8-48 DarkGray/-  64-111 DarkGray/-
+ 17 0-7 DarkGray/-  8-17 DarkGray/-+BOLD  18-48 DarkGray/-
  18 48 DarkGray/-
  19 48 DarkGray/-  51 Green/-  114-116 DarkGray/-  117-118 -/-+DIM
  20 48 DarkGray/-  114-116 DarkGray/-  117-118 -/-+DIM
@@ -74,12 +74,12 @@
   9 |   └─ ○ a really long s… claude │ SSH           uplink                          |
  10 |   ▾ personal (1)               │ State         ⚠ connection lost · ⏎           |
  11 |   └─ ■ docs             claude │ reconnects                                    |
- 12 | ▾ uplink  ⚠ connection lost    │ Version       #####                           |
- 13 |   ▾ (ungrouped) (1)            │ Last contact  never (since this start)        |
- 14 |   └─ ○ notes            claude │ Shown         as of 4m ago: what was known    |
- 15 |   ▾ hpc (1)                ● 1 │ before, not counted                           |
- 16 |   └─ ● simulation       claude │ Groups        all 2 groups, also new ones     |
- 17 |                                │                                               |
+ 12 |                                │ Version       #####                           |
+ 13 | ▾ uplink  ⚠ connection lost    │ Last contact  never (since this start)        |
+ 14 |   ▾ (ungrouped) (1)            │ Shown         as of 4m ago: what was known    |
+ 15 |   └─ ○ notes            claude │ before, not counted                           |
+ 16 |   ▾ hpc (1)                ● 1 │ Groups        all 2 groups, also new ones     |
+ 17 |   └─ ● simulation       claude │                                               |
  18 |                                │  ● simulation                    running · 5s |
  19 |                                │  ○ notes                            idle · 5s |
  20 |                                │                                               |
@@ -99,12 +99,12 @@
   9 3-5 DarkGray/-  25-30 Magenta/-  32 DarkGray/-
  10 3-12 Blue/-+BOLD  32 DarkGray/-  48-64 Red/-+BOLD  65-68 -/-+DIM+ITALIC
  11 3-6 DarkGray/-  25-30 Magenta/-  32 DarkGray/-  34-43 -/-+DIM+ITALIC
- 12 1-2 Blue/-+BOLD  3-8 -/-+BOLD+REVERSED  9-10 -/-+REVERSED  11-27 -/-+BOLD+REVERSED  28-31 -/-+REVERSED  32 DarkGray/-
- 13 0-2 DarkGray/-  3-4 DarkGray/-+BOLD  5-15 DarkGray/-+BOLD+ITALIC  16-32 DarkGray/-  48-71 -/-+DIM
- 14 0-32 DarkGray/-  48-75 DarkGray/-
- 15 0-2 DarkGray/-  3-7 DarkGray/-+BOLD  8-32 DarkGray/-  34-52 DarkGray/-
- 16 0-7 DarkGray/-  8-17 DarkGray/-+BOLD  18-32 DarkGray/-
- 17 32 DarkGray/-
+ 12 32 DarkGray/-
+ 13 1-2 Blue/-+BOLD  3-8 -/-+BOLD+REVERSED  9-10 -/-+REVERSED  11-27 -/-+BOLD+REVERSED  28-31 -/-+REVERSED  32 DarkGray/-  48-71 -/-+DIM
+ 14 0-2 DarkGray/-  3-4 DarkGray/-+BOLD  5-15 DarkGray/-+BOLD+ITALIC  16-32 DarkGray/-  48-75 DarkGray/-
+ 15 0-32 DarkGray/-  34-52 DarkGray/-
+ 16 0-2 DarkGray/-  3-7 DarkGray/-+BOLD  8-32 DarkGray/-
+ 17 0-7 DarkGray/-  8-17 DarkGray/-+BOLD  18-32 DarkGray/-
  18 32 DarkGray/-  35 Green/-  74-76 DarkGray/-  77-78 -/-+DIM
  19 32 DarkGray/-  74-76 DarkGray/-  77-78 -/-+DIM
  20 32 DarkGray/-

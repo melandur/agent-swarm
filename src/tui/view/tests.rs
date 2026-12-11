@@ -761,7 +761,11 @@ fn cells_of<'b>(buf: &'b Buffer, y: u16, needle: &str) -> Vec<&'b ratatui::buffe
 fn selected_y(app: &App) -> u16 {
     let inner = app.areas().list_inner;
     let scroll = list_scroll(app, usize::from(inner.height));
-    inner.y + u16::try_from(app.selected - scroll).unwrap()
+    // (counting the blank lines between machines)
+    let gaps = (scroll + 1..=app.selected)
+        .filter(|&i| crate::tui::rows::gap_above(&app.rows, i))
+        .count();
+    inner.y + u16::try_from(app.selected - scroll + gaps).unwrap()
 }
 
 fn row_of(buf: &Buffer, needle: &str) -> u16 {
@@ -4360,6 +4364,92 @@ fn machine_rows_show_name_and_counts_and_indent_their_rows() {
     assert!(lines[0].contains("○ 2 idle"), "{}", lines[0]);
     // SESSIONS counts every machine's
     assert!(s.contains("SESSIONS 7"), "{s}");
+}
+
+#[test]
+fn a_blank_line_separates_machines_but_not_the_first_from_the_top() {
+    let mut app = sample_app((120, 40));
+    with_nugget(
+        &mut app,
+        vec![sess("n1", "gateway", Some("hermes"), Status::Running)],
+        vec![group("hermes")],
+    );
+    app.add_host("ubelix");
+    let buf = draw(&app, 120, 40);
+    let s = screen(&buf);
+    let lines = text(&buf);
+    let top = usize::from(app.areas().list_inner.y);
+    let local = usize::from(row_of(&buf, "▾ local"));
+    assert_eq!(local, top, "{s}");
+    for name in ["▾ nugget", "▾ ubelix"] {
+        let y = usize::from(row_of(&buf, name));
+        // the list's half of the line above is empty
+        let above: String = lines[y - 1].chars().take(40).collect();
+        assert_eq!(above.trim(), "", "{name}:\n{s}");
+        // and the line above that is the previous machine's last row
+        assert!(
+            !lines[y - 2]
+                .chars()
+                .take(40)
+                .collect::<String>()
+                .trim()
+                .is_empty(),
+            "{s}"
+        );
+    }
+}
+
+/// Line `y` carries the selection bar (reverse video up to the list's
+/// right edge).
+fn is_selected_line(app: &App, buf: &Buffer, y: u16) -> bool {
+    let a = app.areas();
+    buf[(a.list.width - 1, y)]
+        .modifier
+        .contains(Modifier::REVERSED)
+}
+
+#[test]
+fn the_selection_stays_on_screen_with_gaps_between_machines() {
+    for h in [8u16, 10, 12, 16] {
+        let mut app = sample_app((120, h));
+        with_nugget(
+            &mut app,
+            vec![
+                sess("n1", "gateway", Some("hermes"), Status::Running),
+                sess("n2", "shell", Some("hermes"), Status::Idle),
+            ],
+            vec![group("hermes")],
+        );
+        app.add_host("ubelix");
+        let inner = app.areas().list_inner;
+        for down in [true, false] {
+            for _ in 0..app.rows.len() + 2 {
+                key(&mut app, if down { KeyCode::Down } else { KeyCode::Up });
+                let buf = draw(&app, 120, h);
+                let y = selected_y(&app);
+                assert!(
+                    y >= inner.y && y < inner.y + inner.height,
+                    "h {h}:\n{}",
+                    screen(&buf)
+                );
+                // the selection bar is on that line
+                assert!(
+                    is_selected_line(&app, &buf, y),
+                    "h {h} y {y}:\n{}",
+                    screen(&buf)
+                );
+            }
+        }
+        // at the bottom the last row is on the last line
+        key(&mut app, KeyCode::End);
+        let buf = draw(&app, 120, h);
+        assert_eq!(
+            selected_y(&app),
+            inner.y + inner.height - 1,
+            "h {h}:\n{}",
+            screen(&buf)
+        );
+    }
 }
 
 #[test]

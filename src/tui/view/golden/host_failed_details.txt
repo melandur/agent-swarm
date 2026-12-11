@@ -12,8 +12,8 @@
   9 |   └─ ○ a really long session title tha… claude │                                                                       |
  10 |   ▾ personal (1)                               │                                                                       |
  11 |   └─ ■ docs                             claude │ Sessions ──────────────────────────────────────────────────────────── |
- 12 | ▾ edge  ⚠ login failed · ⏎ retries             │ SSH           admin@edge.example.org                                  |
- 13 |                                                │ State         ⚠ login failed · ⏎ retries                              |
+ 12 |                                                │ SSH           admin@edge.example.org                                  |
+ 13 | ▾ edge  ⚠ login failed · ⏎ retries             │ State         ⚠ login failed · ⏎ retries                              |
  14 |                                                │ Reason        admin@edge.example.org: Permission denied               |
  15 |                                                │ (publickey,password); the key was not accepted                        |
  16 |                                                │ Fix           run `agent-swarm host connect edge` in a terminal (it   |
@@ -43,8 +43,8 @@
   9 3-5 DarkGray/-  41-46 Magenta/-  48 DarkGray/-
  10 3-12 Blue/-+BOLD  48 DarkGray/-
  11 3-6 DarkGray/-  41-46 Magenta/-  48 DarkGray/-  50-57 -/-+BOLD  59-118 DarkGray/-
- 12 1-2 Blue/-+BOLD  3-6 -/-+BOLD+REVERSED  7-8 -/-+REVERSED  9-22 -/-+BOLD+REVERSED  23-34 -/-+ITALIC+REVERSED  35-47 -/-+REVERSED  48 DarkGray/-
- 13 48 DarkGray/-  64-77 Red/-+BOLD  78-89 -/-+DIM+ITALIC
+ 12 48 DarkGray/-
+ 13 1-2 Blue/-+BOLD  3-6 -/-+BOLD+REVERSED  7-8 -/-+REVERSED  9-22 -/-+BOLD+REVERSED  23-34 -/-+ITALIC+REVERSED  35-47 -/-+REVERSED  48 DarkGray/-  64-77 Red/-+BOLD  78-89 -/-+DIM+ITALIC
  14 48 DarkGray/-  64-104 Red/-
  15 48 DarkGray/-  50-95 Red/-
  16 48 DarkGray/-  64-116 -/-+DIM+ITALIC
@@ -74,8 +74,8 @@
   9 |   └─ ○ a really long s… claude │ SSH           admin@edge.example.org          |
  10 |   ▾ personal (1)               │ State         ⚠ login failed · ⏎ retries      |
  11 |   └─ ■ docs             claude │ Reason        admin@edge.example.org:         |
- 12 | ▾ edge  ⚠ login failed         │ Permission denied (publickey,password); the   |
- 13 |                                │ key was not accepted                          |
+ 12 |                                │ Permission denied (publickey,password); the   |
+ 13 | ▾ edge  ⚠ login failed         │ key was not accepted                          |
  14 |                                │ Fix           run `agent-swarm host connect   |
  15 |                                │ edge` in a terminal (it may ask you to type)  |
  16 |                                │ Last contact  never (since this start)        |
@@ -99,8 +99,8 @@
   9 3-5 DarkGray/-  25-30 Magenta/-  32 DarkGray/-
  10 3-12 Blue/-+BOLD  32 DarkGray/-  48-61 Red/-+BOLD  62-73 -/-+DIM+ITALIC
  11 3-6 DarkGray/-  25-30 Magenta/-  32 DarkGray/-  48-70 Red/-
- 12 1-2 Blue/-+BOLD  3-6 -/-+BOLD+REVERSED  7-8 -/-+REVERSED  9-22 -/-+BOLD+REVERSED  23-31 -/-+REVERSED  32 DarkGray/-  34-76 Red/-
- 13 32 DarkGray/-  34-53 Red/-
+ 12 32 DarkGray/-  34-76 Red/-
+ 13 1-2 Blue/-+BOLD  3-6 -/-+BOLD+REVERSED  7-8 -/-+REVERSED  9-22 -/-+BOLD+REVERSED  23-31 -/-+REVERSED  32 DarkGray/-  34-53 Red/-
  14 32 DarkGray/-  48-76 -/-+DIM+ITALIC
  15 32 DarkGray/-  34-77 -/-+DIM+ITALIC
  16 32 DarkGray/-  48-71 -/-+DIM

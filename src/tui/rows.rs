@@ -85,6 +85,32 @@ impl Guides {
     }
 }
 
+/// Whether the list draws a blank line above row `i`: above every machine
+/// row but the first, so one machine's last row does not touch the next
+/// machine's name. Never drawn above the top visible row (see
+/// [`top_for`]).
+pub fn gap_above(rows: &[Row], i: usize) -> bool {
+    i > 0 && matches!(rows.get(i), Some(Row::Host { .. }))
+}
+
+/// The first row that can be at the top of a list `h` lines tall with row
+/// `last` still on screen, counting the blank lines of [`gap_above`].
+/// `last` itself when `h` is 0 or 1.
+pub fn top_for(rows: &[Row], last: usize, h: usize) -> usize {
+    let mut top = last;
+    let mut used = 1;
+    // Showing row `top - 1` too also brings in the gap above `top`.
+    while top > 0 {
+        let more = 1 + usize::from(gap_above(rows, top));
+        if used + more > h {
+            break;
+        }
+        used += more;
+        top -= 1;
+    }
+    top
+}
+
 /// Guides for a depth-first ordered list of `(index, depth)` (one group's
 /// sessions): one backward pass, `later[d]` = a later row at depth `d`
 /// follows before the subtree it belongs to ends.

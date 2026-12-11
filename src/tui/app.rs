@@ -2104,12 +2104,18 @@ impl App {
         if self.selected >= len {
             self.selected = len.saturating_sub(1);
         }
+        if len == 0 {
+            self.scroll = 0;
+            return;
+        }
+        // (in rows, but the list may also draw blank lines between
+        // machines: see `rows::gap_above`)
         if self.selected < self.scroll {
             self.scroll = self.selected;
-        } else if self.selected >= self.scroll + h {
-            self.scroll = self.selected + 1 - h;
+        } else {
+            self.scroll = self.scroll.max(rows::top_for(&self.rows, self.selected, h));
         }
-        self.scroll = self.scroll.min(len.saturating_sub(h));
+        self.scroll = self.scroll.min(rows::top_for(&self.rows, len - 1, h));
     }
 
     fn move_to(&mut self, i: usize) {

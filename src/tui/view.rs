@@ -30,7 +30,7 @@ use crate::tui::app::{
 use crate::tui::input::TextInput;
 use crate::tui::keys::Cmd;
 use crate::tui::layout::{self, Areas};
-use crate::tui::rows::{Counts, Guides, Row, status_index};
+use crate::tui::rows::{self, Counts, Guides, Row, status_index};
 use crate::tui::text::{cells, fit, truncate, width};
 use crate::tui::theme::{self, Popup, Theme, glyph, status_style};
 
@@ -462,8 +462,8 @@ fn list_scroll(app: &App, h: usize) -> usize {
     let mut scroll = app.scroll.min(app.rows.len().saturating_sub(1));
     if app.selected < scroll {
         scroll = app.selected;
-    } else if h > 0 && app.selected >= scroll + h {
-        scroll = app.selected + 1 - h;
+    } else if h > 0 {
+        scroll = scroll.max(rows::top_for(&app.rows, app.selected, h));
     }
     scroll
 }
@@ -493,14 +493,17 @@ fn render_list(app: &App, f: &mut Frame<'_>, a: &Areas) {
             _ => 0,
         },
     };
-    let lines: Vec<Line<'_>> = app
-        .rows
-        .iter()
-        .enumerate()
-        .skip(scroll)
-        .take(h)
-        .map(|(i, r)| row_line(app, r, i == app.selected, &ctx))
-        .collect();
+    let mut lines: Vec<Line<'_>> = Vec::with_capacity(h);
+    for (i, r) in app.rows.iter().enumerate().skip(scroll) {
+        // (a blank line between machines, but none at the top)
+        if i > scroll && rows::gap_above(&app.rows, i) {
+            lines.push(Line::default());
+        }
+        if lines.len() >= h {
+            break;
+        }
+        lines.push(row_line(app, r, i == app.selected, &ctx));
+    }
     f.render_widget(Paragraph::new(lines), inner);
 }
 
